@@ -11,6 +11,7 @@ from numpy.typing import NDArray
 
 from powermean.data.fingerprint import sample_fingerprint
 from powermean.data.inference_conventions import PsdTreatment
+from powermean.data.numeric_fit import _owned_bytes
 from powermean.data.request_values import OMITTED
 from powermean.data.sample_fe_state import FESample
 from powermean.errors import SpecificationError
@@ -364,18 +365,18 @@ def _preflight(
     return AbsorbedPreflight(
         request_identity=request.identity(),
         nobs=sample.count,
-        active_bytes=sample.active.tobytes(),
-        omitted_bytes=units.inactive.tobytes(),
-        positions_bytes=sample.positions.tobytes(),
-        weights_bytes=weights.tobytes(),
+        active_bytes=_owned_bytes(sample.active),
+        omitted_bytes=_owned_bytes(units.inactive),
+        positions_bytes=_owned_bytes(sample.positions),
+        weights_bytes=_owned_bytes(weights),
         frequency=frequency,
         design_shape=design.matrix.shape,
-        design_bytes=design.matrix.tobytes(),
-        scale_bytes=design.scale.tobytes(),
+        design_bytes=_owned_bytes(design.matrix),
+        scale_bytes=_owned_bytes(design.scale),
         omega=sample.omega,
         basis_kept=basis.n_kept,
-        block_codes_bytes=tuple(b.codes.tobytes() for b in basis.grouping.blocks),
-        basis_positions_bytes=tuple(p.tobytes() for p in basis.positions),
+        block_codes_bytes=tuple(_owned_bytes(b.codes) for b in basis.grouping.blocks),
+        basis_positions_bytes=tuple(_owned_bytes(p) for p in basis.positions),
         units=units,
         count=count,
         rank=dimension,
@@ -425,21 +426,25 @@ def _preflight_matches(pre: AbsorbedPreflight, scale_input: FEScaleInput) -> boo
     return (
         pre.request_identity == scale_input.request.identity()
         and pre.nobs == sample.count
-        and (pre.active_bytes == sample.active.tobytes())
-        and (pre.omitted_bytes == _positions(~(geometry.rows.weights > 0)).tobytes())
-        and (pre.positions_bytes == sample.positions.tobytes())
-        and (pre.weights_bytes == geometry.rows.weights.tobytes())
+        and (pre.active_bytes == _owned_bytes(sample.active))
+        and (
+            pre.omitted_bytes == _owned_bytes(_positions(~(geometry.rows.weights > 0)))
+        )
+        and (pre.positions_bytes == _owned_bytes(sample.positions))
+        and (pre.weights_bytes == _owned_bytes(geometry.rows.weights))
         and (pre.frequency == geometry.rows.frequency)
         and (pre.design_shape == geometry.design.shape)
-        and (pre.design_bytes == geometry.design.tobytes())
-        and (pre.scale_bytes == scale_input.order.scale.tobytes())
+        and (pre.design_bytes == _owned_bytes(geometry.design))
+        and (pre.scale_bytes == _owned_bytes(scale_input.order.scale))
         and (pre.omega == scale_input.order.omega)
         and (pre.basis_kept == basis.n_kept)
         and (
             pre.block_codes_bytes
-            == tuple(b.codes.tobytes() for b in basis.grouping.blocks)
+            == tuple(_owned_bytes(b.codes) for b in basis.grouping.blocks)
         )
-        and (pre.basis_positions_bytes == tuple(p.tobytes() for p in basis.positions))
+        and (
+            pre.basis_positions_bytes == tuple(_owned_bytes(p) for p in basis.positions)
+        )
     )
 
 

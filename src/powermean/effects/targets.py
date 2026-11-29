@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib
 import math
 import statistics
+from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Literal, Protocol, cast
@@ -24,6 +25,25 @@ from powermean.model.variance import FloatArray
 
 TargetKind = Literal["finite_change", "semi_elasticity", "elasticity"]
 IntervalKind = Literal["transform", "delta"]
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectedCovariance:
+    """A target covariance and indices whose influence was proved zero."""
+
+    matrix: FloatArray
+    zero_targets: tuple[int, ...]
+
+
+CovarianceProjection = Callable[[tuple[tuple[float, ...], ...]], ProjectedCovariance | None]
+
+
+def rounded_coordinate(value: Fraction) -> float:
+    """Round a reported quantity to binary64, preserving signed overflow."""
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +71,8 @@ class ReportingContext:
     omega: float
     point: ReportingPoint
     metadata_json: str = "{}"
+    exact_beta: tuple[Fraction, ...] = ()
+    beta_radius: tuple[Fraction, ...] = ()
 
     def __post_init__(self) -> None:
         """Require one aligned reported coordinate system, without repairing V."""
@@ -63,6 +85,21 @@ class ReportingContext:
             raise ValueError("covariance must have the full reported coefficient basis")
         if not all(math.isfinite(value) for value in self.beta):
             raise FloatingPointError("the reported coefficient point is not finite")
+        if self.exact_beta and (
+            len(self.exact_beta) != size or tuple(map(float, self.exact_beta)) != self.beta
+        ):
+            raise ValueError("the exact scaled coordinates must align with the reported point")
+
+        if self.beta_radius and (
+            len(self.beta_radius) != len(self.exact_beta) or any(r < 0 for r in self.beta_radius)
+        ):
+            raise ValueError("coefficient bounds must align with the exact coordinates")
+
+    def affine_total(self, weights: tuple[float, ...], constant: float = 0.0) -> Fraction:
+        """Evaluate the reported target before rounding the coefficient scale map."""
+        return Fraction(constant) + sum(
+            Fraction(w) * b for w, b in zip(weights, self.exact_beta, strict=True)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,8 +269,15 @@ def _target_variance(
     selected: FloatArray,
     *,
     overflow: Literal["ignore", "raise"] = "ignore",
+    projection: CovarianceProjection | None = None,
 ) -> float:
     """Contract the covariance on the target's support, including cross terms."""
+    if projection is not None:
+        gradient = np.zeros(len(context.names))
+        gradient[active] = selected
+        covariance = projection((tuple(gradient.tolist()),))
+        if covariance is not None:
+            return float(covariance.matrix[0, 0])
     covariance = np.asarray(context.covariance, dtype=np.float64).reshape(
         (len(context.names), len(context.names))
     )
@@ -274,7 +318,7 @@ def _target_influence_rows(rows: FloatArray, gradient: FloatArray) -> FloatArray
 
 
 def linear_moments(
-    context: ReportingContext, target: LinearTarget
+    context: ReportingContext, target: LinearTarget, *, projection: CovarianceProjection | None = None,
 ) -> tuple[float, float]:
     """D'beta and D'VD on the active support, with every cross-covariance.
 
@@ -286,10 +330,13 @@ def linear_moments(
     active, selected = _target_support(target.weights)
     beta = np.asarray(context.beta, dtype=np.float64)[active]
     with np.errstate(over="raise", invalid="ignore"):
-        estimate = float(selected @ beta)
+        if context.exact_beta:
+            estimate = rounded_coordinate(context.affine_total(target.weights))
+        else:
+            estimate = float(selected @ beta)
     if not math.isfinite(estimate):
         raise FloatingPointError("the linear coefficient target is not finite")
-    return estimate, _target_variance(context, active, selected, overflow="raise")
+    return estimate, _target_variance(context, active, selected, overflow="raise", projection=projection)
 
 
 def evaluate(
@@ -298,6 +345,7 @@ def evaluate(
     *,
     level: float = 0.95,
     ci: IntervalKind = "transform",
+    projection: CovarianceProjection | None = None,
 ) -> TargetEstimate:
     """Pointwise inference from the reported beta and V, without additional scaling.
 
@@ -307,7 +355,7 @@ def evaluate(
     """
     if ci not in ("transform", "delta"):
         raise ValueError("ci must be 'transform' or 'delta'")
-    estimate, variance = linear_moments(context, target)
+    estimate, variance = linear_moments(context, target, projection=projection)
     error = (
         math.sqrt(variance) if math.isfinite(variance) and variance >= 0.0 else math.nan
     )
@@ -316,9 +364,11 @@ def evaluate(
     quantile, p_value = reference_values(context.reference, level, statistic)
     half = quantile * error if usable else math.nan
     status = "ok" if usable else ("degenerate" if error == 0.0 else "missing")
-    linear = Inference(
-        estimate, error, statistic, p_value, estimate - half, estimate + half, status
-    )
+    low, high = estimate - half, estimate + half
+    if context.exact_beta and math.isfinite(half):
+        total = context.affine_total(target.weights)
+        low, high = rounded_coordinate(total - Fraction(half)), rounded_coordinate(total + Fraction(half))
+    linear = Inference(estimate, error, statistic, p_value, low, high, status)
     if target.kind != "finite_change":
         return TargetEstimate(linear, linear, target.weights, variance, target.kind)
     reported, multiplier = _finite_change(linear, quantile, ci)

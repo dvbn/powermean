@@ -190,8 +190,13 @@ def tau1_coordinator(
     diagnostic: DiagnosticControls,
     mode: str,
     work: WorkLog,
+    light_screens: bool = False,
 ) -> tuple[Trigger, Admission]:
-    """Require a real complete, exactly equivalent origin; never adopt its changes."""
+    """Require a real complete, exactly equivalent origin; never adopt its changes.
+
+    ``light_screens`` (R61, PRESOLVE-2C D3): the origin walk is the fit's light
+    sequence, not the exact M1.7 analysis.
+    """
     owned = type(sample) is FESample and _owned_origin_original(work)
 
     prepared = work.run("tau1_origin_frame", lambda: _prepared(sample))
@@ -206,7 +211,12 @@ def tau1_coordinator(
         mode=mode,
     )
     prepare = _prepare_owned_sample if owned else prepare_sample
-    origin = work.run("tau1_origin_prepare", lambda: prepare(prepared, request))
+    origin = work.run(
+        "tau1_origin_prepare",
+        lambda: prepare(
+            prepared, request, light_screens=light_screens, defer_existence=False
+        ),
+    )
     if origin.status != "complete" or not _same_inner_sample(origin.sample, sample):
         found = origin.sample
         detail = {"status": origin.status}
@@ -249,8 +259,12 @@ def reduced_tau1_origin(
     diagnostic: DiagnosticControls,
     mode: str,
     work: WorkLog,
+    light_screens: bool = False,
 ) -> tuple[_BridgeLayout, Trigger, Admission] | None:
-    """Run the genuine coordinator once and bind its unchanged full-row sample."""
+    """Run the genuine coordinator once and bind its unchanged full-row sample.
+
+    ``light_screens``: as :func:`tau1_coordinator`'s (R61, PRESOLVE-2C D3).
+    """
     if not (
         _owned_origin_original(work)
         and cancelled_tau1_bridge._bridge_inputs is _BRIDGE_INPUTS
@@ -296,7 +310,9 @@ def reduced_tau1_origin(
     parts = prepared._order_parts(1.0)
     origin = work.run(
         "tau1_origin_prepare",
-        lambda: _prepare_owned_sample(prepared, request, order_parts=parts),
+        lambda: _prepare_owned_sample(
+            prepared, request, order_parts=parts, light_screens=light_screens
+        ),
     )
     sample, order = origin.sample, parts[0]
     if (

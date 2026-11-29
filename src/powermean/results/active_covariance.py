@@ -116,7 +116,9 @@ def _conventional(retained: RetainedFit, found: covariance.Request) -> Covarianc
         raise ValueError("a conventional request is robust or clustered")
     label = found.cluster
     if found.clusters is not None:
-        request = bound_request(retained.sample, found.clusters, ssc=found.ssc)
+        request = bound_request(
+            retained.sample, found.clusters, ssc=found.ssc, bread=found.bread
+        )
         label = cluster_label(found.clusters.dimensions)
     else:
         codes: tuple[ClusterCodes, ...] = ()
@@ -156,7 +158,7 @@ def _saturated(
             if error.identifier != "specification.no_residual_dof":
                 raise
     elif found.clusters is not None:
-        bound_request(sample, found.clusters, ssc=found.ssc)
+        bound_request(sample, found.clusters, ssc=found.ssc, bread=found.bread)
         cluster = found.clusters.dimensions
     elif found.cluster is not None:
         covariance.cluster_codes(sample, found.cluster)
@@ -236,7 +238,12 @@ def answer(
         return default
     if found.method is not None:
         return _named(retained, found)
-    if default.applied is not None or given(found.ssc) or found.clusters is not None:
+    if (
+        default.applied is not None
+        or given(found.ssc)
+        or found.clusters is not None
+        or found.bread != "observed"
+    ):
         return _conventional(retained, found)
     return _recomputed(retained, found)
 

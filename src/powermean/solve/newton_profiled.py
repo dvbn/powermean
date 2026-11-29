@@ -86,10 +86,11 @@ from powermean.solve.newton_retry import improved, kept, short_of_strict, verdic
 from powermean.solve.newton_trace import NativeReason, Timing
 from powermean.solve.options import Provider, SolverOptions
 from powermean.solve.point_loss import PointLoss
-from powermean.solve.profiled_indications import Alarm
+from powermean.solve.profiled_indications import Alarm, ZeroRowAlarm, zero_row_alarm
 from powermean.solve.profiled_linear_loss import Admissions, ProfiledPointLoss
 from powermean.solve.profiled_loss import (
     FinalWork,
+    FinalWorkPurpose,
     ProfiledEvaluator,
     SolveWork,
     WorkLog,
@@ -137,6 +138,14 @@ __all__ = [
 ]
 
 Family = PowerVariance | NB2Variance
+# The deferred existence decision of a sample (owner's rulings R39 and R61), called
+# where the solver sees its own existence indication: at a non-converged accepted
+# point ("accepted"), before a further attempt from a point that carries it
+# ("retry"), before the trigger of an alarm ("alarm"), and, when the trigger is
+# declined, before the alarm's polish or resume without it ("light_alarm");
+# ``False`` stops there.
+Where = Literal["accepted", "retry", "alarm", "light_alarm"]
+Existence = Callable[[Where], bool]
 ProfiledReason = Literal[
     NativeReason, "inner_limit", "alarm", "final_failure", "profile_only"
 ]
@@ -233,6 +242,7 @@ class ProfiledCandidate:
     trigger: TriggerRecord | None
     timing: Timing
     execution: Literal["profiled", "reduced_nonlinear"] = "profiled"
+    final_work_purpose: FinalWorkPurpose = "result"
 
     @property
     def reason(self) -> ProfiledReason:
@@ -279,6 +289,8 @@ class _Context:
     absorbed: AbsorbedOptions
     log: WorkLog
     budget: Admissions
+    final_work_purpose: FinalWorkPurpose = "result"
+    existence: Existence | None = None
 
 
 class _Assessments:
@@ -367,6 +379,7 @@ def _finished(
     evaluator: ProfiledEvaluator,
     iteration: ProfiledIteration,
     origin: PointProfile | ConditionalPoint | None,
+    purpose: FinalWorkPurpose,
 ) -> ProfiledAttempt:
     """The attempt of an iteration: its operative reason and its final work.
 
@@ -388,7 +401,7 @@ def _finished(
         return ProfiledAttempt(
             iteration, iteration.native, iteration.message, *found, None, None
         )
-    final = final_work(evaluator, accepted.point, accepted.loss)
+    final = final_work(evaluator, accepted.point, accepted.loss, purpose=purpose)
     reason: ProfiledReason = "native_stop"
     if final.alarm is not None:
         reason = "alarm"
@@ -405,7 +418,7 @@ class _Newton(NamedTuple):
     problem: NewtonProblem
 
 
-def _attempt(
+def _attempt(  # noqa: PLR0913
     context: _Context,
     newton: _Newton,
     theta: FloatArray,
@@ -415,8 +428,17 @@ def _attempt(
     all_effects_opening: bool = False,
     strict_stop: Callable[[PointProfile | ConditionalPoint], bool] | None = None,
     certify_opening: bool = False,
+    diverging: ZeroRowAlarm | None = None,
+    bound_opening: bool = False,
 ) -> ProfiledAttempt:
-    """One attempt from ``theta`` and the effects of ``origin`` (cold without one)."""
+    """One attempt from ``theta`` and the effects of ``origin`` (cold without one).
+
+    ``diverging`` (R63): the first attempt stopped where the zero rows collapse.
+    ``bound_opening``: the opening profile of this attempt (the cold opening of a
+    retry or of a light resume) runs in chunks of ``DIVERGENCE_SWEEPS`` sweeps and
+    stops before the caller's budget only when its errors do not contract fast
+    enough to reach the tolerance within it (``opening_contracts``, D4).
+    """
     index = 1 if origin is not None or all_effects_opening else 0
     warm = None if origin is None else origin.state
     space = context.problem.__dict__.get("_reduced_nonlinear")
@@ -426,6 +448,8 @@ def _attempt(
         )
         reduced.strict_stop = strict_stop
         reduced.certify_opening = certify_opening
+        reduced.existence = context.existence
+        reduced.diverging, reduced.bound_opening = diverging, bound_opening
         iteration = run_index_attempt(
             newton.provider,
             newton.point,
@@ -436,10 +460,13 @@ def _attempt(
             max_iter=max_iter,
             budget=context.budget,
         )
-        return _finished(reduced, iteration, origin)
+        return _finished(reduced, iteration, origin, context.final_work_purpose)
     evaluator = _evaluator(context, index, warm)
     evaluator.strict_stop = strict_stop
     evaluator.certify_opening = certify_opening
+    evaluator.existence = context.existence
+    evaluator.diverging = diverging
+    evaluator.bound_opening = bound_opening
     iteration = run_profiled_attempt(
         newton.provider,
         newton.point,
@@ -450,7 +477,7 @@ def _attempt(
         max_iter=max_iter,
         budget=context.budget,
     )
-    return _finished(evaluator, iteration, origin)
+    return _finished(evaluator, iteration, origin, context.final_work_purpose)
 
 
 class _Attempts(NamedTuple):
@@ -474,7 +501,9 @@ def _retry_all_effects(
     newton: _Newton,
     start: Start,
     first: ProfiledAttempt,
-    assess: _Assessments,
+    assess: _Assessments | None,
+    *,
+    existence: Existence | None = None,
 ) -> _Attempts:
     """Restart once on the same sample, retaining the original refusal if needed."""
     left = context.options.max_iter - first.iterations
@@ -485,6 +514,7 @@ def _retry_all_effects(
         or first.alarm is not None
         or left <= 0
         or context.budget.used >= context.budget.limit
+        or not _exists(existence, "retry", context, first)
     ):
         return _Attempts((first,), 0, None, False)
     second = _attempt(
@@ -494,17 +524,81 @@ def _retry_all_effects(
         origin=None,
         max_iter=left,
         all_effects_opening=True,
+        diverging=_collapsed(context, first),
+        bound_opening=True,
     )
     if second.reason != "native_stop" or second.final is None:
         return _Attempts((first, second), 0, None, False)
+    if assess is None:
+        native_stop = (
+            second.iteration is not None
+            and second.iteration.native == "native_stop"
+            and second.final.purpose == "root_initializer"
+            and second.final.complete
+            and second.final.point is not None
+            and second.final.equations is not None
+        )
+        return _Attempts((first, second), int(native_stop), None, False)
     checked = assess(stopped_point(second))
     return _Attempts(
         (first, replace(second, assessment=checked)), int(checked.accepted), None, False
     )
 
 
+def _collapsed(context: _Context, attempt: ProfiledAttempt) -> ZeroRowAlarm | None:
+    """ZC at the point a failed attempt stopped at, if its zero rows collapse (R63)."""
+    try:
+        point = stopped_point(attempt)
+    except ValueError:
+        return None
+    opening = attempt.opening
+    rows = context.problem.z == 0
+    if opening is None or not rows.any():
+        return None
+    zero = zero_row_alarm(context.problem.z, point.index, context.sample.positions)
+    fell = float(np.min(point.index[rows])) < float(np.min(opening.index[rows])) - 1.0
+    return zero if fell else None
+
+
+def _exists(
+    existence: Existence | None,
+    where: Where,
+    context: _Context | None = None,
+    attempt: ProfiledAttempt | None = None,
+) -> bool:
+    """Whether the solve goes on where the existence decision of the sample is asked.
+
+    Owner's rulings R39 and R61.  Without a deferred sample (``existence`` None) the
+    solve goes on exactly as before.  Before a further attempt the decision is asked
+    only when the point the attempt stopped at carries the solver's own indication,
+    ZC: fitted means of zero rows collapsing (:func:`~powermean.solve.
+    profiled_indications.zero_row_alarm`); otherwise the attempt runs as before.
+    """
+    if existence is None:
+        return True
+    if where == "retry":
+        assert context is not None
+        assert attempt is not None
+        try:
+            point = stopped_point(attempt)
+        except ValueError:
+            return True
+        if (
+            zero_row_alarm(context.problem.z, point.index, context.sample.positions)
+            is None
+        ):
+            return True
+    return existence(where)
+
+
 def _attempts(
-    context: _Context, newton: _Newton, start: Start, assess: _Assessments | None
+    context: _Context,
+    newton: _Newton,
+    start: Start,
+    assess: _Assessments | None,
+    *,
+    existence: Existence | None = None,
+    root_initializer_restart: bool = False,
 ) -> _Attempts:
     """The first attempt and, if the existing rule allows it, the second.
 
@@ -512,16 +606,24 @@ def _attempts(
     operative reason and on whole points, with one addition: a first point accepted at
     the secondary level only is retried like one not accepted, and the second point is
     then kept only when it is accepted with a smaller common error
-    (:func:`~powermean.solve.newton_retry.kept`).
+    (:func:`~powermean.solve.newton_retry.kept`).  ``existence``: :func:`_exists`
+    before the second attempt.  An authorized root initializer can use the same cold
+    restart after a failed conditional opening, with native admission only.
     """
     options, budget = context.options, context.budget
     first = _attempt(
         context, newton, start.coefficients, origin=None, max_iter=options.max_iter
     )
-    if assess is None or options.retry == 0:
+    if options.retry == 0:
+        assess = None
+    if first.reason != "native_stop" and (
+        assess is not None or root_initializer_restart
+    ):
+        return _retry_all_effects(
+            context, newton, start, first, assess, existence=existence
+        )
+    if assess is None:
         return _Attempts((first,), 0, None, False)
-    if first.reason != "native_stop":
-        return _retry_all_effects(context, newton, start, first, assess)
     origin = stopped_point(first)
     assessed = assess(origin)
     first = replace(first, assessment=assessed)
@@ -531,7 +633,9 @@ def _attempts(
     if settled or not assessed.finite_error or not budgets_remain:
         return _Attempts((first,), 0, None, False)
     initial = assess(_opened(first))
-    if not improved(assessed, initial):
+    if not improved(assessed, initial) or not _exists(
+        existence, "retry", context, first
+    ):
         return _Attempts((first,), 0, initial, False)
     left = options.max_iter - first.iterations
     second = _attempt(context, newton, origin.theta, origin=origin, max_iter=left)
@@ -557,7 +661,7 @@ def _profile_only(context: _Context) -> ProfiledAttempt:
         point = evaluator.opening
         found = (point, point, None, None, evaluator.alarm)
         return ProfiledAttempt(None, reason, str(error), *found)
-    final = final_work(evaluator, opening, None)
+    final = final_work(evaluator, opening, None, purpose=context.final_work_purpose)
     reason = "profile_only"
     if final.alarm is not None:
         reason = "alarm"
@@ -584,8 +688,33 @@ def _request(
     )
 
 
-def _admitted_zero_rows(record: TriggerRecord, policy: _ZeroRowPolish) -> bool:
-    """A fresh support result and its completed walk on the identical sample."""
+class _LightRecord(NamedTuple):
+    """The alarm's request when no analysis ran (owner's rulings R60 and R61).
+
+    By default the alarm's trigger, whose walk runs the exact analysis, is not
+    called; a zero-row alarm without a chord is then treated as the trigger's false
+    alarm would be (polish, or resume within the budgets), and only the certificate
+    decides.  ``reason`` is empty: no cell balance was proved.
+    """
+
+    request: TriggerRequest
+    reason: str = ""
+
+
+def _admitted_zero_rows(
+    record: TriggerRecord | _LightRecord, policy: _ZeroRowPolish
+) -> bool:
+    """A fresh support result and its completed walk on the identical sample.
+
+    A light record (no analysis ran) admits a zero-row alarm without a chord.
+    """
+    if type(record) is _LightRecord:
+        # The divergence stop at a non-converged accepted point (R63) is not a false
+        # alarm to polish or resume; every other zero-row alarm without a chord is.
+        light = record.request.alarm
+        divergence = light.where == "accepted" and not light.converged
+        return light.zero_rows is not None and light.chord is None and not divergence
+    assert type(record) is TriggerRecord
     asked, outcome = record.request, record.outcome
     alarm = asked.alarm
     return (
@@ -607,7 +736,7 @@ def _admitted_zero_rows(record: TriggerRecord, policy: _ZeroRowPolish) -> bool:
 def _polished_attempt(
     context: _Context,
     attempt: ProfiledAttempt,
-    record: TriggerRecord,
+    record: TriggerRecord | _LightRecord,
     policy: _ZeroRowPolish,
 ) -> ProfiledAttempt:
     """Use ordinary final work at the stopped slopes and keep it only if strict."""
@@ -629,7 +758,9 @@ def _polished_attempt(
     log = WorkLog()
     evaluator = _evaluator(replace(context, log=log), alarm.attempt, None)
     evaluator.steps = alarm.iteration
-    final = final_work(evaluator, start, attempt.loss)
+    final = final_work(
+        evaluator, start, attempt.loss, purpose=context.final_work_purpose
+    )
     point, final_alarm = final.point, final.alarm
     if not final.complete or point is None or not same_bits(point.theta, start.theta):
         return attempt
@@ -695,7 +826,7 @@ def _resume_zero_row_alarm(
     context: _Context,
     newton: _Newton,
     outcome: _Attempts,
-    record: TriggerRecord,
+    record: TriggerRecord | _LightRecord,
     policy: _ZeroRowPolish,
 ) -> _Attempts:
     """Continue within the original budgets after a same-sample support check."""
@@ -719,7 +850,10 @@ def _resume_zero_row_alarm(
         )
 
     resolved = record.reason == support_gamma.CELL_BALANCE
-    proposed = _two_point_gamma_start(context.problem) if resolved else None
+    # A light record proves nothing: the same proposal is tried, and only the
+    # certificate keeps it (R61).
+    light = type(record) is _LightRecord
+    proposed = _two_point_gamma_start(context.problem) if resolved or light else None
     second = _attempt(
         context,
         newton,
@@ -728,6 +862,7 @@ def _resume_zero_row_alarm(
         max_iter=left,
         strict_stop=strict_stop,
         certify_opening=proposed is not None,
+        bound_opening=light,
     )
     accepted = (
         second.reason == "native_stop"
@@ -752,6 +887,9 @@ def solve(  # noqa: PLR0913
     assess: FullAssessor | None = None,
     start: Start | None = None,
     zero_row_polish: _ZeroRowPolish | None = None,
+    _final_work_purpose: FinalWorkPurpose = "result",
+    existence: Existence | None = None,
+    _root_initializer_restart: bool = False,
 ) -> ProfiledCandidate:
     """Solve the profiled joint problem of ``sample``: a candidate and its trace.
 
@@ -779,6 +917,10 @@ def solve(  # noqa: PLR0913
     start : Start, optional
         The start of the slopes in the coordinates of the sample's scaled design; zero
         slopes when omitted.  Refused without slopes.
+    existence : callable, optional
+        The existence decision of a deferred sample (owner's rulings R39 and R61),
+        asked where the solver sees its own indication (:data:`Where`); ``False``
+        stops the solve there.
 
     Returns
     -------
@@ -803,6 +945,9 @@ def solve(  # noqa: PLR0913
         assess,
         start,
         zero_row_polish,
+        _final_work_purpose,
+        existence,
+        _root_initializer_restart,
     )
     return _run_profiled(call, _problem(sample, variance))
 
@@ -820,6 +965,9 @@ class _ProfiledCall:
     assess: FullAssessor | None
     start: Start | None
     zero_row_polish: _ZeroRowPolish | None = None
+    final_work_purpose: FinalWorkPurpose = "result"
+    existence: Existence | None = None
+    root_initializer_restart: bool = False
 
 
 def _solve_numeric(call: _ProfiledCall, problem: ProfiledProblem) -> ProfiledCandidate:
@@ -835,7 +983,9 @@ def _solve_numeric(call: _ProfiledCall, problem: ProfiledProblem) -> ProfiledCan
     return _run_profiled(call, problem)
 
 
-def _run_profiled(call: _ProfiledCall, problem: ProfiledProblem) -> ProfiledCandidate:
+def _run_profiled(  # noqa: PLR0912
+    call: _ProfiledCall, problem: ProfiledProblem
+) -> ProfiledCandidate:
     """Shared starts, provider, budgets, retry and final-work lifecycle."""
     sample, variance, options, absorbed = (
         call.sample,
@@ -844,6 +994,13 @@ def _run_profiled(call: _ProfiledCall, problem: ProfiledProblem) -> ProfiledCand
         call.absorbed,
     )
     trigger, admit, assess, start = call.trigger, call.admit, call.assess, call.start
+    purpose = call.final_work_purpose
+    if purpose not in ("result", "root_initializer"):
+        raise ValueError("unknown profiled final-work purpose")
+    if purpose == "root_initializer" and (
+        options.retry != 0 or assess is not None or call.zero_row_polish is not None
+    ):
+        raise ValueError("a root initializer requires native-only final work")
     if start is not None and (
         type(start) is not Start or start.coefficients.shape != (problem.n_slopes,)
     ):
@@ -854,7 +1011,7 @@ def _run_profiled(call: _ProfiledCall, problem: ProfiledProblem) -> ProfiledCand
     wall, cpu = time.perf_counter(), time.process_time()
     budget = Admissions(options.max_evaluations)
     found = (sample, variance, problem, options, absorbed, WorkLog(), budget)
-    context = _Context(*found)
+    context = _Context(*found, purpose, existence=call.existence)
     assessments = None if assess is None else _Assessments(assess, context)
     newton = None
     if provider is None:
@@ -873,21 +1030,43 @@ def _run_profiled(call: _ProfiledCall, problem: ProfiledProblem) -> ProfiledCand
         )
         design = NewtonProblem(problem.design, problem.z, problem.weights)
         newton = _Newton(provider, point, design)
-        outcome = _attempts(context, newton, start, assessments)
+        outcome = _attempts(
+            context,
+            newton,
+            start,
+            assessments,
+            existence=call.existence,
+            root_initializer_restart=(
+                purpose == "root_initializer" and call.root_initializer_restart
+            ),
+        )
     last = outcome.attempts[-1]
     record = None
     # A declined cold restart cannot initiate a new sample/admission cycle.
+    # R39: on a deferred sample whose analysis does not establish the estimate, the
+    # fit is refused by the walk without deferral; the trigger would only repeat it.
     if last.alarm is not None and (
         len(outcome.attempts) == 1 or outcome.attempts[0].reason == "native_stop"
     ):
-        record = triggered(trigger, admit, _request(context, last, last.alarm))
+        alarmed: TriggerRecord | _LightRecord | None
+        if _exists(call.existence, "alarm"):
+            record = triggered(trigger, admit, _request(context, last, last.alarm))
+            alarmed = record
+        elif _exists(call.existence, "light_alarm"):
+            alarmed = _LightRecord(_request(context, last, last.alarm))
+        else:
+            alarmed = None
         policy = call.zero_row_polish
-        if policy is not None and outcome.retained == len(outcome.attempts) - 1:
-            polished = _polished_attempt(context, last, record, policy)
+        if (
+            alarmed is not None
+            and policy is not None
+            and outcome.retained == len(outcome.attempts) - 1
+        ):
+            polished = _polished_attempt(context, last, alarmed, policy)
             outcome = outcome._replace(attempts=(*outcome.attempts[:-1], polished))
             if newton is not None and polished is last:
                 outcome = _resume_zero_row_alarm(
-                    context, newton, outcome, record, policy
+                    context, newton, outcome, alarmed, policy
                 )
     timing = Timing(0.0, 0.0)
     if assessments is not None:
@@ -914,4 +1093,5 @@ def _run_profiled(call: _ProfiledCall, problem: ProfiledProblem) -> ProfiledCand
             if problem.__dict__.get("_reduced_nonlinear") is None
             else "reduced_nonlinear"
         ),
+        final_work_purpose=purpose,
     )

@@ -13,6 +13,7 @@ from powermean.fe._cancel_storage import finite_product
 from powermean.fe.admission_records import WorkLog
 from powermean.fe.geometry_design import NumericalGeometry
 from powermean.inference.absorbed_rank import nested_in
+from powermean.inference.cancelled_hc import robust_rows
 from powermean.inference.convention import ClusterCodes
 from powermean.inference.ssc import (
     AppliedConvention,
@@ -23,7 +24,9 @@ from powermean.inference.ssc import (
 )
 from powermean.model.order_scale import OrderScale
 from powermean.model.variance import FloatArray
+from powermean.solve.cancelled_gamma_certificate import OperatorCertificateFactor
 from powermean.solve.cancelled_operator import AttemptBounds, workspace_plan
+from powermean.solve.cancelled_sparse import transpose_solve
 from powermean.solve.factorization import Factor, PivotArray
 from powermean.systems.identified import IdentifiedState
 
@@ -50,12 +53,18 @@ def transpose_rhs(factor: Factor, projection: FloatArray) -> FloatArray:
     """W = H^(-T) L' from the CURRENT factor, for a generic nonsymmetric H.
 
     H = Ds Hs Ds implies H' = Ds Hs' Ds. This additive private wrapper changes
-    neither the ported Factor.solve nor factorize. It forms no inverse.
+    neither the ported Factor.solve nor factorize. It forms no inverse. A sparse
+    factor (:mod:`powermean.solve.cancelled_sparse`) solves with its true transpose.
     """
+    if isinstance(factor, OperatorCertificateFactor):
+        return factor.transpose_slopes(projection)
     d = factor.ds.size
     if projection.ndim != 2 or projection.shape[1] != d:
         raise ValueError("slope projection must have one column per equation")
     with np.errstate(over="raise", invalid="raise", divide="raise"):
+        sparse = transpose_solve(factor, projection.T)
+        if sparse is not None:
+            return finite_product(sparse)
         rhs = finite_product(projection.T / factor.ds[:, None])
         return finite_product(_lu_solve(factor.lu, rhs, trans=1) / factor.ds[:, None])
 
@@ -117,7 +126,9 @@ def _units(
 ) -> tuple[FloatArray, ClusterCodes | None]:
     structure = state.design.structure
     if cluster is None:
-        return contracted_influence(state, rhs, rows=False, work=work), None
+        # Robust: the observation-level terms of the joint fit's observations.
+        terms = contracted_influence(state, rhs, rows=True, work=work)
+        return terms[robust_rows(structure)], None
     codes = cluster.codes
     if codes.shape != (structure.n_rows,) or np.any(codes < 0):
         raise ValueError("cluster codes must align with every original positional row")
@@ -144,7 +155,11 @@ def cancelled_covariance(
     *,
     work: WorkLog,
 ) -> tuple[ConventionCovariance, FloatArray, FloatArray | None, str | None]:
-    """Group sampling-unit sandwich, or a one-way original-row cluster sandwich.
+    """Robust row sandwich, group sampling-unit sandwich, or a one-way row cluster.
+
+    Robust (no cluster) sums the original-row terms of the observations of
+    :func:`powermean.inference.cancelled_hc.robust_rows`, as a joint robust
+    request does; a cluster nesting the cancelled groups sums group scores.
 
     Contributions and H are sums. The existing primitive's source-average adapter
     handles its own normalization. Neither weights nor n/G divisions are reapplied.

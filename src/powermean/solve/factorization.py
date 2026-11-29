@@ -77,7 +77,7 @@ class LuFactor(Protocol):
     """``scipy.linalg.lu_factor`` as S4 calls it."""
 
     def __call__(
-        self, a: FloatArray, /, *, check_finite: bool
+        self, a: FloatArray, /, *, check_finite: bool, overwrite_a: bool = False
     ) -> tuple[FloatArray, PivotArray]:
         """The factors ``L`` and ``U`` in one matrix, and the pivots."""
         ...
@@ -97,7 +97,13 @@ class Cholesky(Protocol):
     """``scipy.linalg.cholesky`` with the lower factor."""
 
     def __call__(
-        self, a: FloatArray, /, *, lower: bool, check_finite: bool
+        self,
+        a: FloatArray,
+        /,
+        *,
+        lower: bool,
+        check_finite: bool,
+        overwrite_a: bool = False,
     ) -> FloatArray:
         """The Cholesky factor of ``a``."""
         ...
@@ -211,20 +217,47 @@ def factorize(matrix: FloatArray, rcond_min: float) -> Factor:
     """
     if not np.isfinite(matrix).all():
         raise FloatingPointError("non-finite Jacobian")
-    absolute = np.abs(matrix)
+    owned = (
+        type(matrix) is np.ndarray
+        and matrix.ndim == 2
+        and matrix.shape[0] == matrix.shape[1] >= 512
+        and matrix.dtype == np.float64
+        and matrix.flags.c_contiguous
+    )
+    # Reuse the absolute matrix as an owned Fortran LU input on this path.
+    absolute = np.abs(matrix, order="F" if owned else "K")
     scale = np.sqrt(np.maximum(absolute.max(axis=0), absolute.max(axis=1)))
     if np.any(scale == 0):
+        del absolute
         raise SingularJacobianError("zero row/column in Jacobian")
-    scaled = matrix / scale[:, None] / scale[None, :]
+    if owned:
+        scaled = absolute
+        np.divide(matrix, scale[:, None], out=scaled)
+        scaled /= scale[None, :]
+        anorm = 0.0
+        for begin in range(0, scaled.shape[1], 128):
+            # At least two columns keeps the original strided row-sum order.
+            start = min(begin, scaled.shape[1] - 2)
+            panel = np.abs(scaled[:, start : begin + 128], order="C")
+            anorm = max(anorm, float(panel.sum(axis=0).max()))
+        del panel
+    else:
+        del absolute
+        scaled = matrix / scale[:, None]
+        scaled /= scale[None, :]
+        anorm = np.abs(scaled).sum(axis=0).max()
     with warnings.catch_warnings():
         warnings.simplefilter("error", linalg.LinAlgWarning)
         try:
-            lu = linalg.lu_factor(scaled, check_finite=False)
+            lu = (
+                linalg.lu_factor(scaled, check_finite=False, overwrite_a=True)
+                if owned
+                else linalg.lu_factor(scaled, check_finite=False)
+            )
         except linalg.LinAlgWarning as exc:  # exactly singular factor
             raise SingularJacobianError(str(exc)) from exc
     if np.any(np.diag(lu[0]) == 0):
         raise SingularJacobianError("zero pivot", 0.0)
-    anorm = np.abs(scaled).sum(axis=0).max()
     rcond, info = lapack.dgecon(lu[0], anorm, norm="1")
     if info != 0 or not np.isfinite(rcond):
         raise SingularJacobianError("condition estimate failed")
@@ -266,13 +299,28 @@ def symmetric_cholesky(matrix: FloatArray) -> FloatArray:
         ``C_sym`` is not positive definite in floating point: LAPACK's ``potrf`` met a
         leading minor that is not positive.
     """
+    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+        raise ValueError("Cholesky matrix must be square")
+    size = matrix.shape[0]
+    symmetric = np.empty((size, size), dtype=np.float64, order="F")
     with np.errstate(over="ignore"):
-        total = matrix + matrix.T
-    halves = 0.5 * matrix + 0.5 * matrix.T
-    symmetric = np.where(np.isinf(total), halves, 0.5 * total)
-    lower: FloatArray = linalg.cholesky(symmetric, lower=True, check_finite=False)
-    # Some LAPACK backends leave workspace entries in the unused upper triangle.
-    return np.tril(lower)
+        for first in range(0, size, 64):
+            columns = slice(first, first + 64)
+            left, right = matrix[:, columns], matrix[columns, :].T
+            panel = symmetric[:, columns]
+            np.add(left, right, out=panel)
+            overflow = np.isinf(panel)
+            if np.any(overflow):
+                panel[overflow] = 0.5 * left[overflow] + 0.5 * right[overflow]
+                np.multiply(panel, 0.5, out=panel, where=~overflow)
+            else:
+                panel *= 0.5
+    lower: FloatArray = linalg.cholesky(
+        symmetric, lower=True, check_finite=False, overwrite_a=True
+    )
+    for column in range(1, size):
+        lower[:column, column] = 0.0
+    return lower
 
 
 def forward_solve(lower: FloatArray, rhs: FloatArray) -> FloatArray:

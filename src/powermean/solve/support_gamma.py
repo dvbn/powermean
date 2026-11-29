@@ -54,8 +54,9 @@ strict witness on the current sample; an inconclusive result or a passing dual r
 nothing here.
 
 The all-positive structural certificate (decision D79, ``design/02_computation.md``,
-Section 4).  At ``omega = 1`` with ``PowerVariance(2)``, when every ``Z_i`` and every
-weight ``a_i`` is finite and strictly positive, ``P`` is every row: a candidate ``h``
+Section 4). With ``PowerVariance(2)`` at any finite nonzero order, when every transformed
+outcome ``Z_i`` and weight ``a_i`` is finite and strictly positive, ``P`` is every row.
+A candidate ``h``
 with ``h_P >= 0`` is nonnegative everywhere, so ``sum a_i h_i >= 0`` excludes the
 negative sum, and a zero total forces every ``h_i = 0``, excluding the strict zero-sum
 boundary, for any number of blocks, redundant or disconnected included.  It proves
@@ -77,8 +78,12 @@ invocation then stops with the reason :data:`ALL_POSITIVE` (status ``no_recessio
 no program and no charged call, after the empty-parameter refusal and before the
 nonzero guard.  The result's constructor requires that reason, and refuses any program,
 on exactly that domain, built by the analysis, directly or by ``dataclasses.replace``;
-a sample with a zero, another order, mutated or malformed fields never carries it, and
+a sample with a zero outcome, invalid order or malformed fields never carries it, and
 keeps the two programs, their controls, exact multiplier signs and raw checks unchanged.
+
+An optional exact overlap witness can resolve a stopped LP on the same sample.
+Its strictly positive rational loadings balance every original column exactly.
+The numerical LP report remains part of the invocation.
 """
 
 from __future__ import annotations
@@ -100,10 +105,9 @@ from powermean.solve.support_gamma_lp import (
     call,
     constraint_nonzeros,
     prepare,
-    stage_objective,
     usable,
-    within_limit,
 )
+from powermean.solve.support_gamma_overlap import GammaOverlap
 from powermean.solve.support_gamma_problem import GammaProblem, _same_bits
 from powermean.solve.support_gamma_structured import (
     calibrated_reports,
@@ -137,6 +141,7 @@ __all__ = [
     "all_positive",
     "analyze_recession",
     "ordinary_recession",
+    "overlap_first",
     "raise_for_recession",
 ]
 
@@ -147,6 +152,7 @@ STAGES: tuple[Stage, Stage] = ("negative", "zero_sum")
 # The reason of the all-positive structural certificate (D79): no program was run.
 ALL_POSITIVE = "all_positive"
 CELL_BALANCE = "exact_cell_balance"
+EXACT_OVERLAP = "exact_positive_overlap"
 # The refusal of a record that reads as that domain but does not admit freshly (D79.1).
 ADMISSION = "the all-positive sample must admit freshly as the record it is now"
 # Its detail when the freshly admitted record's own values are not the domain (D79.3).
@@ -159,6 +165,7 @@ STATUS: dict[str, Status] = {
     "empty_parameters": "no_recession",
     ALL_POSITIVE: "no_recession",
     CELL_BALANCE: "no_recession",
+    EXACT_OVERLAP: "no_recession",
 }
 BASELINE = LPControls(
     tolerance=1e-12, threshold=1e-8, feasibility=1e-8, max_iterations=1000
@@ -261,6 +268,18 @@ def _exact_cell_balance(problem: GammaProblem) -> bool:
     return True
 
 
+def _limited_lp(solves: tuple[Solve, ...], reason: str) -> bool:
+    """Whether an attempted LP stopped at its limit without recession evidence."""
+    if reason != "lp_failure" or not solves:
+        return False
+    report = solves[-1].report
+    return report.status == 1 and report.raised is None and not report.warnings
+
+
+class _InvalidOverlap(ValueError):
+    """A proposed exact overlap witness does not certify the admitted rows."""
+
+
 @dataclass(frozen=True, eq=False)
 class GammaResult:
     """One invocation's charged programs, evidence and stop on its bound sample.
@@ -269,7 +288,8 @@ class GammaResult:
     failed call included with the work before it; ``reason`` is why the invocation
     stopped: a kind, ``no_recession``, ``no_positive_rows``, ``empty_parameters``,
     ``all_positive``, ``range``, ``resource``, ``lp_failure``, ``lp_box``,
-    ``lp_constraints``, ``lp_objective`` or ``unresolved``.  The record requires every
+    ``lp_constraints``, ``lp_objective``, ``unresolved`` or ``exact_positive_overlap``.
+    The optional overlap witness can resolve a limited program. The record requires every
     report's controls
     to be its own and every report whose ``failure`` is empty to be usable, checks
     every retained witness and dual again on its sample and requires the reason its
@@ -280,6 +300,7 @@ class GammaResult:
     controls: LPControls
     solves: tuple[Solve, ...]
     reason: str
+    overlap: GammaOverlap | None = None
 
     def __post_init__(self) -> None:
         """Check the types, the order of the programs, the evidence and the reason.
@@ -303,6 +324,8 @@ class GammaResult:
             solves[0].continues and self.problem.positive.size
         ):
             raise ValueError("LP2 runs only after LP1's passing dual on positive rows")
+        if (self.reason == EXACT_OVERLAP) != (self.overlap is not None):
+            raise ValueError("exact overlap needs its own witness and reason")
         if self.reason != self._expected():
             raise ValueError("the reason is not the one the evidence determines")
 
@@ -345,17 +368,23 @@ class GammaResult:
             return None if solves else "empty_parameters"
         if _certified(problem):
             return None if solves else ALL_POSITIVE
-        nonzeros = constraint_nonzeros(problem)
-        if not within_limit(nonzeros):
-            return None if solves else "resource"
+        # R74 (PRESOLVE-2C): no fixed count of stored entries ends the analysis;
+        # an allocation that fails is the program's own lp_failure.
         data = _data(problem)
         if data is None:
             return None if solves else "range"
         if not solves:
             return None
         reason = _reason(problem, solves)
-        stacked = nonzeros + int(np.count_nonzero(stage_objective(data, "negative")))
-        return None if reason == "resource" and within_limit(stacked) else reason
+        if self.overlap is not None:
+            if (
+                _limited_lp(solves, reason)
+                and type(self.overlap) is GammaOverlap
+                and self.overlap.verifies(_admitted(problem))
+            ):
+                return EXACT_OVERLAP
+            raise _InvalidOverlap("the exact overlap witness does not balance this sample")
+        return reason
 
     @property
     def status(self) -> Status:
@@ -400,15 +429,15 @@ def _data(problem: GammaProblem) -> LPData | None:
 def _screened(problem: GammaProblem) -> bool:
     """Whether the record's own fields, as they are now, read as the domain of D79.
 
-    The cheap reading, raising nothing: ``PowerVariance(2)`` and ``omega = 1`` exactly;
-    a weight record of a declared kind; arrays of one shape, one finite, strictly
+    Require ``PowerVariance(2)`` at a finite nonzero order and a weight record of a
+    declared kind. Read aligned arrays with one finite, strictly
     positive ``Z`` and weight per row, a finite design and offset on those rows, one
     position per row and a grouping on them when there is one.
     """
     variance, omega, weights = problem.variance, problem.omega, problem.weights
     if type(variance) is not PowerVariance or variance.tau != 2.0:
         return False
-    if type(omega) is not float or omega != 1.0:
+    if type(omega) is not float or not np.isfinite(omega) or omega == 0.0:
         return False
     if not isinstance(weights, ObservationWeights) or weights.kind not in WEIGHT_KINDS:
         return False
@@ -538,7 +567,7 @@ def all_positive(problem: GammaProblem) -> bool:
     through its own constructor, holding the same sample bit for bit (correction
     D79.1), its blocks and grouping built again first (correction D79.2), and whose
     own owned values, as that fresh record stores them, are finite and strictly
-    positive (correction D79.3).  Any zero, other order, nonfinite, misaligned or
+    positive (correction D79.3).  Any zero outcome, invalid order, nonfinite, misaligned or
     malformed value (a complex or nonfinite array, a repeated or negative original
     position, a position that is not the grouping's, a frequency weight that is not an
     exact count, an undeclared kind, a wrong slope name, a block whose codes, counts or
@@ -579,7 +608,35 @@ def _solve(
     )
 
 
-def analyze_recession(problem: GammaProblem, controls: LPControls) -> GammaResult:
+def _finish(
+    problem: GammaProblem,
+    controls: LPControls,
+    data: LPData,
+    solves: tuple[Solve, ...],
+    *,
+    repair: bool = True,
+) -> GammaResult:
+    """Preserve the LP report and attach independently checked overlap evidence.
+
+    ``repair=False``: the overlap proposal of this problem was already tried and
+    failed (:func:`overlap_first`); it is deterministic, so it is not tried again.
+    """
+    reason = _reason(problem, solves)
+    try:
+        if repair and _limited_lp(solves, reason):
+            from powermean.solve.support_gamma_repair import propose_overlap
+
+            proposal = propose_overlap(problem, data, controls.max_iterations)
+            if proposal is not None:
+                return GammaResult(problem, controls, solves, EXACT_OVERLAP, proposal)
+    except (_InvalidOverlap, MemoryError):
+        proposal = None
+    return GammaResult(problem, controls, solves, reason)
+
+
+def analyze_recession(
+    problem: GammaProblem, controls: LPControls, *, _repair: bool = True
+) -> GammaResult:
     """One fresh recession analysis of the current sample under explicit controls.
 
     Parameters
@@ -609,34 +666,59 @@ def analyze_recession(problem: GammaProblem, controls: LPControls) -> GammaResul
         return GammaResult(*found, (), "empty_parameters")
     if _certified(problem):
         return GammaResult(*found, (), ALL_POSITIVE)
-    nonzeros = constraint_nonzeros(problem)
-    if not within_limit(nonzeros):
-        return GammaResult(*found, (), "resource")
+    # R74 (PRESOLVE-2C): no fixed count of stored entries (S6's 10,000,000-entry
+    # guard) refuses the analysis, and with it the fit, before the solve; an
+    # allocation that fails is the program's own lp_failure (support_gamma_lp).
     data = _data(problem)
     if data is None:
         return GammaResult(*found, (), "range")
     first = _solve(problem, data, "negative", controls)
     if not first.continues or not problem.positive.size:
-        return GammaResult(*found, (first,), _reason(problem, (first,)))
-    stacked = nonzeros + int(np.count_nonzero(stage_objective(data, "negative")))
-    if not within_limit(stacked):
-        return GammaResult(*found, (first,), "resource")
+        return _finish(*found, data, (first,), repair=_repair)
     solves = (first, _solve(problem, data, "zero_sum", controls))
-    return GammaResult(*found, solves, _reason(problem, solves))
+    return _finish(*found, data, solves, repair=_repair)
+
+
+def overlap_first(
+    problem: GammaProblem, controls: LPControls
+) -> tuple[GammaOverlap | None, GammaResult | None]:
+    """The analysis in the cheap order (owner's ruling R39, SCAN-C design c2).
+
+    The exact positive overlap first: a proposal whose strictly positive rational
+    loadings reproduce every original column total exactly
+    (:meth:`GammaOverlap.verifies` on the freshly admitted record) proves that
+    neither recession exists, with no program run; it is returned alone.  Otherwise
+    :func:`analyze_recession` runs unchanged, without trying the same deterministic
+    proposal a second time, and its result is returned alone: the verdict is the one
+    the analysis gives today.  A problem that the analysis settles before any program
+    (empty space, the all-positive certificate, the range guard) gets
+    that result, as today.
+    """
+    if not isinstance(problem, GammaProblem) or not isinstance(controls, LPControls):
+        raise ValueError("the analysis needs a GammaProblem and LPControls")
+    if _empty_space(problem) or _certified(problem):
+        return None, analyze_recession(problem, controls)
+    data = _data(problem)
+    if data is None:
+        return None, analyze_recession(problem, controls)
+    from powermean.solve.support_gamma_repair import propose_overlap  # noqa: PLC0415
+
+    try:
+        proposal = propose_overlap(problem, data, controls.max_iterations)
+    except MemoryError:
+        proposal = None
+    if proposal is not None and proposal.verifies(_admitted(problem)):
+        return proposal, None
+    return None, analyze_recession(problem, controls, _repair=False)
 
 
 def _checked_calibration(problem: GammaProblem, controls: LPControls) -> bool:
     """Verify both transient programs on this freshly constructed ordinary problem."""
     if not calibration_supported(problem):
         return False
-    nonzeros = constraint_nonzeros(problem)
-    if not within_limit(nonzeros):
-        return False
     try:
         data = _data(problem)
-        if data is None or not within_limit(
-            nonzeros + int(np.count_nonzero(stage_objective(data, "negative")))
-        ):
+        if data is None:
             return False
         reports = calibrated_reports(problem, data, controls)
         return reports is not None and calibrated_duals_pass(

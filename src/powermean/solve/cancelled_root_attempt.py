@@ -22,23 +22,19 @@ from powermean.model.variance import (
     cancelled_score_unit,
 )
 from powermean.solve.assessment import CertificateControls
-from powermean.solve.cancelled_certificate import (
-    CancelledScaleProvider,
-    materialize_hessian,
-    whitened_score,
-)
+from powermean.solve.cancelled_certificate import CancelledScaleProvider, newton_factor
+from powermean.solve.cancelled_merit import FixedMerit
 from powermean.solve.cancelled_operator import AttemptBounds
 from powermean.solve.cancelled_records import (
     CancelledCertificate,
     RootAttemptRecord,
     RootOptions,
 )
-from powermean.solve.factorization import factorize
+from powermean.solve.mixed_absorbed import MixedNewton
 from powermean.solve.options import SolverOptions
 from powermean.solve.root_kernel import (
     RootBudget,
     RootKernel,
-    Whitened,
     run_root_attempt,
 )
 from powermean.systems.admitted import CapturedFit
@@ -53,7 +49,7 @@ class _RootContext:
     """Shared solver context for root-Newton attempts and stages."""
 
     capture: CapturedFit
-    merit_cholesky: FloatArray
+    merit: FixedMerit
     options: SolverOptions
     root_options: RootOptions
     controls: CertificateControls
@@ -64,39 +60,50 @@ class _RootContext:
     initializer_certified: bool
     work: WorkLog
     history: list[CancelledCertificate]
+    mixed: MixedNewton | None = None
 
 
-def _newton_direction(ctx: _RootContext, state: IdentifiedState) -> FloatArray:
+def _newton_direction(
+    ctx: _RootContext, state: IdentifiedState, score_tolerance: float
+) -> FloatArray:
     """Compute the nonsymmetric root-Newton step ``H delta = S``."""
-    hessian = materialize_hessian(state, ctx.work, "root_hessian_materialization")
-    factor = ctx.work.run("root_lu", lambda: factorize(hessian, ctx.options.rcond_min))
+    mixed = ctx.mixed
+    if mixed is not None:
+        iterative = ctx.work.run(
+            "root_absorbed_direction", lambda: mixed.direction(state, score_tolerance)
+        )
+        if iterative is not None:
+            return iterative
+    factor = newton_factor(state, ctx.work, ctx.options.rcond_min)
     with np.errstate(over="raise", invalid="raise", divide="raise"):
         return finite_product(
-            ctx.work.run("root_direction_solve", lambda: factor.solve(state.score))
+            ctx.work.run(
+                "root_direction_solve",
+                lambda: factor.solve(state.score),
+            )
         )
 
 
 def root_kernel(ctx: _RootContext) -> RootKernel[IdentifiedState]:
     """The shared kernel with the cancelled seams of ``ctx`` and its live budget."""
+    # The native score and its correction check use the same outcome unit.
+    unit = cancelled_score_unit(ctx.capture.z, ctx.capture.obs_weights)
+    score_tolerance = ctx.options.gradient_tol * unit
 
     def equations(theta: FloatArray, variance: CancelledFamily) -> IdentifiedState:
         return ctx.capture.equations(theta, variance=variance)
 
     def direction(state: IdentifiedState) -> FloatArray:
-        return _newton_direction(ctx, state)
-
-    def whiten(score: FloatArray) -> Whitened:
-        return whitened_score(score, ctx.merit_cholesky, ctx.work)
+        return _newton_direction(ctx, state, score_tolerance)
 
     # The kernel's native criterion compares max |S| with gradient_tol, and the
     # cancelled moment is linear in the outcome: the tolerance is read in that unit,
     # so that the attempt stops at the same step whatever the unit (ruling 68).
-    unit = cancelled_score_unit(ctx.capture.z, ctx.capture.obs_weights)
     return RootKernel(
         equations,
         direction,
-        whiten,
-        replace(ctx.options, gradient_tol=ctx.options.gradient_tol * unit),
+        ctx.merit.whiten,
+        replace(ctx.options, gradient_tol=score_tolerance),
         ctx.root_options,
         ctx.budget,
         ctx.work,

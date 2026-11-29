@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, NamedTuple
 
 import numpy as np
@@ -11,7 +11,11 @@ import numpy as np
 from powermean.data.numeric_fit import NumericFit, NumericParts
 from powermean.data.sample_fe_state import FESample
 from powermean.fe.admission_records import WorkLog
-from powermean.fe.cancelled_joint_basis import _basis_from_cancelled_quotient
+from powermean.fe.cancelled_joint_basis import (
+    _QUOTIENT_CODE,
+    _QUOTIENT_ISSUER,
+    _basis_from_cancelled_quotient,
+)
 from powermean.fe.profile import ProfileState
 from powermean.model.variance import (
     CancelledFamily,
@@ -28,6 +32,8 @@ from powermean.solve.assessment import (
 )
 from powermean.solve.cancelled_certificate import (
     CancelledScaleProvider,
+    CertifiedCancelledPoint,
+    certified_again,
     certify_cancelled,
 )
 from powermean.solve.cancelled_operator import AttemptBounds
@@ -66,7 +72,7 @@ from powermean.solve.profiled_trigger import Admission, Trigger
 from powermean.solve.reduced_execution import ReducedExecution
 from powermean.solve.reduced_nonlinear import ConditionalSpace
 from powermean.solve.starts import Start
-from powermean.solve.status import NATIVE_STATUS
+from powermean.solve.status import NATIVE_STATUS, Status
 from powermean.systems.admitted import CapturedFit
 from powermean.systems.profiled import ProfiledProblem
 
@@ -156,6 +162,7 @@ def _assess_theta(
         work=ctx.work,
         variance=ctx.family,
     )
+    ctx.last_certified = certified
     ctx.history.append(certified.certificate)
     return certified.certificate.assessment()
 
@@ -283,8 +290,15 @@ def _quotient_program(
     problem = ProfiledProblem._from_numeric(numeric, variance)
     basis = work.run(
         "tau1_quotient_binding",
-        lambda: _basis_from_cancelled_quotient(
-            problem.grouping, geometry.structure, quotient[0]
+        lambda: (
+            _basis_from_cancelled_quotient(
+                problem.grouping, geometry.structure, quotient[0], _owner=numeric
+            )
+            if _basis_from_cancelled_quotient is _QUOTIENT_ISSUER
+            and _QUOTIENT_ISSUER.__code__ is _QUOTIENT_CODE
+            else _basis_from_cancelled_quotient(
+                problem.grouping, geometry.structure, quotient[0]
+            )
         ),
     )
     if basis is None:
@@ -292,7 +306,14 @@ def _quotient_program(
     space = ConditionalSpace.for_problem(problem, basis)
     if space is None or space.block != 0:
         return None
-    return _ReducedProgram(problem, space, ReducedExecution._from_owned(problem, basis))
+    # The mixed solve already keeps the cancelled geometry. Use the ordinary
+    # emitter without also retaining the joint pair mappings during each factor.
+    execution = (
+        ReducedExecution(problem, basis)
+        if geometry.structure.block_sizes
+        else ReducedExecution._from_owned(problem, basis)
+    )
+    return _ReducedProgram(problem, space, execution)
 
 
 def _solve_with_quotient(
@@ -330,7 +351,11 @@ def _reduced_setup(
         and start is None
         and type(family) is PowerVariance
         and options == _DEFAULT_SOLVER
-        and absorbed == _DEFAULT_PROFILED
+        # The exact FE basis backend never reaches this solve: any value of it is
+        # the default organization here.
+        and type(absorbed) is AbsorbedOptions
+        and replace(absorbed, basis_backend=_DEFAULT_PROFILED.basis_backend)
+        == _DEFAULT_PROFILED
         and solve_profiled is _PROFILED_SOLVE
         and newton_profiled._problem is _PROFILED_PROBLEM
         and _build_bridge_layout is _BRIDGE_LAYOUT
@@ -346,6 +371,38 @@ def _reduced_setup(
     except (ValueError, FloatingPointError, MemoryError, np.linalg.LinAlgError):
         # Only preparation failed. The ordinary preparation owns the refusal.
         return None
+
+
+def _reuse_last_certified(
+    ctx: _Tau1Context | None,
+    theta: FloatArray,
+    controls: CertificateControls,
+    *,
+    allow: bool,
+) -> CertifiedCancelledPoint | None:
+    held = ctx.last_certified if ctx is not None and allow else None
+    certified = (
+        certified_again((held,), theta)
+        if held is not None and held.certificate.controls == controls
+        else None
+    )
+    if certified is None and ctx is not None:
+        ctx.last_certified = None
+    return certified
+
+
+def _tau1_status(
+    native_reason: NativeReason,
+    certified: CertifiedCancelledPoint,
+    *,
+    no_evaluated_point: bool,
+    message: str,
+) -> Status:
+    if no_evaluated_point:
+        return NATIVE_STATUS[native_reason]
+    if message:
+        return "solver_error"
+    return certified.certificate.status(native_reason)
 
 
 def solve_cancelled_tau1(
@@ -433,23 +490,27 @@ def solve_cancelled_tau1(
         iters = 0 if candidate is None else candidate.iterations
         theta, native_reason = fb, "numerical_breakdown"
 
-    certified = certify_cancelled(
-        capture,
-        theta,
-        controls,
-        bounds=cb,
-        reported=reported,
-        work=work,
-        variance=family,
+    certified = _reuse_last_certified(
+        ctx, theta, controls, allow=not (no_evaluated_point or message)
     )
-    history.append(certified.certificate)
+    if certified is None:
+        certified = certify_cancelled(
+            capture,
+            theta,
+            controls,
+            bounds=cb,
+            reported=reported,
+            work=work,
+            variance=family,
+        )
+        history.append(certified.certificate)
     evals = _candidate_evaluations(candidate, len(history))
-    if no_evaluated_point:
-        status = NATIVE_STATUS[native_reason]
-    elif message:
-        status = "solver_error"
-    else:
-        status = certified.certificate.status(native_reason)
+    status = _tau1_status(
+        native_reason,
+        certified,
+        no_evaluated_point=no_evaluated_point,
+        message=message,
+    )
     return Tau1SolveResult(
         certified,
         tuple(history),

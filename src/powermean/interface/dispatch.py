@@ -24,10 +24,10 @@ tolerance or sample and no second acceptance policy:
   one (the plain mean of ``Z`` in the intercept, zero slopes) or the user's vector on
   the reported scale mapped to the solver's coordinates by the accepted forward map
   of the order scale; the convex Newton solver runs with the resolved options and
-  the :class:`~powermean.solve.certificate.CertificateAssessor` of its retry, whose
-  provider reports corrections and standard errors by the direct map of the order
-  scale; and :func:`~powermean.solve.status.conclude` certifies the retained
-  candidate afresh.  Native success of the solver certifies nothing;
+  independent certificate of its retry.
+  :func:`~powermean.solve.status.solve_convex_conclusion` reuses a passing
+  assessment only at the same retained point and equation. Native success
+  of the solver certifies nothing;
 - zero order: the log response, the raw offset and the accepted SVD solve of
   :func:`powermean.solve.linear.solve`; the point is certified afresh against the
   original linear equation (:func:`~powermean.solve.linear_status.conclude_linear`),
@@ -106,18 +106,25 @@ from powermean.errors import (
     SpecificationError,
 )
 from powermean.inference.hc import HCPreflight
+from powermean.inference.vcov import CovarianceWarning as PrimitiveCovarianceWarning
 from powermean.interface.options import Specification
 from powermean.interface.preparation import PreparedProblem
 from powermean.model.variance import FloatArray, NB2Variance, PowerVariance
 from powermean.results.handoff import (
     Handoff,
     bind,
+    linear_equation,
     linear_problem_of,
     linear_solve_of,
     system_of,
 )
 from powermean.results.indefinite import NOTE as INDEFINITE
-from powermean.results.ordinary_support import recession, separation
+from powermean.results.ordinary_support import (
+    ppml_separated,
+    recession,
+    separation,
+    unconfirmed,
+)
 from powermean.results.point import (
     fit_preflight,
     frequency_of,
@@ -126,17 +133,23 @@ from powermean.results.point import (
 )
 from powermean.results.result import Result, not_certified
 from powermean.solve.cancelled_records import RootOptions
-from powermean.solve.certificate import CertificateAssessor, outside_convex
+from powermean.solve.certificate import outside_convex
 from powermean.solve.iols.candidate import refuse_iols, solve_iols
 from powermean.solve.iols.normalization import IolsScaleFailure, IolsScaleFloorError
 from powermean.solve.iols.options import IolsOptions
 from powermean.solve.joint_root import solve_joint_root
 from powermean.solve.linear_status import conclude_linear
-from powermean.solve.newton_convex import solve as newton_solve
 from powermean.solve.no_point import StartFailure
 from powermean.solve.reported import ReportedScaleProvider
 from powermean.solve.starts import Start, automatic_start, user_start
-from powermean.solve.status import Conclusion, conclude
+from powermean.solve.status import Conclusion, conclude, solve_convex_conclusion
+from powermean.solve.support import BASELINE
+from powermean.solve.support_light import (
+    UNCONFIRMED,
+    LightScreen,
+    flagged_controls,
+    light_separation,
+)
 from powermean.systems.joint import JointSystem
 
 if TYPE_CHECKING:
@@ -297,14 +310,13 @@ def _power_handoff(
         if isinstance(start, StartFailure):
             failure = start
         else:
-            candidate = newton_solve(
+            conclusion = solve_convex_conclusion(
                 system,
+                sample,
                 start,
                 specification.options,
-                assess=CertificateAssessor(reported=provider, frequency=frequency),
-            )
-            conclusion = conclude(
-                system, candidate, reported=provider, frequency=frequency
+                reported=provider,
+                frequency=frequency,
             )
     return Handoff(
         specification.estimator,
@@ -335,18 +347,28 @@ def _linear_handoff(
     """
     if specification.start is not None:
         mapped_start(sample, specification.start)
-    linear = linear_problem_of(sample)
-    solved = linear_solve_of(sample)
+    working, chart = linear_equation(sample, problem.frame.columns.offset is not None)
+    linear = linear_problem_of(working, chart)
+    solved = linear_solve_of(working, chart)
     candidate = solved.candidate
     frequency = frequency_of(sample)
-    provider = linear_provider(sample, specification.inference, solved)
-    conclusion = conclude_linear(
-        linear,
-        candidate,
-        specification.options,
-        reported=provider,
-        frequency=frequency,
-    )
+    provider = linear_provider(working, specification.inference, solved)
+    # A preliminary rounded equation can have zero variance even though the
+    # stored outcomes or offsets vary. The final bound covariance emits its
+    # own diagnostics, including a genuine singular or zero covariance.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"^Covariance diagnostics:",
+            category=PrimitiveCovarianceWarning,
+        )
+        conclusion = conclude_linear(
+            linear,
+            candidate,
+            specification.options,
+            reported=provider,
+            frequency=frequency,
+        )
     return Handoff(
         specification.estimator,
         problem.frame,
@@ -531,13 +553,39 @@ def _ordinary_power_handoff(
     variance = estimator.variance
     support = None
     gamma = None
-    if isinstance(variance, NB2Variance) or (
+    screens: tuple[LightScreen, ...] = ()
+    # R60, R61, R68, R80: by default Stata's light screens run at every power as
+    # detectors; when they flag a row the exact separation analysis decides (PPML's,
+    # recorded by its rows, for a family outside the M1.7 cone), and when they flag
+    # none nothing else runs.  sample_analysis="exact" keeps the base walk.
+    cone = isinstance(variance, NB2Variance) or (
         isinstance(variance, PowerVariance) and 1 <= variance.tau < 2
-    ):
-        support = separation(sample, problem.frame.base, variance)
+    )
+    exact = specification.sample_analysis == "exact"
+    screen = None if exact else _light_screen(sample)
+    flags = screen is not None
+    base = problem.frame.base
+    if cone and exact:
+        support = separation(sample, base, variance)
         sample = support.sample
-    if isinstance(variance, PowerVariance) and variance.tau == 2:
+    elif cone and screen is not None:
+        support = separation(sample, base, variance, flagged_controls(BASELINE))
+        if support.unresolved:
+            # R85: not decided within the bounded effort: the flagged rows go.
+            sample, screens, support = (*unconfirmed(sample, base, screen), None)
+        else:
+            sample = support.sample
+    elif screen is not None:
+        found = ppml_separated(sample, base)
+        sample, screens = unconfirmed(sample, base, screen) if found is None else found
+    elif exact and isinstance(variance, PowerVariance) and variance.tau == 2:
         gamma = recession(sample, variance)
+    dropped = sum(int(s.removed.sum()) for s in screens if UNCONFIRMED in s.notes)
+    if dropped:
+        warnings.warn(
+            CoverageWarning("coverage.separation_unconfirmed", {"rows": dropped}),
+            stacklevel=stacklevel + 1,
+        )
     refused = gamma is not None or (
         support is not None and (support.exhausted is not None or support.unresolved)
     )
@@ -545,6 +593,15 @@ def _ordinary_power_handoff(
         sample = _identified(sample, stacklevel)
     computation = _computation(sample, specification)
     steps = () if support is None else support.steps
+    record = (
+        "exact"
+        if exact
+        else "light_flagged_unresolved"
+        if dropped
+        else "light_flagged"
+        if flags
+        else "light"
+    )
     if refused:
         if specification.start is not None:
             mapped_start(sample, specification.start)
@@ -559,13 +616,27 @@ def _ordinary_power_handoff(
             offset_design=problem.offset_design,
             support=steps,
             recession=gamma,
+            sample_analysis=record,
         )
     preflight = fit_preflight(sample, specification.inference)
     _coverage(sample, specification, stacklevel)
     handoff = _power_handoff(
         problem, sample, specification, computation, preflight=preflight
     )
-    return replace(handoff, support=steps) if steps else handoff
+    if screens:
+        return replace(handoff, light=screens, sample_analysis=record)
+    if steps:
+        return replace(handoff, support=steps, sample_analysis=record)
+    return replace(handoff, sample_analysis=record)
+
+
+def _light_screen(sample: OrderSample) -> LightScreen | None:
+    """Stata's light screens on a sample without fixed effects, if they flag a row."""
+    z = sample.problem.response
+    if not np.any(z == 0):
+        return None
+    screen = light_separation(z, sample.data.design)
+    return screen if screen.removed.any() else None
 
 
 def _identified(sample: OrderSample, stacklevel: int) -> OrderSample:

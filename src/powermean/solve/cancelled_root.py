@@ -25,12 +25,14 @@ from powermean.solve.assessment import Assessment, certificate_controls
 from powermean.solve.cancelled_certificate import (
     CancelledScaleProvider,
     CertifiedCancelledPoint,
-    build_merit_cholesky,
     certify_cancelled,
     failed_root_result,
     root_initializer,
 )
+from powermean.solve.cancelled_gamma_support import GammaSupport
+from powermean.solve.cancelled_merit import FixedMerit
 from powermean.solve.cancelled_operator import AttemptBounds
+from powermean.solve.cancelled_ppml_origin import ppml_continuation
 from powermean.solve.cancelled_records import (
     CONTINUATION_POLICIES,
     MERIT_METRICS,
@@ -43,6 +45,7 @@ from powermean.solve.cancelled_records import (
     RootOptions,
     RootSolveResult,
     RootStageRecord,
+    resolve_absorbed_options,
     resolve_root_options,
 )
 from powermean.solve.cancelled_root_attempt import (
@@ -51,6 +54,7 @@ from powermean.solve.cancelled_root_attempt import (
     _run_root_attempt,
     root_kernel,
 )
+from powermean.solve.mixed_absorbed import MixedNewton
 from powermean.solve.newton_trace import NativeReason
 from powermean.solve.options import SolverOptions
 from powermean.solve.root_kernel import (
@@ -94,7 +98,7 @@ def _certify_stage_point(
         reported=ctx.reported,
         work=ctx.work,
         variance=stage_variance,
-        merit_cholesky=ctx.merit_cholesky,
+        merit_cholesky=ctx.merit.lower,
         merit_metric=ctx.root_options.merit_metric,
     )
     ctx.history.append(certified.certificate)
@@ -189,6 +193,8 @@ def _run_continuation_fallback(
     target_variance: CancelledFamily,
     theta_start: FloatArray,
     direct: RootStageRecord,
+    *,
+    automatic: bool = False,
 ) -> tuple[tuple[RootStageRecord, ...], RootStageRecord, bool]:
     """Execute the lazy continuation schedule from ``theta_start`` when applicable."""
     opened = StageOutcome(
@@ -201,8 +207,24 @@ def _run_continuation_fallback(
         direct.evaluations,
     )
     stages, final, used = run_continuation(
-        _root_run(ctx), target_variance, theta_start, opened, origin=GAMMA_ORIGIN
+        _root_run(ctx),
+        target_variance,
+        theta_start,
+        opened,
+        origin=GAMMA_ORIGIN,
+        refine=True,
     )
+    if (
+        automatic
+        and not final.certified.certificate.accepted
+        and ctx.root_options.continuation == "fallback"
+        and (not ctx.initializer_certified or isinstance(target_variance, NB2Variance))
+        and ctx.budget.used < ctx.budget.limit
+        and ctx.iter_budget.used < ctx.iter_budget.limit
+    ):
+        stages, final, used = ppml_continuation(
+            _root_run(ctx), target_variance, theta_start, opened
+        )
     records = tuple(
         direct if stage is opened else _stage_record(stage) for stage in stages
     )
@@ -239,8 +261,20 @@ def solve_cancelled_root(
     )
     cb, ctrl = eb.certificate, certificate_controls(options)
     history: list[CancelledCertificate] = []
+    geometry = capture.admission.geometry
+    retained = geometry.design.structure.block_sizes
+    support = (
+        GammaSupport(geometry, capture.z, eb.attempt or cb, work) if retained else None
+    )
     init_rec, init_lower = root_initializer(
-        capture, options, eb, reported=reported, work=work, history=history, start=start
+        capture,
+        options,
+        eb,
+        reported=reported,
+        work=work,
+        history=history,
+        start=start,
+        support=support,
     )
     if init_rec.kind == "gamma_tau2" and not init_rec.certified:
         # The Gamma equation has no certified root on this sample; that says nothing
@@ -256,20 +290,22 @@ def solve_cancelled_root(
             # factor forms is decided by rounding, hence by the outcome's unit (ruling
             # 68).  The Gram metric of the design is used at the zero start.
             ro = replace(ro, merit_metric="gram")
-    merit_chol: FloatArray | None = None
+    absorbed = resolve_absorbed_options(eb.absorbed if retained else None)
+    merit: FixedMerit | None = None
     if init_rec.kind != "gamma_tau2" or init_rec.certified:
         try:
-            merit_chol = build_merit_cholesky(
+            merit = FixedMerit.bind(
                 capture,
-                init_rec.point,
-                ro.merit_metric,
-                work,
-                init_rec.certificate,
-                lower=init_lower,
+                init_rec,
+                init_lower,
+                kind=ro.merit_metric,
+                controls=absorbed,
+                work=work,
+                support=support,
             )
         except (np.linalg.LinAlgError, FloatingPointError, ValueError):
-            merit_chol = None
-    if merit_chol is None:
+            merit = None
+    if merit is None:
         fc, fr = failed_root_result(
             capture,
             variance,
@@ -283,12 +319,13 @@ def solve_cancelled_root(
         history.append(fc.certificate)
         return replace(fr, history=tuple(history))
 
-    ms = FloatStorage.store(merit_chol)
+    del init_lower
     rem_ev = _RootBudget(max(0, options.max_evaluations - init_rec.evaluations))
     rem_it = _RootBudget(max(0, options.max_iter - init_rec.iterations))
+    mixed = MixedNewton(capture, absorbed) if retained else None
     ctx = _RootContext(
         capture,
-        ms.view(),
+        merit,
         options,
         ro,
         ctrl,
@@ -299,13 +336,14 @@ def solve_cancelled_root(
         init_rec.certified,
         work,
         history,
+        mixed,
     )
     direct = _run_root_stage(ctx, variance, init_rec.point)
     stages, final_st, cont = _run_continuation_fallback(
-        ctx, variance, init_rec.point, direct
+        ctx, variance, init_rec.point, direct, automatic=init_rec.kind != "user_start"
     )
     final = final_st.certified
-    if cont and stages[-1].variance != variance:
+    if cont and stages[-1] is not final_st:
         final = _certify_stage_point(ctx, variance, final.certificate.gamma)
     final_status = final.certificate.status(final_st.attempts[final_st.retained].native)
     r_it = sum(st.iterations for st in stages)
@@ -317,7 +355,7 @@ def solve_cancelled_root(
         final_status,
         ro.merit_metric,
         replace(ro),
-        ms,
+        merit.lower,
         init_rec,
         stages,
         cont,

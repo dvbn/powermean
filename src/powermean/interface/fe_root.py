@@ -16,15 +16,16 @@ and the collinearity analysis, no existence analysis and no deletion for it.  It
 the authoritative sample of the fit and of its initializer alike.
 
 The initializer (:func:`convex_runner`).  The nearest convex member of the family on
-that very sample object, by the organization the fit requested and its unchanged
-solver, options, automatic start and private within-fit assessment handoff, audited
-as the convex joint route audits its candidate.  Its trigger
+that very sample object, by the requested organization and its native convergence
+controls. R41 removes certification and its assessment-driven polish retry from the
+start; the recorded initializer options therefore have retry=0. Only the selected
+root result is certified. Its trigger
 (:class:`SameSampleTrigger`) is the coordinator's recorded recomposition call of the
 fit's own outcome with the family's TIGHTER controls: the rank-only request of the
 target refuses existence controls before any analysis, and that refusal is the
 call's recorded failure.  Nothing is recomposed, adopted or dropped; the solver
 reads the record as it reads any trigger's, and an alarm leaves the initializer
-uncertified, so that no root stage opens.
+unconverged, so that no root stage opens.
 
 The coverage (:func:`coverage_warning`).  ``tau < 1``, or ``tau > 2`` with a zero
 outcome on the composed sample, emits the existing ``coverage.outside_bbp`` warning
@@ -46,16 +47,16 @@ from powermean.interface.sample import (
 )
 from powermean.interface.sample_records import RecordedTrace, SampleRecorder
 from powermean.model.variance import FloatArray, PowerVariance
-from powermean.results.absorbed_assessment_handoff import AssessmentHandoff
 from powermean.solve import newton_absorbed, newton_profiled
 from powermean.solve.absorbed_certificate import CandidateAudit, audit_root_candidate
+from powermean.solve.absorbed_certificate_history import index_history, profiled_history
 from powermean.solve.absorbed_certificate_scale import FEScaleProvider
 from powermean.solve.absorbed_root import ConvexFit, ConvexRunner, solve_absorbed_root
 from powermean.solve.cancelled_records import RootOptions
 from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.newton_absorbed import IndexCandidate
 from powermean.solve.newton_profiled import ProfiledCandidate
-from powermean.solve.options import SolverOptions
+from powermean.solve.options import SolverOptions, root_initializer_options
 from powermean.solve.profiled_trigger import TriggerRequest
 
 
@@ -96,43 +97,56 @@ def convex_runner(
     sample: FESample,
     options: SolverOptions,
     absorbed: AbsorbedOptions,
-    scale: FEScaleProvider,
+    scale: FEScaleProvider,  # noqa: ARG001 -- retain the private callback signature
     outcome: SampleOutcome,
+    *,
+    owned: ConvexRunner | None = None,
 ) -> ConvexRunner:
     """The same-sample convex fit of the requested organization (module docstring).
 
-    The solver call and audit of the convex joint dispatch, unchanged, on ``sample``
-    at the convex variance given, with :class:`SameSampleTrigger` of ``outcome``.
+    The native convex solve on ``sample`` with :class:`SameSampleTrigger` of
+    ``outcome``. R41 retains its native convergence and history, without certificate
+    assessments or their retry. A profiled initializer keeps its same final profile
+    and equation/alarm checks without the result-only cold slope projection (R43).
     """
+    if owned is not None:
+        return owned
+    initializer_options = root_initializer_options(options)
 
     def run(variance: PowerVariance) -> ConvexFit:
-        assessor = AssessmentHandoff(absorbed, scale)
         trigger = SameSampleTrigger(outcome)
         candidate: IndexCandidate | ProfiledCandidate
         if absorbed.absorbed == "index":
             candidate = newton_absorbed.solve(
                 sample,
                 variance,
-                options,
+                initializer_options,
                 absorbed,
                 trigger=trigger,
                 admit=admitted_outcome,
-                assess=assessor,
             )
         else:
             candidate = newton_profiled.solve(
                 sample,
                 variance,
-                options,
+                initializer_options,
                 absorbed,
                 trigger=trigger,
                 admit=admitted_outcome,
-                assess=assessor,
+                _final_work_purpose="root_initializer",
+                _root_initializer_restart=options.retry == 1,
             )
-        audit, _ = assessor.audit(candidate, scale=scale)
-        return candidate, audit
+        history = (
+            index_history(candidate)
+            if type(candidate) is IndexCandidate
+            else profiled_history(candidate, purpose="root_initializer")
+        )
+        return candidate, history
 
     return run
+
+
+_CONVEX_RUNNER = convex_runner
 
 
 def coverage_warning(
@@ -159,7 +173,7 @@ def coverage_warning(
     )
 
 
-def root_audit(
+def root_audit(  # noqa: PLR0913 -- explicit same-sample initializer at this boundary
     sample: FESample,
     variance: PowerVariance,
     options: SolverOptions,
@@ -169,17 +183,21 @@ def root_audit(
     scale: FEScaleProvider,
     outcome: SampleOutcome,
     start: FloatArray | None,
+    owned_convex: ConvexRunner | None = None,
 ) -> CandidateAudit:
     """Solve the joint FE equation outside ``[1, 2]`` and audit its candidate.
 
     The caller's mapped slopes, or the same-sample convex initializer; the root
     solve; :func:`~powermean.solve.absorbed_certificate.audit_root_candidate`.
     """
-    convex = (
-        None
-        if start is not None
-        else convex_runner(sample, options, absorbed, scale, outcome)
-    )
+    convex = None
+    if start is None:
+        if owned_convex is not None and convex_runner is _CONVEX_RUNNER:
+            convex = convex_runner(
+                sample, options, absorbed, scale, outcome, owned=owned_convex
+            )
+        else:
+            convex = convex_runner(sample, options, absorbed, scale, outcome)
     candidate = solve_absorbed_root(
         sample,
         variance,

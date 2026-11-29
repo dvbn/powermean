@@ -65,7 +65,12 @@ from powermean.data.request_values import OMITTED, Omitted, given
 from powermean.data.retained import OrderSample
 from powermean.data.specs import Inference
 from powermean.errors import SpecificationError
-from powermean.inference.contributions import Influence, joint_influence
+from powermean.inference.bread import Bread
+from powermean.inference.contributions import (
+    Influence,
+    expected_joint_influence,
+    joint_influence,
+)
 from powermean.inference.linear_provider import fresh_linear_influence
 from powermean.inference.multiway import MultiwayCovariance
 from powermean.results.covariance import cluster_codes, frequency_of
@@ -78,7 +83,7 @@ from powermean.results.retained_inference import (
 )
 from powermean.solve.linear_evaluation import LinearEvaluation
 from powermean.solve.reported import ReportedScale
-from powermean.systems.joint import JointEvaluation, SamplingUnits
+from powermean.systems.joint import JointEvaluation, JointSystem, SamplingUnits
 
 # The notes that describe a reported matrix that decision D4's adjustment replaced.
 ADJUSTED = "covariance.psd_adjusted"
@@ -95,6 +100,7 @@ def bound_request(
     clusters: ClusterRequest,
     *,
     ssc: str | ConventionValues | Omitted = OMITTED,
+    bread: Bread = "observed",
 ) -> InferenceRequest:
     """The engine's request of a typed cluster request, bound to the sample's rows.
 
@@ -108,11 +114,13 @@ def bound_request(
     ssc : str, ConventionValues or OMITTED, optional
         The explicit convention of the request; omitted, the convention in force
         decides (the default at the fit, the fit's after it).
+    bread : {"observed", "expected"}, default "observed"
+        The bread of the slope influence.
 
     Returns
     -------
     InferenceRequest
-        The request with one bound dimension per requested one and the observed bread.
+        The request with one bound dimension per requested one and ``bread``.
 
     Raises
     ------
@@ -121,28 +129,35 @@ def bound_request(
         ``specification.cluster_missing_values`` for a dimension.
     """
     codes = tuple(cluster_codes(sample, name) for name in clusters.dimensions)
-    return InferenceRequest.from_cluster_request(clusters, codes, ssc=ssc)
+    return InferenceRequest.from_cluster_request(clusters, codes, ssc=ssc, bread=bread)
 
 
 def engine_request(inference: Inference) -> bool:
     """Whether the request of a fit is answered by the engine (module docstring).
 
-    A typed cluster request, or the robust covariance with an explicit ``ssc``; the
-    robust covariance without one, the cluster variable of the first milestone and a
-    named HC method keep their own providers and records.
+    A typed cluster request, any robust or cluster request with expected bread, or the
+    robust covariance with an explicit ``ssc``; the observed-bread robust covariance
+    without an explicit ``ssc``, the observed-bread cluster variable of the first
+    milestone and a named HC method keep their own providers and records.
     """
-    if inference.clusters is not None:
+    if inference.method is not None:
+        return False
+    if inference.clusters is not None or inference.bread != "observed":
         return True
     return inference.covariance == "robust" and given(inference.ssc)
 
 
 def fit_request(sample: OrderSample, inference: Inference) -> InferenceRequest:
     """The engine's request of a fit (:func:`engine_request`), bound to its rows."""
-    clusters = inference.clusters
-    if inference.covariance == "cluster" and clusters is not None:
-        return bound_request(sample, clusters, ssc=inference.ssc)
     if not engine_request(inference):
         raise ValueError("the request of the fit is not answered by the engine")
+    if inference.covariance == "cluster":
+        clusters = inference.clusters
+        if clusters is None:
+            if inference.cluster is None:
+                raise ValueError("a cluster request names its dimensions")
+            clusters = ClusterRequest((inference.cluster,))
+        return bound_request(sample, clusters, ssc=inference.ssc, bread=inference.bread)
     return InferenceRequest("robust", ssc=inference.ssc, bread=inference.bread)
 
 
@@ -183,14 +198,28 @@ def cluster_preflight(sample: OrderSample, inference: Inference) -> InferenceReq
 
 
 def _scale(
-    sample: OrderSample, request: InferenceRequest, influence: Influence
+    sample: OrderSample,
+    request: InferenceRequest,
+    influence: Influence,
+    *,
+    linear: bool = False,
 ) -> ReportedScale:
     """The reported scale of the request at the candidate of ``influence``."""
     answered = candidate_nofe_inference(sample, influence, request, notes=False)
+    rank = None
+    if linear and not answered.adjusted:
+        found = (
+            answered.covariance
+            if answered.covariance is not None
+            else answered.multiway
+        )
+        if found is not None:
+            rank = found.estimate.rank
     return ReportedScale(
         gamma=influence.gamma,
         standard_errors=answered.standard_errors,
         order=sample.order_scale,
+        covariance_rank=rank,
     )
 
 
@@ -204,6 +233,8 @@ class ClusterScale:
         The sample of the fit, whose rows the request is bound to.
     request : InferenceRequest
         The bound request of the fit (:func:`cluster_preflight`).
+    system : JointSystem, optional
+        The fit's owner of the design and weights used by a direct row action.
 
     Notes
     -----
@@ -215,10 +246,18 @@ class ClusterScale:
 
     sample: OrderSample
     request: InferenceRequest
+    system: JointSystem | None = None
 
     def __call__(self, evaluation: JointEvaluation, /) -> ReportedScale:
         """The record at ``evaluation.gamma``, from that evaluation alone."""
-        influence = joint_influence(evaluation, frequency=frequency_of(self.sample))
+        builder = (
+            joint_influence
+            if self.request.bread == "observed"
+            else expected_joint_influence
+        )
+        influence = builder(
+            evaluation, frequency=frequency_of(self.sample), system=self.system
+        )
         return _scale(self.sample, self.request, influence)
 
 
@@ -250,7 +289,7 @@ class LinearClusterScale:
         influence = fresh_linear_influence(
             evaluation, frequency=frequency_of(self.sample)
         )
-        return _scale(self.sample, self.request, influence)
+        return _scale(self.sample, self.request, influence, linear=True)
 
 
 def _diagnostics(
@@ -343,7 +382,12 @@ def answer_record(
 
 
 def fit_record(
-    sample: OrderSample, inference: Inference, influence: Influence
+    sample: OrderSample,
+    inference: Inference,
+    influence: Influence,
+    *,
+    evaluation: JointEvaluation | None = None,
+    system: JointSystem | None = None,
 ) -> CovarianceRecord:
     """The record of the engine request of a fit at its certified point.
 
@@ -352,10 +396,17 @@ def fit_record(
     sample : OrderSample
         The sample of the fit.
     inference : Inference
-        The typed cluster request of the fit, or its robust request with an explicit
-        ``ssc`` (:func:`engine_request`).
+        The typed cluster request of the fit, or its robust or cluster request with an
+        explicit ``ssc`` or expected ``bread`` (:func:`engine_request`).
     influence : Influence
-        The influence record of the certificate's fresh evaluation at the point.
+        The observed influence record of the certificate's fresh evaluation at the
+        point (or linear evaluation where observed and expected breads coincide).
+    evaluation : JointEvaluation, optional
+        The certificate's fresh joint evaluation, used when ``inference.bread`` is
+        ``"expected"``.
+    system : JointSystem, optional
+        The fit's owner of the active design and weights, used when an
+        ill-conditioned expected bread requires orthogonal QR action.
 
     Returns
     -------
@@ -364,7 +415,12 @@ def fit_record(
         record names no cluster.
     """
     request = fit_request(sample, inference)
-    answered = candidate_nofe_inference(sample, influence, request)
+    used = influence
+    if request.bread == "expected" and evaluation is not None:
+        used = expected_joint_influence(
+            evaluation, frequency=frequency_of(sample), system=system
+        )
+    answered = candidate_nofe_inference(sample, used, request)
     dimensions = inference.dimensions
     return answer_record(answered, cluster_label(dimensions) if dimensions else None)
 

@@ -744,18 +744,27 @@ def _sweeps(
     *,
     target: _Target,
     max_sweeps: int,
+    _checked_cold: tuple[_Point, Work] | None = None,
 ) -> _Outcome:
     """Forward sweeps of forced visits from the cold ``start``, all blocks checked.
 
     With one block this is the direct visit: one sweep, one visit, then the check.
+    The private checked-cold pair is local to the same prepared weights and target:
+    its complete original predicate has just failed, so no check is replayed.
     """
     order = forward_order(prepared.n_blocks)
-    point = start
-    work = Work().checked(point.passes)
+    point, work = (
+        (start, Work().checked(start.passes))
+        if _checked_cold is None
+        else _checked_cold
+    )
+    check_cold = _checked_cold is None
     while True:
-        settled, point, work = _settled(prepared, point, work, target)
-        if settled is not None:
-            return settled
+        if check_cold:
+            settled, point, work = _settled(prepared, point, work, target)
+            if settled is not None:
+                return settled
+        check_cold = True
         if work.sweeps + 1 > max_sweeps:
             return _budget_outcome(point, work, max_sweeps, 1)
         work = work.reserved(1)
@@ -833,14 +842,18 @@ def _start(
     *,
     target: _Target,
     max_sweeps: int,
+    _checked_cold: tuple[_Point, Work] | None = None,
 ) -> _Outcome | _Progress:
-    """The initial check and, if it fails and the budget admits, the forced ``r``."""
+    """The initial predicate (or its same-call failed check), then forced ``r``."""
     sweeps, _ = operator_cost(prepared.n_blocks)
-    point = start
-    work = Work().checked(point.passes)
-    settled, point, work = _settled(prepared, point, work, target)
-    if settled is not None:
-        return settled
+    if _checked_cold is None:
+        point = start
+        work = Work().checked(point.passes)
+        settled, point, work = _settled(prepared, point, work, target)
+        if settled is not None:
+            return settled
+    else:
+        point, work = _checked_cold
     if work.sweeps + sweeps > max_sweeps:
         return _budget_outcome(point, work, max_sweeps, sweeps)
     work = work.reserved(sweeps, 1)
@@ -935,9 +948,21 @@ def _conjugate_gradient(
     *,
     target: _Target,
     max_sweeps: int,
+    _checked_cold: tuple[_Point, Work] | None = None,
 ) -> _Outcome:
     """The forced symmetric conjugate gradient from the cold ``start`` (blocks > 1)."""
-    progress = _start(b, prepared, start, target=target, max_sweeps=max_sweeps)
+    progress = (
+        _start(b, prepared, start, target=target, max_sweeps=max_sweeps)
+        if _checked_cold is None
+        else _start(
+            b,
+            prepared,
+            start,
+            target=target,
+            max_sweeps=max_sweeps,
+            _checked_cold=_checked_cold,
+        )
+    )
     while not isinstance(progress, _Outcome):
         progress = _iterate(b, prepared, progress, target=target, max_sweeps=max_sweeps)
     return progress

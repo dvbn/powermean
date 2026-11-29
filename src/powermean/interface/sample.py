@@ -82,9 +82,10 @@ analyzed or recorded.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, replace
 from types import ModuleType
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple, cast
 
 import numpy as np
 import pandas as pd
@@ -144,12 +145,28 @@ from powermean.interface.sample_records import (
     support_problem,
     witnessed,
 )
+from powermean.model.order import IndexArray
+from powermean.model.variance import PowerVariance
 from powermean.solve.profiled_trigger import TraceView
+from powermean.solve.support import BASELINE as SUPPORT_BASELINE
 from powermean.solve.support import SupportControls
 from powermean.solve.support import analyze_sample_support as analyze_support
-from powermean.solve.support_gamma import GammaProblem, analyze_recession
+from powermean.solve.support_gamma import (
+    EXACT_OVERLAP,
+    GammaProblem,
+    GammaResult,
+    analyze_recession,
+    overlap_first,
+)
+from powermean.solve.support_gamma_overlap import GammaOverlap
+from powermean.solve.support_light import (
+    UNCONFIRMED,
+    LightScreen,
+    flagged_controls,
+    light_separation,
+)
 from powermean.solve.support_lp import LPControls
-from powermean.solve.support_problem import SupportProblem
+from powermean.solve.support_problem import SupportProblem, indices
 
 # The names of this module and of the records that correction A moved from it, with the
 # parent's private routes (correction B).
@@ -177,8 +194,13 @@ __all__ = [
     "_rows_of",
     "_start",
     "_support",
+    "analysis_record",
+    "deferred_analysis",
+    "light_screen",
+    "light_screens",
     "prepare_sample",
     "reprepare_sample",
+    "unconfirmed_rows",
 ]
 STATUSES = (
     "complete",
@@ -206,6 +228,10 @@ class _Trace(NamedTuple):
     recession: RecessionInvocation | None
     collinearity: CollinearityInvocation | None
     sample: FESample | None
+    # R39/R54: the family's analysis that the walk deferred to the solve, if any.
+    deferred: DeferredAnalysis | None = None
+    # R60: the light screens the walk ran in place of the exact M1.7 analysis.
+    light: tuple[LightScreen, ...] | None = None
 
 
 def _entered(recorder: SampleRecorder | None, stage: str) -> None:
@@ -214,7 +240,7 @@ def _entered(recorder: SampleRecorder | None, stage: str) -> None:
         recorder.entry(stage)
 
 
-def _steps(
+def _steps(  # noqa: C901, PLR0912, PLR0915
     prepared: PreparedFrame,
     request: SampleRequest,
     first: Start,
@@ -223,13 +249,25 @@ def _steps(
     *,
     recorder: SampleRecorder | None = None,
     owned_order: OrderSample | None = None,
+    light: list[LightScreen] | None = None,
 ) -> tuple[str, RowLedger, list[Round], Current | None]:
     """The rounds of steps 5 to 7 to their fixed point, or the status that ends them.
 
-    The blocks of every round derive from the walk's source (correction C).
+    The blocks of every round derive from the walk's source (correction C).  With
+    ``light`` (owner's rulings R60, R61 and R80, every estimator at ``omega != 0``):
+    after each closure, Stata's light screens (:func:`~powermean.solve.support_light.
+    light_separation`) as detectors, each appended to ``light``.  The rows of the
+    two-block graph check (exact for the direction it builds) are removed and a new
+    round starts.  When simplex or ReLU flag a row, nothing they flag is removed:
+    the exact M1.7 analysis runs from that round on and alone decides, as the walk
+    without ``light`` does (for a family outside the M1.7 cone, ``tau = 2`` or
+    outside ``[1, 2]``, the analysis of PPML's separation, :func:`_ppml_separation`).
+    When they flag nothing, nothing else runs.
     """
     rounds: list[Round] = []
-    controls = request.support
+    controls = None if light is not None else request.support
+    flagged = unconfirmed = False
+    marked = indices(np.zeros(0, dtype=np.intp))
     source = source_of(first)
     while True:
         _entered(recorder, "closure")
@@ -256,6 +294,32 @@ def _steps(
             )
         else:
             now = current(prepared, request.omega, ledger, source)
+        if unconfirmed:
+            # R85: the flagged rows were removed unconfirmed; the closure only.
+            rounds.append(Round(closure, None))
+            return "", ledger, rounds, now
+        if light is not None and request.omega != 0 and not flagged:
+            rows = _detected(now, light)
+            flagged = rows is None
+            if flagged:
+                marked = indices(now.ledger.positions[light[-1].removed])
+            controls = (
+                flagged_controls(request.support)
+                if flagged and request.support is not None
+                else None
+            )
+        if light is not None and request.omega != 0 and controls is None:
+            # Nothing flagged (``rows``: the graph check's rows), or a family
+            # outside the M1.7 cone flagged: PPML's exact separation decides.
+            if flagged:
+                rows = _ppml_separation(now, request)
+            if rows is None:
+                rows, unconfirmed = _unconfirmed(now, marked, light), True
+            rounds.append(Round(closure, None))
+            if not rows.size:
+                return "", ledger, rounds, now
+            ledger = ledger.exclude(rows, SEPARATED)
+            continue
         support = None
         if controls is not None:
             _entered(recorder, "support")
@@ -265,9 +329,106 @@ def _steps(
             support.result.status == "complete" and not support.removed.size
         ):
             return "", ledger, rounds, now
-        if not support.removed.size:
+        if not support.removed.size and not flagged:
             return "separation_unresolved", ledger, rounds, now
+        if not support.removed.size:
+            # R85: not decided within the bounded effort: the flagged rows go.
+            assert light is not None
+            rows, unconfirmed = _unconfirmed(now, marked, light), True
+            ledger = ledger.exclude(rows, SEPARATED)
+            continue
         ledger = ledger.exclude(support.removed, SEPARATED)
+
+
+def _unconfirmed(
+    now: Current, marked: IndexArray, light: list[LightScreen]
+) -> IndexArray:
+    """The flagged rows still present, removed without confirmation (R85).
+
+    The rows the screens flagged, as Stata removes them, when the bounded exact
+    analysis does not decide; recorded as a screen with the note
+    :data:`UNCONFIRMED`, which the provenance and the fit's warning read.
+    """
+    positions = now.ledger.positions
+    mask = np.isin(positions, marked)
+    light.append(LightScreen(mask, notes=(UNCONFIRMED,)))
+    return indices(positions[mask])
+
+
+def unconfirmed_rows(outcome: SampleOutcome | None) -> int:
+    """The rows removed without confirmation by the walk of ``outcome`` (R85)."""
+    screens = None if outcome is None else light_screens(outcome)
+    return sum(int(s.removed.sum()) for s in screens or () if UNCONFIRMED in s.notes)
+
+
+def _detected(now: Current, light: list[LightScreen]) -> IndexArray | None:
+    """The light screens as detectors on the current rows (R69, R80).
+
+    ``None`` when simplex or ReLU flag a row: the exact analysis decides.  Otherwise
+    the original positions of the rows of the two-block graph check (exact for the
+    direction it builds; empty when it removes none or without a zero outcome).
+    """
+    screen = _light_screen(now)
+    if screen is None:
+        return indices(np.zeros(0, dtype=np.intp))
+    light.append(screen)
+    if screen.simplex or screen.relu:
+        return None
+    return indices(now.ledger.positions[screen.removed])
+
+
+def _ppml_separation(now: Current, request: SampleRequest) -> IndexArray | None:
+    """The exact M1.7 analysis of PPML's separation on the current rows (R80).
+
+    For a family outside the M1.7 cone (``tau = 2``, ``tau`` outside ``[1, 2]``)
+    whose light screens flagged a row: the screens detect PPML's separation (Stata's
+    ``gppmlhdfe`` applies them at every power), so the exact analysis of that
+    separation, at the package's baseline controls, decides which rows are removed.
+    The original positions of its witnessed rows.  An analysis that ends without
+    completing removes only the rows it witnessed and refuses nothing: the ``"exact"``
+    setting runs no separation analysis for these families, so an unresolved one
+    leaves the fit to the solve and its certificate (VERIFY-C89 ``mixcomb 1 1e-6 2``
+    at Gamma: certified on its 1,200 rows under ``"exact"`` and on the base).
+
+    The analysis sees only the columns the collinearity check keeps on these rows: a
+    regressor it omits cannot justify removing rows (VERIFY-C89 ``randfe 1 1e-6 s``
+    at Gamma: Stata, the base and ``"exact"`` keep the 1,200 rows and omit x3).
+    ``None`` when the analysis, bounded as after any flag
+    (:func:`~powermean.solve.support_light.flagged_controls`), ends without
+    completing and without witnessing a row (R85).
+    """
+    analysis = analyze_collinearity(
+        collinearity_problem(now), request.collinearity, mode=request.mode, near=True
+    )
+    columns = np.arange(now.data.design.shape[1])
+    if analysis.status == COMPLETE and analysis.kept is not None:
+        columns = np.asarray(analysis.kept, dtype=np.intp)
+    z, design, names, grouping, positions = _rows_of(now)
+    problem = SupportProblem(
+        z,
+        design[:, columns],
+        tuple(names[j] for j in columns),
+        grouping,
+        positions,
+        now.data.weight_values,
+        now.problem.offset,
+        PowerVariance(1.0),
+        request.omega,
+    )
+    result = analyze_support(problem, flagged_controls(SUPPORT_BASELINE))
+    removed = witnessed(problem, result)
+    if result.status != "complete" and not removed.size:
+        return None
+    return removed
+
+
+def _light_screen(now: Current) -> LightScreen | None:
+    """Stata's light screens on the current rows, ``None`` without a zero outcome."""
+    z = now.problem.response
+    if not np.any(z == 0):
+        return None
+    groups = () if now.grouping is None else tuple(b.codes for b in now.grouping.blocks)
+    return light_separation(z, now.data.design, groups)
 
 
 def _finished_sample(
@@ -306,6 +467,186 @@ def _finished_sample(
     )
 
 
+_DEFERRED = "_deferred_analysis"
+_LIGHT = "_light_screens"
+
+
+def light_screens(outcome: SampleOutcome) -> tuple[LightScreen, ...] | None:
+    """The light screens the owned walk of ``outcome`` ran (R60), if it ran them."""
+    found = vars(outcome).get(_LIGHT)
+    return found if outcome.light_screened else None
+
+
+def analysis_record(requested: str, outcome: SampleOutcome | None) -> str:
+    """What ran before the solve, for the provenance (R61, R80).
+
+    ``"exact"`` on request; ``"light_flagged"`` when a light screen (simplex or ReLU)
+    flagged a row and the exact separation analysis decided the rows;
+    ``"light_flagged_unresolved"`` when it did not decide within its bounded effort
+    and the flagged rows were removed (R85); ``"light"`` when the screens flagged
+    nothing (only the closure, the graph check and the screens ran).
+    """
+    if requested != "light":
+        return requested
+    if unconfirmed_rows(outcome):
+        return "light_flagged_unresolved"
+    screens = None if outcome is None else light_screens(outcome)
+    flagged = screens is not None and any(s.simplex or s.relu for s in screens)
+    return "light_flagged" if flagged else "light"
+
+
+Verdict = Literal["exists", "refuses", "undecided"]
+
+
+class DeferredVerdict(NamedTuple):
+    """What a deferred analysis decided (owner's rulings R39 and R54).
+
+    ``kind``: ``exists`` (the analysis proves that the estimate exists on this sample:
+    an exact positive overlap, or the programs' ``no_recession``), ``refuses`` (the
+    walk without deferral ends this sample: a recession witness), ``undecided`` (the
+    analysis does not settle it).  ``reason`` is the analysis's own; ``result`` its
+    record when the programs ran (reused by the walk without deferral); ``overlap``
+    the exact certificate found first; ``seconds`` the wall time it took.
+    """
+
+    kind: Verdict
+    reason: str
+    result: GammaResult | None
+    overlap: GammaOverlap | None
+    seconds: float
+
+
+@dataclass(frozen=True, eq=False)
+class DeferredAnalysis:
+    """The family analysis a walk deferred to the solve, with what it needs.
+
+    Owner's rulings R39 and R54: before the solve only the closure of steps 5 and 6
+    (singletons and levels without a positive outcome, the weight of Stata's default
+    stage) runs; the fit is solved first, and a certified solution is the proof that
+    the estimate exists.  The deferred analysis runs at most once, when the solve does
+    not certify (or before a further attempt of a solve that has not certified), on
+    exactly the problem that the walk without deferral forms.  ``cone`` names the
+    family's analysis (:func:`~powermean.interface.sample_records._cone`); this
+    mechanism serves ``"recession"`` (``tau = 2``), where the analysis never removes
+    a row, so that the deferred sample is the walk's sample either way.
+    """
+
+    cone: str
+    now: Current
+    request: SampleRequest
+    active: Any
+    sample: FESample
+    basis_native: ModuleType | None
+
+    def problem(self) -> GammaProblem:
+        """The M1.8 problem of the walk without deferral, its FE basis built afresh."""
+        sample = self.sample
+        basis = None
+        if sample.grouping is not None:
+            native = self.basis_native
+            basis = (
+                _prepare_fit_basis(sample, _native=native, _retain_connectivity=True)
+                if _prepare_fit_basis is _EXISTENCE_BASIS_PRODUCER
+                else _prepare_fit_basis(sample)
+            )
+        return gamma_problem(self.now, self.request, active=self.active, basis=basis)
+
+    def analyze(self) -> DeferredVerdict:
+        """Run the deferred analysis once, in the cheap order, and keep its verdict.
+
+        At ``tau = 2``: the exact positive overlap first, the two programs only if it
+        does not settle the question (:func:`~powermean.solve.support_gamma.
+        overlap_first`), under the request's own controls.
+        """
+        found = vars(self).get("_verdict")
+        if found is not None:
+            return cast("DeferredVerdict", found)
+        if self.cone != "recession":
+            raise ValueError("no deferred analysis is defined for this family")
+        controls = self.request.recession
+        assert controls is not None
+        wall = time.perf_counter()
+        overlap, result = overlap_first(self.problem(), controls)
+        seconds = time.perf_counter() - wall
+        if overlap is not None:
+            verdict = DeferredVerdict("exists", EXACT_OVERLAP, None, overlap, seconds)
+        else:
+            assert result is not None
+            status = result.status
+            kind: Verdict = (
+                "exists"
+                if status == "no_recession"
+                else "undecided"
+                if status == "inconclusive"
+                else "refuses"
+            )
+            verdict = DeferredVerdict(kind, result.reason, result, None, seconds)
+        object.__setattr__(self, "_verdict", verdict)
+        return verdict
+
+
+# The relative margin of the light screen: a detector, so a loose margin only costs an
+# exact analysis (a false flag) and never decides a row or a verdict.
+_SCREEN_MARGIN = 1e-9
+
+
+def light_screen(deferred: DeferredAnalysis) -> dict[str, object] | None:
+    """The light pre-solve screen of a deferred sample: what it flags, or ``None``.
+
+    Owner's rulings R39, R44 and R55.  O(n k) arithmetic in floating point on the
+    current rows, no program, no basis, no exact arithmetic; a flag runs the family's
+    exact analysis before the solve and that analysis alone decides.
+
+    ``"recession"`` (``tau = 2``): for each regressor ``x`` it tests the directions
+    that one column spans by itself, ``h = x - min_P x`` and ``h = max_P x - x`` when
+    the constant is in the span (an intercept column or any fixed-effect block), else
+    ``h = x`` and ``h = -x``: each is non-negative on the positive rows ``P``, so a
+    weighted total ``sum a h`` at or below zero (within the relative margin) is a
+    negative- or zero-sum recession candidate.  It detects a recession carried by one
+    regressor (with the constant); it cannot detect one that needs a combination of
+    regressors or of regressors and effect levels (the FE-structured recessions of
+    SCAN-C, section 6).  A single effect level adds nothing to the closure: with the
+    constant, ``h = 1 - 1_l`` has a positive total, and ``-1_l`` is non-negative on
+    ``P`` only for a level without a positive outcome, which step 6 already removes.
+    """
+    if deferred.cone != "recession":
+        return None
+    now = deferred.now
+    z = now.problem.response
+    design = now.data.design
+    weights = now.data.weight_values
+    positive = z > 0
+    if not positive.any() or positive.all() or not design.shape[1]:
+        return None
+    total = float(np.sum(weights))
+    constant = now.grouping is not None or any(
+        np.ptp(design[:, j]) == 0 and design[0, j] != 0 for j in range(design.shape[1])
+    )
+    flagged = []
+    for j in range(design.shape[1]):
+        x = design[:, j]
+        if not np.any(x):
+            continue
+        on_p = x[positive]
+        low, high = float(on_p.min()), float(on_p.max())
+        mass = float(weights @ x)
+        scale = _SCREEN_MARGIN * float(weights @ np.abs(x))
+        if constant:
+            if np.ptp(x) == 0:
+                continue
+            below = mass - low * total <= scale * (1 + abs(low))
+            above = high * total - mass <= scale * (1 + abs(high))
+        else:
+            below = low >= 0 and mass <= scale
+            above = high <= 0 and -mass <= scale
+        if below or above:
+            flagged.append(j)
+    if not flagged:
+        return None
+    names = now.data.column_names
+    return {"kind": "single_column", "columns": tuple(names[j] for j in flagged)}
+
+
 _EXISTENCE_BASIS = "_existence_basis"
 _EXISTENCE_BASIS_PRODUCER = _prepare_fit_basis
 
@@ -326,7 +667,7 @@ def _basis_for_recession(
     return basis
 
 
-def _walk(
+def _walk(  # noqa: PLR0913, PLR0915
     prepared: PreparedFrame,
     request: SampleRequest,
     ledger: RowLedger | None,
@@ -336,10 +677,20 @@ def _walk(
     start_state: Start | None = None,
     owned_order: OrderSample | None = None,
     basis_native: ModuleType | None = None,
+    defer_existence: bool = False,
+    light_screens: bool = False,
 ) -> _Trace:
-    """Current sample; zero-containing GPML reuses identification before its LPs."""
+    """Current sample; zero-containing GPML reuses identification before its LPs.
+
+    With ``defer_existence`` (owner's ruling R39), a zero-containing GPML sample is
+    completed without the recession analysis and without the FE basis built for it:
+    the fit is solved first, a certified solution is the proof that the estimate
+    exists, and :func:`deferred_existence` runs only after a solve that does not
+    certify.  The analysis never removes a row, so the sample is the same.
+    """
     first = start(prepared, request) if start_state is None else start_state
     initial = first.ledger if ledger is None else ledger
+    screens: list[LightScreen] | None = [] if light_screens else None
     status, ledger, found, now = _steps(
         prepared,
         request,
@@ -348,10 +699,12 @@ def _walk(
         evidence,
         recorder=recorder,
         owned_order=owned_order,
+        light=screens,
     )
     known = (ledger, tuple(found))
+    light = None if screens is None else tuple(screens)
     if now is None or status:
-        return _Trace(status, *known, None, None, None)
+        return _Trace(status, *known, None, None, None, None, light)
     controls = request.recession
     recession = collinearity = None
     sample = None
@@ -372,17 +725,24 @@ def _walk(
                 if analysis.status == REFUSED
                 else "collinearity_unresolved"
             )
-            return _Trace(status, *known, None, collinearity, None)
+            return _Trace(status, *known, None, collinearity, None, None, light)
         _entered(recorder, "sample")
         sample = _finished_sample(prepared, first, now, collinearity, owned_order)
         # Step 9 has admitted the canonical grouping used by this sample's basis.
         now = replace(now, grouping=sample.grouping)
         basis = (
             _basis_for_recession(sample, basis_native)
-            if type(evidence) is _Fresh
+            if type(evidence) is _Fresh and not defer_existence
             else None
         )
-    if controls is not None:
+    deferred = None
+    if controls is not None and identified and defer_existence:
+        assert collinearity is not None
+        assert sample is not None
+        deferred = DeferredAnalysis(
+            "recession", now, request, collinearity.analysis.kept, sample, basis_native
+        )
+    if controls is not None and deferred is None:
         _entered(recorder, "recession")
         if identified and type(evidence) is _Fresh:
             assert collinearity is not None
@@ -404,7 +764,7 @@ def _walk(
     kind = "no_recession" if recession is None else recession.result.status
     if kind != "no_recession":
         status = "recession_unresolved" if kind == "inconclusive" else "no_finite_root"
-        return _Trace(status, *known, recession, collinearity, None)
+        return _Trace(status, *known, recession, collinearity, None, None, light)
     if collinearity is None:
         _entered(recorder, "collinearity")
         collinearity = evidence.collinearity(
@@ -423,7 +783,7 @@ def _walk(
         if sample is None:
             _entered(recorder, "sample")
             sample = _finished_sample(prepared, first, now, collinearity, owned_order)
-    return _Trace(status, *known, recession, collinearity, sample)
+    return _Trace(status, *known, recession, collinearity, sample, deferred, light)
 
 
 class _Fresh:
@@ -436,10 +796,17 @@ class _Fresh:
     """
 
     def __init__(
-        self, recorder: SampleRecorder | None = None, *, warm: bool = False
+        self,
+        recorder: SampleRecorder | None = None,
+        *,
+        warm: bool = False,
+        known: GammaResult | None = None,
     ) -> None:
         self.recorder = recorder
         self.warm = warm
+        # R39: the result of a deferred analysis of this very problem and these
+        # controls (DeferredAnalysis), admitted below as any fresh result is.
+        self.known = known
 
     def support(
         self, problem: SupportProblem, controls: SupportControls
@@ -457,8 +824,22 @@ class _Fresh:
     def recession(
         self, problem: GammaProblem, controls: LPControls
     ) -> RecessionInvocation:
-        """One fresh M1.8 analysis of ``problem``, admitted before any use."""
-        result = analyze_recession(problem, controls)
+        """One fresh M1.8 analysis of ``problem``, admitted before any use.
+
+        A ``known`` result of a deferred analysis is used in place of a second
+        identical analysis only when it is bound to the same problem, bit for bit
+        (rows, columns, coordinates, grouping), and to the same controls.
+        """
+        known = self.known
+        if (
+            known is not None
+            and known.problem.same(problem)
+            and same_grouping(known.problem.grouping, problem.grouping)
+            and known.controls == controls
+        ):
+            result = known
+        else:
+            result = analyze_recession(problem, controls)
         recorder = self.recorder
         if recorder is not None:
             recorder.raw("recession", problem, controls, result)
@@ -538,8 +919,10 @@ class SampleOutcome:
 
     ``sample`` is present exactly when ``status`` is ``complete``; ``origin`` is the
     completed outcome of the same prepared frame and request that a trigger started
-    from.  ``ValueError`` unless the walk over the outcome's own invocations reproduces
-    it (module docstring).
+    from; ``existence_deferred`` says that the walk deferred the zero-containing GPML
+    recession analysis to the solve (owner's ruling R39, :func:`_walk`), so that no
+    recession invocation is held.  ``ValueError`` unless the walk over the outcome's
+    own invocations reproduces it (module docstring).
     """
 
     request: SampleRequest
@@ -551,6 +934,8 @@ class SampleOutcome:
     collinearity: CollinearityInvocation | None = None
     sample: FESample | None = None
     origin: SampleOutcome | None = None
+    existence_deferred: bool = False
+    light_screened: bool = False
 
     def __post_init__(self) -> None:
         """``ValueError`` for an unknown status, a sample of another, or no binding."""
@@ -565,6 +950,8 @@ class SampleOutcome:
             self.request,
             initial,
             Recorded(self.rounds, self.recession, self.collinearity),
+            defer_existence=self.existence_deferred is True,
+            light_screens=self.light_screened is True,
         )
         if not self._reproduced(trace):
             raise ValueError(UNBOUND)
@@ -579,6 +966,8 @@ class SampleOutcome:
             isinstance(self.recession, RecessionInvocation | None),
             isinstance(self.collinearity, CollinearityInvocation | None),
             isinstance(self.sample, FESample | None),
+            type(self.existence_deferred) is bool,
+            type(self.light_screened) is bool,
         )
         if not all(parts):
             raise ValueError(UNBOUND)
@@ -606,6 +995,8 @@ class SampleOutcome:
         same = same and same_ledger(trace.ledger, self.ledger)
         same = same and trace.recession is self.recession
         same = same and trace.collinearity is self.collinearity
+        same = same and (trace.deferred is not None) is self.existence_deferred
+        same = same and (trace.light is not None) is self.light_screened
         return same and _same_sample(trace.sample, self.sample)
 
     @property
@@ -624,16 +1015,38 @@ def _composed(
     ledger: RowLedger | None,
     origin: SampleOutcome | None,
     recorder: SampleRecorder | None,
+    *,
+    light_screens: bool = False,
+    defer_existence: bool = False,
 ) -> SampleOutcome:
     """A fresh walk from the prepared frame, or from ``ledger``, a completed sample's.
 
     The outcome binds ``ledger`` to ``origin`` (the steps 3 and 4 without one).  With
     a recorder, the walk's events and the outcome's admission are recorded; its
     admission replays the walk on the outcome's own record without it.
+    ``light_screens`` and ``defer_existence`` are the walk's (R54, R60): the
+    outcome records them and its admission replays them.
     """
-    found = _walk(prepared, request, ledger, _Fresh(recorder), recorder=recorder)
+    found = _walk(
+        prepared,
+        request,
+        ledger,
+        _Fresh(recorder),
+        recorder=recorder,
+        light_screens=light_screens,
+        defer_existence=defer_existence,
+    )
     _entered(recorder, "outcome")
-    outcome = SampleOutcome(request, prepared, *found, origin=origin)
+    outcome = SampleOutcome(
+        request,
+        prepared,
+        *found[:6],
+        origin=origin,
+        existence_deferred=found.deferred is not None,
+        light_screened=found.light is not None,
+    )
+    object.__setattr__(outcome, _DEFERRED, found.deferred)
+    object.__setattr__(outcome, _LIGHT, found.light)
     if recorder is not None:
         recorder.final(outcome)
     return outcome
@@ -693,7 +1106,13 @@ def _rounds(
     return _steps(prepared, request, start, ledger, _Fresh())
 
 
-def prepare_sample(prepared: PreparedFrame, request: SampleRequest) -> SampleOutcome:
+def prepare_sample(
+    prepared: PreparedFrame,
+    request: SampleRequest,
+    *,
+    light_screens: bool = True,
+    defer_existence: bool = True,
+) -> SampleOutcome:
     """The ordered sample of a prepared frame under explicit controls.
 
     Parameters
@@ -702,6 +1121,12 @@ def prepare_sample(prepared: PreparedFrame, request: SampleRequest) -> SampleOut
         The owned frame, its base and its fixed-effect labels; never changed.
     request : SampleRequest
         The order, domain, family and every diagnostic's explicit controls.
+    light_screens, defer_existence : bool
+        The walk of a fit at ``sample_analysis="light"`` by default (owner's rulings
+        R60, R61, R68): after each closure the graph check and Stata's light screens,
+        which remove the rows they flag, in place of the exact separation analysis;
+        the ``tau = 2`` existence analysis deferred (recorded, not run).  Both
+        ``False`` is the walk of ``sample_analysis="exact"``.
 
     Returns
     -------
@@ -720,6 +1145,16 @@ def prepare_sample(prepared: PreparedFrame, request: SampleRequest) -> SampleOut
     """
     if type(prepared) is not PreparedFrame or type(request) is not SampleRequest:
         raise TypeError("prepare_sample takes a PreparedFrame and a SampleRequest")
+    if light_screens or defer_existence:
+        return _composed(
+            prepared,
+            request,
+            None,
+            None,
+            None,
+            light_screens=light_screens,
+            defer_existence=defer_existence,
+        )
     return _compose(prepared, request, None, None)
 
 
@@ -729,6 +1164,9 @@ def _prepare_owned_sample(
     *,
     order_parts: tuple[OrderSample, OrderRows] | None = None,
     basis_native: ModuleType | None = None,
+    defer_existence: bool = False,
+    known: GammaResult | None = None,
+    light_screens: bool = False,
 ) -> SampleOutcome:
     """One fresh walk on a NORMAL operation's already owned canonical boundary.
 
@@ -736,6 +1174,9 @@ def _prepare_owned_sample(
     Its exact returned fields need no second reconstruction to authenticate our
     own construction. Public prepare_sample/SampleOutcome and foreign/triggered
     entries keep their existing full replay and mutation checks.
+    ``defer_existence`` is the walk's (owner's ruling R39); ``known`` the result of
+    a deferred analysis of the same sample (:class:`DeferredAnalysis`), reused by the
+    walk only on the identical problem and controls.
     """
     first = _numeric_start(prepared, request, order_parts=order_parts)
     # The collinearity analysis starts cold on every route: from within's start its
@@ -744,10 +1185,12 @@ def _prepare_owned_sample(
         prepared,
         request,
         None,
-        _Fresh(),
+        _Fresh(known=known),
         start_state=first,
         owned_order=None if order_parts is None else order_parts[0],
         basis_native=basis_native,
+        defer_existence=defer_existence,
+        light_screens=light_screens,
     )
     outcome = object.__new__(SampleOutcome)
     for name, value in (
@@ -760,9 +1203,21 @@ def _prepare_owned_sample(
         ("collinearity", found.collinearity),
         ("sample", found.sample),
         ("origin", None),
+        ("existence_deferred", found.deferred is not None),
+        ("light_screened", found.light is not None),
+        (_DEFERRED, found.deferred),
+        (_LIGHT, found.light),
     ):
         object.__setattr__(outcome, name, value)
     return outcome
+
+
+def deferred_analysis(outcome: SampleOutcome) -> DeferredAnalysis | None:
+    """The analysis that the owned walk of ``outcome`` deferred to the solve, if any."""
+    found = vars(outcome).get(_DEFERRED)
+    if not outcome.existence_deferred or type(found) is not DeferredAnalysis:
+        return None
+    return found
 
 
 _ORIGINAL_COMPOSE = _compose

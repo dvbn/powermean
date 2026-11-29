@@ -18,6 +18,7 @@ from powermean.fe.geometry_design import NumericalGeometry
 from powermean.fe.groups import encode_block
 from powermean.formula.validity import raw_invalid_count
 from powermean.inference.cancelled import cancelled_covariance, reserve_inference
+from powermean.inference.cancelled_hc import robust_counts
 from powermean.inference.convention import ClusterCodes
 from powermean.inference.ssc import (
     AppliedConvention,
@@ -81,7 +82,9 @@ def request_convention(
 ) -> AppliedConvention:
     """Validate the observed-bread robust, one-way or multiway domain before solving.
 
-    N is the cancelled sampling-unit count. Rank and K_reference here describe all
+    A robust request takes the joint fit's counts on the same observations
+    (:func:`powermean.inference.cancelled_hc.robust_counts`). Otherwise N is the
+    cancelled sampling-unit count. Rank and K_reference here describe all
     identified estimated coordinates, including retained effects; cancelled scales
     are not estimated. Every convention takes these counts and no nesting
     adjustment; a factor or reference with undefined degrees of freedom is refused
@@ -112,6 +115,9 @@ def request_convention(
                     "valid": "at least two clusters on the estimation sample",
                 },
             )
+    if request.kind == "robust" and request.adjustment != "wz":
+        counts = robust_counts(geometry)
+        return apply_convention(resolved, counts, kind=request.kind)
     counts = ConventionCounts(
         geometry.structure.n_groups,
         geometry.n_slopes_identified,
@@ -177,7 +183,7 @@ def same_point_inference(
         failure,
         state.theta,
         False,
-        state.design.structure.n_groups,
+        applied.counts.count,
         state.design.structure.n_rows,
         state.design.structure.n_rows,
         work=work.snapshot(),

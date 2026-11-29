@@ -52,7 +52,12 @@ from powermean.inference.wz_covariance import (
 from powermean.inference.wz_operator import Information
 from powermean.interface.fe_bias_options import BiasRequest
 from powermean.model.order_scale import OrderScale
-from powermean.model.variance import FloatArray, PowerVariance, Variance
+from powermean.model.variance import (
+    FloatArray,
+    NB2Variance,
+    PowerVariance,
+    Variance,
+)
 from powermean.results.cancelled_bias import BiasPoint, CancelledBias
 from powermean.results.cancelled_retained import RetainedCancelledEnvelope
 from powermean.results.retained_inference import InferenceRequest
@@ -312,15 +317,13 @@ def _matching_short_group(
     certificate: CancelledCertificate,
     inputs: BiasFitInputs,
 ) -> ShortGroupFitPoint | None:
-    """Bind the selected artifacts to the same built-in unit-weight PPML inputs."""
+    """Bind the selected artifacts to the same built-in variance family inputs."""
     variance = inputs.variance
     if (
         point is None
-        or type(variance) is not PowerVariance
-        or variance.tau != 1.0
-        or type(certificate.variance) is not PowerVariance
+        or type(variance) not in (PowerVariance, NB2Variance)
+        or type(certificate.variance) is not type(variance)
         or certificate.variance != variance
-        or envelope._order.omega != 1.0
         or certificate.controls.rcond_min != inputs.rcond_min
     ):
         return None

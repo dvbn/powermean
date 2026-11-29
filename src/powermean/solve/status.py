@@ -57,15 +57,27 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from types import MappingProxyType
 from typing import Literal, get_args
 
-from powermean.solve.assessment import certificate_controls
-from powermean.solve.certificate import Certificate, certify
+from powermean.data.retained import OrderSample
+from powermean.model.represented_point import represented_system
+from powermean.model.variance import FloatArray
+from powermean.solve.assessment import (
+    Assessment,
+    CertificateControls,
+    certificate_controls,
+)
+from powermean.solve.certificate import Certificate, assessment, certify
 from powermean.solve.iols.candidate import IolsCandidate
 from powermean.solve.joint_root_records import JointRootCandidate
+from powermean.solve.newton_convex import solve
 from powermean.solve.newton_trace import NativeReason, NewtonCandidate
+from powermean.solve.options import SolverOptions
+from powermean.solve.original_newton import refine_original
 from powermean.solve.reported import ReportedScaleProvider
+from powermean.solve.starts import Start
 from powermean.systems.joint import JointSystem
 
 # The candidates of a conclusion: the convex Newton solver's, the optional no-FE IOLS
@@ -163,6 +175,13 @@ def conclude(
         reported=reported,
         frequency=frequency,
     )
+    return _conclusion(candidate, certificate)
+
+
+def _conclusion(
+    candidate: NewtonCandidate | IolsCandidate, certificate: Certificate
+) -> Conclusion:
+    """Combine the certificate with the retained attempt's native reason."""
     reason = (
         candidate.reason
         if isinstance(candidate, IolsCandidate)
@@ -170,3 +189,54 @@ def conclude(
     )
     status = compose_status(certificate, reason)
     return Conclusion(candidate, certificate, reason, status)
+
+
+def solve_convex_conclusion(
+    system: JointSystem,
+    sample: OrderSample,
+    start: Start,
+    options: SolverOptions,
+    *,
+    reported: ReportedScaleProvider | None,
+    frequency: bool,
+) -> Conclusion:
+    """Use the retry assessment's certificate if it certifies the retained point."""
+    accepted: Certificate | None = None
+
+    def assess(
+        equation: JointSystem,
+        gamma: FloatArray,
+        controls: CertificateControls,
+        /,
+    ) -> Assessment:
+        nonlocal accepted
+        certificate = certify(
+            equation, gamma, controls, reported=reported, frequency=frequency
+        )
+        result = assessment(certificate)
+        # The retry comparison passes the original start vector itself. Its
+        # row arrays must not stay live while the second attempt runs.
+        if result.accepted and equation is system and gamma is not start.coefficients:
+            accepted = certificate
+        return result
+
+    refine = partial(
+        refine_original, system, sample, options=options,
+        reported=reported, frequency=frequency,
+    )
+    candidate = solve(system, start, options, assess=assess, _refine_original=refine)
+    precise = candidate.state.represented_point
+    if (
+        precise is None
+        and accepted is not None
+        and accepted.gamma.tobytes() == candidate.coefficients.tobytes()
+        and accepted.controls == certificate_controls(candidate.options)
+    ):
+        return _conclusion(candidate, accepted)
+    # Release the provisional rows before independently evaluating the
+    # retained point. Rounded coefficients cannot name a compensated point.
+    accepted = None
+    return conclude(
+        represented_system(system, sample, precise), candidate,
+        reported=reported, frequency=frequency,
+    )

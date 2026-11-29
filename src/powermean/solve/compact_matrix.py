@@ -123,6 +123,23 @@ def partition_entries(parts: MatrixParts) -> Iterator[Entries]:
     yield remaining[remainder.indices], remaining[remainder.columns], remainder.data
 
 
+def _storages(parts: MatrixParts) -> list[IndexStorage | FloatStorage]:
+    """Every storage record of one partitioned matrix."""
+    storages: list[IndexStorage | FloatStorage] = [
+        parts.remaining,
+        parts.diagonal,
+        parts.stored_diagonal,
+    ]
+    for partition in (parts.left, parts.right, parts.remainder):
+        storages.extend((partition.pointers, partition.rows, partition.values))
+    return storages
+
+
+def _storage_bytes(parts: MatrixParts) -> dict[int, int]:
+    """The distinct byte buffers of every partition storage, keyed by identity."""
+    return {id(storage.data): len(storage.data) for storage in _storages(parts)}
+
+
 def materialize_parts(parts: MatrixParts) -> SparseMatrix:
     """One detached full CSC, only for an actual explicit/rich consumer."""
     entries = tuple(partition_entries(parts))
@@ -210,6 +227,23 @@ class CompactMatrix:
     def _release_working(self) -> None:
         """Drop scaled partitions after the owning certificate finishes."""
         self._working.clear()
+
+    def buffers(self) -> list[np.ndarray]:
+        """Views of every raw and formed scaled partition buffer, for ledgers."""
+        storages: list[IndexStorage | FloatStorage] = []
+        for parts in (self.raw, *self._working):
+            storages.extend(_storages(parts))
+        if self.scaling is not None:
+            storages.append(self.scaling)
+        return [np.frombuffer(storage.data, dtype=np.uint8) for storage in storages]
+
+    def working_bytes(self) -> int:
+        """Bytes of the formed scaled partitions that the raw ones do not share."""
+        if not self._working:
+            return 0
+        raw = _storage_bytes(self.raw)
+        working = _storage_bytes(self._working[0])
+        return sum(size for key, size in working.items() if key not in raw)
 
     def binding(self) -> tuple[object, ...]:
         """Exact immutable value binding, without serializing a full CSC graph."""

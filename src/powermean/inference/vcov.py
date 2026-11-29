@@ -54,20 +54,32 @@ from __future__ import annotations
 
 import math
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
+from fractions import Fraction
 from itertools import combinations
 from typing import Any, cast
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from powermean.inference.covariance_range import (
+    ExactCovariance,
+    ScoreMap,
+    exact_cluster_gram,
+    gram_risk,
+    map_at_risk,
+    recover_hc,
+    reporting_boundary,
+)
 from powermean.inference.influence import (
     gmm_influence_map,
     influence_values,
     moment_influence_map,
 )
 from powermean.inference.numeric import finite_array, immutable_array, symmetric_part
+from powermean.model.order_scale import OrderScale
 from powermean.model.variance import FloatArray
 
 CodeArray = NDArray[np.intp]
@@ -93,6 +105,20 @@ class ClusterComponent:
     factor: float
     covariance: FloatArray
 
+    @property
+    def exact(self) -> ExactCovariance | None:
+        """Wide arithmetic is carried by the ordinary-only subclass."""
+        return None
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class _RangedComponent(ClusterComponent):
+    wide: ExactCovariance
+
+    @property
+    def exact(self) -> ExactCovariance:
+        return self.wide
+
 
 @dataclass(frozen=True, eq=False)
 class CovarianceEstimate:
@@ -115,8 +141,20 @@ class CovarianceEstimate:
     diagnostics: tuple[str, ...]
 
     @property
+    def exact(self) -> ExactCovariance | None:
+        """Wide arithmetic is carried by the ordinary-only subclass."""
+        return None
+
+    @property
     def standard_errors(self) -> FloatArray:
         """The square roots of the variances; a negative variance raises."""
+        if self.exact is not None:
+            if any(value < 0 for value in self.exact.diagonal()):
+                raise ValueError(
+                    "negative variance estimates cannot give real standard errors"
+                )
+            order = OrderScale(0.0, np.ones(len(self.exact.lower)))
+            return immutable_array(self.exact.standard_errors(order))
         diagonal = np.diag(self.covariance)
         if np.any(diagonal < 0):
             raise ValueError(
@@ -128,6 +166,18 @@ class CovarianceEstimate:
     def is_positive_semidefinite(self) -> bool:
         """Whether no eigenvalue is below minus the tolerance of the rank."""
         return "indefinite_covariance" not in self.diagnostics
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class RangedEstimate(CovarianceEstimate):
+    """An ordinary covariance estimate including the wider working entries."""
+
+    wide: ExactCovariance
+
+    @property
+    def exact(self) -> ExactCovariance:
+        """The wide working covariance of this ordinary estimate."""
+        return self.wide
 
 
 def _rows(influence: ArrayLike) -> FloatArray:
@@ -162,21 +212,31 @@ def _result(
     correction: str,
     factor: float | None,
     components: tuple[ClusterComponent, ...] = (),
+    exact: ExactCovariance | None = None,
 ) -> CovarianceEstimate:
     """The record of a covariance: symmetric part, eigenvalues, rank, diagnostics."""
-    cov = finite_array(covariance, "covariance")
-    # Roundoff cleanup, not an eigenvalue repair; each entry rounded once (D54).
-    cov = symmetric_part(cov)
-    eigenvalues = np.linalg.eigvalsh(cov)
-    scale = float(np.max(np.abs(eigenvalues)))
-    spectrum = eigenvalues
+    if exact is None:
+        # Round each pair once without an eigenvalue repair (D54).
+        native = cov = symmetric_part(finite_array(covariance, "covariance"))
+        spectrum = eigenvalues = np.linalg.eigvalsh(cov)
+    else:
+        native = exact.working()
+        cov, exponent = exact.diagnostic()
+        spectrum = np.linalg.eigvalsh(cov)
+        with np.errstate(under="ignore", over="ignore"):
+            eigenvalues = np.ldexp(spectrum, exponent)
+        lost = (spectrum != 0) & ((eigenvalues == 0) | ~np.isfinite(eigenvalues))
+        eigenvalues[lost] = np.nan
+    scale = float(np.max(np.abs(spectrum)))
     if not math.isfinite(scale):
         # The spectrum can overflow even when every covariance entry is
         # finite. Compare eigenvalues in a common binary scale for diagnostics
         # and keep the original-unit spectrum, including its small values.
         _, exponent = math.frexp(float(np.max(np.abs(cov))))
         with np.errstate(under="ignore"):
-            spectrum = np.linalg.eigvalsh(np.ldexp(cov, -exponent))
+            spectrum = np.asarray(
+                np.linalg.eigvalsh(np.ldexp(cov, -exponent)), dtype=np.float64
+            )
         scale = float(np.max(np.abs(spectrum)))
     tolerance = np.finfo(float).eps * cov.shape[0] * scale
     rank = int(np.count_nonzero(np.abs(spectrum) > tolerance))
@@ -187,7 +247,12 @@ def _result(
         diagnostics.append("singular_covariance")
     if not np.any(cov):
         diagnostics.append("zero_covariance")
-    if np.any(np.diag(cov) < 0):
+    negative = (
+        np.any(np.diag(cov) < 0)
+        if exact is None
+        else any(x < 0 for x in exact.diagonal())
+    )
+    if negative:
         diagnostics.append("negative_diagonal")
     if diagnostics:
         warnings.warn(
@@ -197,8 +262,8 @@ def _result(
             CovarianceWarning,
             stacklevel=3,
         )
-    return CovarianceEstimate(
-        immutable_array(cov),
+    fields = (
+        immutable_array(native),
         method,
         nobs,
         df_resid,
@@ -208,6 +273,44 @@ def _result(
         immutable_array(eigenvalues),
         rank,
         tuple(diagnostics),
+    )
+    return (
+        CovarianceEstimate(*fields)
+        if exact is None
+        else RangedEstimate(*fields, wide=exact)
+    )
+
+
+def ordinary_hc_covariance(
+    rows: FloatArray,
+    *,
+    frequencies: FloatArray | None = None,
+    multipliers: FloatArray | None = None,
+    order: OrderScale | None = None,
+    score_map: ScoreMap | None = None,
+) -> CovarianceEstimate:
+    """Contract already-normalized ordinary influence with its row factors."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        prepared = rows if multipliers is None else np.sqrt(multipliers)[:, None] * rows
+        if frequencies is not None:
+            prepared = prepared / np.sqrt(frequencies)[:, None]
+        covariance = prepared.T @ prepared
+    exact = recover_hc(
+        rows,
+        covariance,
+        frequencies=frequencies,
+        multipliers=multipliers,
+        order=order,
+        score_map=score_map,
+    )
+    return _result(
+        covariance,
+        method="HC0",
+        nobs=max(len(rows), 2),
+        df_resid=None,
+        correction="HC0",
+        factor=1.0,
+        exact=exact,
     )
 
 
@@ -322,6 +425,43 @@ def _group_sums(inverse: CodeArray, rows: FloatArray, groups: int) -> FloatArray
     return sums
 
 
+def _checked_group_sums(
+    inverse: CodeArray, rows: FloatArray, groups: int, largest: float
+) -> FloatArray:
+    """Replay cluster totals that could have lost relative accuracy."""
+    totals = _group_sums(inverse, rows, groups)
+    sizes = np.bincount(inverse, minlength=groups)
+    # With at most two rows, the single addition already rounds the exact
+    # sum. A larger group of k rows has a sequential summation error of at
+    # most k*(k-1)*largest*eps on the finite route. Recheck when that error
+    # could affect the first 24 relative bits of a total.
+    eligible = np.flatnonzero(sizes >= 3)
+    size = sizes[eligible].astype(float)
+    bound = (largest * 2.0**-28) * size * (size - 1)
+    selected = totals[eligible]
+    suspect_group, suspect_column = np.nonzero(
+        (np.abs(selected) <= bound[:, None]) | ~np.isfinite(selected)
+    )
+    if not suspect_group.size:
+        return totals
+
+    affected = eligible[suspect_group]
+    restore = np.zeros(groups, dtype=bool)
+    restore[affected] = True
+    positions = np.flatnonzero(restore[inverse])
+    labels = inverse[positions]
+    positions = positions[np.argsort(labels, kind="stable")]
+    boundaries = np.concatenate(([0], np.cumsum(np.where(restore, sizes, 0))))
+    for group, column in zip(affected, suspect_column, strict=True):
+        values = rows[positions[boundaries[group] : boundaries[group + 1]], column]
+        total = sum(map(Fraction, values), Fraction(0))
+        try:
+            totals[group, column] = float(total)
+        except OverflowError:
+            totals[group, column] = np.inf if total > 0 else -np.inf
+    return totals
+
+
 def _cluster_columns(
     clusters: object, *, nobs: int
 ) -> tuple[tuple[str, ...], CodeArray]:
@@ -357,8 +497,27 @@ def _subset_groups(
     """Return ``(inverse, n_groups)`` for a cluster dimension subset."""
     if len(subset) == 1:
         return codes[:, subset[0]], group_counts[subset[0]]
-    unique, inverse = np.unique(codes[:, subset], axis=0, return_inverse=True)
-    return inverse, len(unique)
+    capacity = math.prod(group_counts[column] for column in subset)
+    if capacity > np.iinfo(np.intp).max:
+        unique, inverse = np.unique(codes[:, subset], axis=0, return_inverse=True)
+        return inverse, len(unique)
+
+    # Dense nonnegative labels in mixed radix preserve the tuple sort order.
+    keys = codes[:, subset[0]].copy()
+    for column in subset[1:]:
+        keys *= group_counts[column]
+        keys += codes[:, column]
+    if capacity > len(codes):
+        unique, inverse = np.unique(keys, return_inverse=True)
+        return inverse, len(unique)
+
+    # Count only when the full key space fits in a row-sized index vector.
+    rank = np.bincount(keys, minlength=capacity)
+    np.minimum(rank, 1, out=rank)
+    np.cumsum(rank, out=rank)
+    groups = int(rank[-1])
+    rank -= 1
+    return rank[keys], groups
 
 
 def _subset_factor(
@@ -424,7 +583,48 @@ def cluster_covariance(
     CovarianceEstimate
         The covariance, its components and its diagnostics.
     """
-    values = _rows(influence)
+    return _cluster_covariance(
+        influence, clusters, correction, multiway_method, df_resid, ordinary=False
+    )
+
+
+def ordinary_cluster_covariance(
+    influence: FloatArray,
+    clusters: Clusters,
+    *,
+    multiway_method: str = "cgm",
+    multiplier: Callable[[int], float] | None = None,
+    order: OrderScale | None = None,
+    score_map: ScoreMap | None = None,
+) -> CovarianceEstimate:
+    """Contract ordinary influence and check cancellation with the applied factors."""
+    return _cluster_covariance(
+        influence,
+        clusters,
+        "none",
+        multiway_method,
+        None,
+        ordinary=True,
+        multiplier=multiplier,
+        order=order,
+        score_map=score_map,
+    )
+
+
+def _cluster_covariance(  # noqa: PLR0913
+    influence: ArrayLike,
+    clusters: Clusters,
+    correction: str,
+    multiway_method: str,
+    df_resid: int | None,
+    *,
+    ordinary: bool,
+    multiplier: Callable[[int], float] | None = None,
+    order: OrderScale | None = None,
+    score_map: ScoreMap | None = None,
+) -> CovarianceEstimate:
+    replayed = ordinary and score_map is not None
+    values = _replayed_rows(influence) if replayed else _rows(influence)
     if not isinstance(multiway_method, str) or multiway_method not in {"cgm", "cgm2"}:
         raise ValueError("multiway_method must be 'cgm' or 'cgm2'")
     if correction not in {"none", "component", "min"}:
@@ -434,6 +634,11 @@ def cluster_covariance(
     names, codes = _cluster_columns(clusters, nobs=nobs)
     # Each column numbers its clusters 0, ..., G - 1, every code present (_codes).
     group_counts = tuple(map(int, codes.max(axis=0) + 1))
+    if replayed and not np.isfinite(values).all():
+        assert score_map is not None
+        return _overflowed_cluster(
+            score_map, codes, names, group_counts, multiway_method, nobs
+        )
     min_groups = min(group_counts)
     # df is an integer whenever a correction is requested: _df refused None.
     common_factor = (
@@ -443,16 +648,31 @@ def cluster_covariance(
     )
     components: list[ClusterComponent] = []
     covariance = np.zeros((values.shape[1], values.shape[1]))
-    scaled = values / nobs
+    scaled = values if ordinary else values / nobs
+    largest = float(max(np.max(scaled), -np.min(scaled))) if ordinary else 0.0
     maximum_size = len(names) if multiway_method == "cgm" else 1
+    replay = suspect_map = False
     for size in range(1, maximum_size + 1):
         sign = 1 if size % 2 else -1
         for subset in combinations(range(len(names)), size):
             inverse, groups = _subset_groups(codes, group_counts, subset)
-            sums = _group_sums(inverse, scaled, groups)
+            sums = (
+                _checked_group_sums(inverse, scaled, groups, largest)
+                if largest
+                else _group_sums(inverse, scaled, groups)
+            )
             factor = _subset_factor(correction, groups, nobs, df, common_factor)
-            component = float(factor) * (sums.T @ sums)
-            covariance += sign * component
+            exceptions = (
+                np.errstate(over="ignore", invalid="ignore", under="ignore")
+                if ordinary
+                else nullcontext()
+            )
+            with exceptions:
+                component = float(factor) * (sums.T @ sums)
+                covariance += sign * component
+            if ordinary and not replay:
+                replay, map_candidate = gram_risk(sums, component)
+                suspect_map = suspect_map or map_candidate
             components.append(
                 ClusterComponent(
                     tuple(names[j] for j in subset),
@@ -462,6 +682,23 @@ def cluster_covariance(
                     immutable_array(component),
                 )
             )
+    exact = None
+    if ordinary:
+        replay = (
+            replay
+            or _unstable_combination(components, multiplier)
+            or reporting_boundary(covariance, order)
+        )
+        if replay or (suspect_map and map_at_risk(score_map, scaled)):
+            rows, action = (scaled, None) if score_map is None else score_map
+            components, exact = _exact_cluster_components(
+                rows,
+                codes,
+                names,
+                group_counts,
+                components,
+                action,
+            )
     return _result(
         covariance,
         method="cluster" if multiway_method == "cgm" else "cluster_cgm2",
@@ -470,7 +707,123 @@ def cluster_covariance(
         correction=correction,
         factor=1.0 if correction == "none" else common_factor,
         components=tuple(components),
+        exact=exact,
     )
+
+
+def _replayed_rows(influence: ArrayLike) -> FloatArray:
+    """Ordinary influence rows that an exact score-map replay may need to replace.
+
+    The shape checks of :func:`_rows`; a non-finite mapped entry is kept, since the
+    caller then contracts the original scores and map exactly.
+    """
+    if np.iscomplexobj(influence):
+        raise ValueError("influence must be real-valued")
+    values: FloatArray = np.asarray(influence, dtype=np.float64)
+    if values.ndim != 2 or values.shape[0] < 2 or values.shape[1] < 1:
+        raise ValueError("influence must have at least two rows and one column")
+    return values
+
+
+def _overflowed_cluster(  # noqa: PLR0917
+    score_map: ScoreMap,
+    codes: CodeArray,
+    names: tuple[str, ...],
+    group_counts: tuple[int, ...],
+    multiway_method: str,
+    nobs: int,
+) -> CovarianceEstimate:
+    """The raw ordinary estimate when a mapped row overflows its working units.
+
+    Every component is contracted exactly from the original scores and mapped by
+    the action before rounding (factors off), as the replay of a suspect sum.
+    """
+    maximum_size = len(names) if multiway_method == "cgm" else 1
+    size_k = score_map[1].shape[0]
+    placeholders: list[ClusterComponent] = []
+    for size in range(1, maximum_size + 1):
+        for subset in combinations(range(len(names)), size):
+            _, groups = _subset_groups(codes, group_counts, subset)
+            placeholders.append(
+                ClusterComponent(
+                    tuple(names[j] for j in subset),
+                    1 if size % 2 else -1,
+                    groups,
+                    1.0,
+                    immutable_array(np.zeros((size_k, size_k))),
+                )
+            )
+    scores, action = score_map
+    components, exact = _exact_cluster_components(
+        scores, codes, names, group_counts, placeholders, action
+    )
+    return _result(
+        exact.working(),
+        method="cluster" if multiway_method == "cgm" else "cluster_cgm2",
+        nobs=nobs,
+        df_resid=None,
+        correction="none",
+        factor=1.0,
+        components=tuple(components),
+        exact=exact,
+    )
+
+
+def _unstable_combination(
+    components: list[ClusterComponent],
+    multiplier: Callable[[int], float] | None,
+) -> bool:
+    """Test the raw and applied sums before accepting a rounded signed remainder."""
+    if len(components) == 1 and multiplier is None:
+        return False
+    # A small remainder relative to the terms can lose the meaningful bits
+    # even when all of the individual components are finite and normal.
+    factors = (None,) if multiplier is None else (None, multiplier)
+    for factor in factors:
+        total = np.zeros_like(components[0].covariance)
+        magnitude = np.zeros_like(total)
+        with np.errstate(over="ignore", invalid="ignore"):
+            for part in components:
+                weight = 1.0 if factor is None else factor(part.n_clusters)
+                weighted = weight * part.covariance
+                total += part.sign * weighted
+                magnitude += np.abs(weighted)
+        if not np.isfinite(total).all() or np.any(
+            (magnitude > 0) & (np.abs(total) <= 2.0**-24 * magnitude)
+        ):
+            return True
+    return False
+
+
+def _exact_cluster_components(  # noqa: PLR0917
+    rows: FloatArray,
+    codes: CodeArray,
+    names: tuple[str, ...],
+    group_counts: tuple[int, ...],
+    components: list[ClusterComponent],
+    action: FloatArray | None = None,
+) -> tuple[list[ClusterComponent], ExactCovariance]:
+    """Replay the original rows and return the signed primitive before SSC."""
+    parts: list[ClusterComponent] = []
+    exact = []
+    for part in components:
+        subset = tuple(names.index(name) for name in part.dimensions)
+        inverse, _ = _subset_groups(codes, group_counts, subset)
+        gram = exact_cluster_gram(rows, inverse)
+        if action is not None:
+            gram = gram.mapped(action)
+        parts.append(
+            _RangedComponent(
+                part.dimensions,
+                part.sign,
+                part.n_clusters,
+                part.factor,
+                immutable_array(gram.working()),
+                wide=gram,
+            )
+        )
+        exact.append((gram, Fraction(part.sign)))
+    return parts, ExactCovariance.combine(exact)
 
 
 def sandwich_covariance(

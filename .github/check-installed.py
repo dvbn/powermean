@@ -22,7 +22,7 @@ from powermean._native.iols import _kernel_cpp
 
 def main():
     package = distribution("powermean")
-    assert package.version == "0.1.1"
+    assert package.version == "0.2.0.dev0"
     installed = Path(package.locate_file("powermean")).resolve()
     for module in (pm, _kernel_cpp, _echelon_cpp):
         assert Path(module.__file__).resolve().is_relative_to(installed)

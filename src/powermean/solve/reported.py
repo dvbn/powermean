@@ -174,6 +174,7 @@ class ReportedScale:
     standard_errors: FloatArray
     order: OrderScale | None
     _transform: FloatArray | None
+    covariance_rank: int | None
 
     def __init__(
         self,
@@ -182,6 +183,7 @@ class ReportedScale:
         transform: FloatArray | None = None,
         standard_errors: FloatArray,
         order: OrderScale | None = None,
+        covariance_rank: int | None = None,
     ) -> None:
         """Check the shapes and the one map given, and store the arrays read-only."""
         candidate = _finite_array(gamma, "gamma")
@@ -208,6 +210,7 @@ class ReportedScale:
         object.__setattr__(self, "standard_errors", _immutable(errors))
         object.__setattr__(self, "order", direct)
         object.__setattr__(self, "_transform", dense)
+        object.__setattr__(self, "covariance_rank", covariance_rank)
 
     @property
     def transform(self) -> FloatArray:

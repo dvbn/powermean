@@ -9,6 +9,11 @@ import numpy as np
 from powermean.data.inference_requests import Multiway
 from powermean.data.request_values import OMITTED
 from powermean.fe.absorb_numeric import checked_product
+from powermean.inference.absorbed_constant import (
+    ConstantRow,
+    _expected_slope_map_and_constant,
+    _expected_within_rows,
+)
 from powermean.inference.absorbed_d4_scale import D4Input, adjusted_scale
 from powermean.inference.absorbed_hc_scale import hc_scale
 from powermean.inference.absorbed_preflight import (
@@ -19,54 +24,87 @@ from powermean.inference.absorbed_preflight import (
 )
 from powermean.inference.absorbed_rows import influence_rows
 from powermean.inference.absorbed_warnings import _raw_multiway, _reissue_port_warnings
-from powermean.inference.bread import same_point_influence
+from powermean.inference.bread import bread_influence, same_point_influence
 from powermean.inference.convention import Covariance
 from powermean.inference.multiway import MultiwayCovariance, multiway_covariance
 from powermean.inference.psd import PsdAdjustment, reported_errors
 from powermean.inference.ssc import direct_errors, primitive_estimate, scaled_covariance
 from powermean.model.rows import evaluate_rows
 from powermean.model.variance import FloatArray
-from powermean.solve.absorbed_certificate_geometry import hessian as assemble_hessian
+from powermean.solve.absorbed_certificate_geometry import compact_hessian
 from powermean.solve.absorbed_certificate_scale import (
     FEScaleDetails,
     FEScaleEvidence,
     FEScaleInput,
     FEScaleResult,
 )
+from powermean.solve.compact_matrix import CompactMatrix
 from powermean.solve.reported import ReportedScale
 from powermean.solve.sparse_matrix import SparseMatrix
 
 
+def _same_bits(left: FloatArray, right: FloatArray) -> bool:
+    """Bit equality of float64 vectors, including signed zeros."""
+    return left.shape == right.shape and np.array_equal(
+        np.ascontiguousarray(left).view(np.uint64),
+        np.ascontiguousarray(right).view(np.uint64),
+    )
+
+
 def _bread_rows(
-    scale_input: FEScaleInput, influence: FloatArray
-) -> tuple[FloatArray, FloatArray | None, SparseMatrix | None]:
-    """Requested current-point bread influence, preserving the existing order."""
+    scale_input: FEScaleInput, influence: FloatArray, *, legacy_constant: bool
+) -> tuple[
+    FloatArray,
+    FloatArray | None,
+    SparseMatrix | CompactMatrix | None,
+    ConstantRow | None,
+]:
+    """Slope influence, with the expected bread inputs or a prepared constant."""
     geometry = scale_input.geometry
     point, sample, rows = (geometry.point, geometry.point.sample, geometry.rows)
     basis, design, request = (geometry.basis, geometry.design, scale_input.request)
-    exp_curv: FloatArray | None = None
-    exp_hess: SparseMatrix | None = None
     if request.bread == "observed":
-        bread_rows = influence
+        return influence, None, None, None
+    if point.variance is None:
+        exp_curv = np.array(rows.weights, dtype=np.float64)
     else:
-        if point.variance is None:
-            exp_curv = np.array(rows.weights, dtype=np.float64)
-        else:
-            eval_res = evaluate_rows(
-                sample.problem.response, point.q, variance=point.variance
+        eval_res = evaluate_rows(
+            sample.problem.response, point.q, variance=point.variance
+        )
+        exp_curv = checked_product(
+            rows.weights, eval_res.fisher_curvature, "expected curvature"
+        )
+        if not np.isfinite(exp_curv).all() or (exp_curv < 0).any():
+            raise FloatingPointError(
+                "the expected curvature is negative or not representable"
             )
-            exp_curv = checked_product(
-                rows.weights, eval_res.fisher_curvature, "expected curvature"
-            )
-            if not np.isfinite(exp_curv).all() or (exp_curv < 0).any():
-                raise FloatingPointError(
-                    "the expected curvature is negative or not representable"
-                )
-        exp_hess = assemble_hessian(design, exp_curv, basis)
-        bread_rows = same_point_influence(
+    if _same_bits(exp_curv, rows.curvature):
+        if legacy_constant:
+            return influence, exp_curv, geometry.hessian, None
+        return influence, None, None, None
+    within = _expected_within_rows(
+        design,
+        basis.grouping,
+        rows.b,
+        exp_curv,
+        point.inner,
+        legacy_constant=legacy_constant,
+    )
+    if within is not None:
+        return within[0], None, None, within[1]
+    exp_hess = compact_hessian(design, exp_curv, basis)
+    if not legacy_constant:
+        requested = same_point_influence(
             design, basis, rows.b, exp_hess, bread="expected"
-        ).influence
-    return (bread_rows, exp_curv, exp_hess)
+        )
+        return requested.influence, None, None, None
+    columns, constant = _expected_slope_map_and_constant(
+        design, basis, rows.b, exp_hess, exp_curv
+    )
+    if constant is not None:
+        del exp_hess, exp_curv
+        return bread_influence(design, basis, rows.b, columns), None, None, constant
+    return bread_influence(design, basis, rows.b, columns), exp_curv, exp_hess, None
 
 
 def generalized_scale(
@@ -92,7 +130,11 @@ def generalized_scale(
     )
     if request.kind == "hc":
         return hc_scale(scale_input, pre, influence)
-    bread_rows, exp_curv, exp_hess = _bread_rows(scale_input, influence)
+    bread_rows, exp_curv, exp_hess, constant = _bread_rows(
+        scale_input,
+        influence,
+        legacy_constant=pre.psd == "cgm" and applied.sequence == "legacy",
+    )
     active_rows = bread_rows[active]
     active_weights = rows.weights[active]
     multiway: MultiwayCovariance | None = None
@@ -129,7 +171,9 @@ def generalized_scale(
     except FloatingPointError as exc:
         cov_err = str(exc)
     if pre.psd in ("cgm", "fixest"):
-        info = D4Input(scale_input, pre, active_rows, exp_curv, exp_hess, form, cov_err)
+        info = D4Input(
+            scale_input, pre, active_rows, exp_curv, exp_hess, form, cov_err, constant
+        )
         adjustment, frame_rec = adjusted_scale(info, rep_cov, held_warnings)
         rep_cov = adjustment.adjusted
         errors = reported_errors(rep_cov)

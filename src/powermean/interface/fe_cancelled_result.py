@@ -18,6 +18,7 @@ from powermean.data.inference_requests import (
 )
 from powermean.effects.targets import ReportingContext, ReportingPoint
 from powermean.errors import ConvergenceError
+from powermean.inference.cancelled_hc import note_short_groups
 from powermean.inference.convention import ClusterCodes
 from powermean.inference.wz_binding import WZSource
 from powermean.interface.fe_joint_result import exact_count_domain
@@ -296,13 +297,17 @@ class CancelledResultBackend:
                     self.envelope, self.dependence, self.grouping, fe_vcov
                 )
             return self._saturated_answer(fe_vcov, bread_val)
+        structure = self.envelope.geometry.structure
+        name = self.envelope.cancelled_name
         if isinstance(fe_vcov, HCRequest):
             hc_req = HCInferenceRequest.from_hc_request(
                 fe_vcov,
                 ssc=ssc_val,
                 bread=bread_val,
             )
-            return compute_retained_request(self.envelope, hc_req)
+            found = compute_retained_request(self.envelope, hc_req)
+            note_short_groups(structure, name, fe_vcov.method, stacklevel=4)
+            return found
 
         if fe_vcov == "cluster_cancelled":
             default_c = ClusterCodes(
@@ -344,7 +349,10 @@ class CancelledResultBackend:
                 ),
                 self.requested_absorbed_options,
             )
-        return compute_retained_request(self.envelope, inf_req)
+        answer = compute_retained_request(self.envelope, inf_req)
+        if inf_req.kind == "robust" and not inf_req.clusters:
+            note_short_groups(structure, name, "robust", stacklevel=4)
+        return answer
 
     def tidy(self, level: float = 0.95) -> pd.DataFrame:
         """Return the tidy from the actual retained state, detached outward."""
@@ -472,9 +480,12 @@ class CancelledResultBackend:
             prediction.check_fitted_groups(
                 data,
                 labels,
-                ((names, block.levels, block.codes) for names, block in zip(
-                    self.parts.fixed_effects, self.grouping.blocks, strict=True
-                )),
+                (
+                    (names, block.levels, block.codes)
+                    for names, block in zip(
+                        self.parts.fixed_effects, self.grouping.blocks, strict=True
+                    )
+                ),
             )
             matrix = prediction.replayed_matrix(self.design, data)
         q, zero = cancelled_index(sample, self.envelope, self._bias)
@@ -485,16 +496,30 @@ class CancelledResultBackend:
             if isinstance(self._bias, WZBias):
                 beta = pd.Series(self.envelope.coef(), index=beta.index)
             q = prediction.counterfactual_index(
-                matrix, self.design.columns, beta, sample.data.design[rows],
-                sample.data.column_names, q=q, omega=sample.omega, zero=zero if boundary else None,
+                matrix,
+                self.design.columns,
+                beta,
+                sample.data.design[rows],
+                sample.data.column_names,
+                q=q,
+                omega=sample.omega,
+                zero=zero if boundary else None,
             )
         if kind == "residual":
             series = prediction.residual_series(
-                q, sample.problem.response[rows], labels, sample.omega, boundary=boundary
+                q,
+                sample.problem.response[rows],
+                labels,
+                sample.omega,
+                boundary=boundary,
             )
         else:
             series = prediction.fitted_series(
-                q, labels, sample.omega, boundary=boundary, counterfactual=data is not None
+                q,
+                labels,
+                sample.omega,
+                boundary=boundary,
+                counterfactual=data is not None,
             )
         series.attrs.update(
             fe_recovery="cancelled_group_scale",
@@ -508,6 +533,25 @@ class CancelledResultBackend:
         if isinstance(self._bias, WZBias):
             series.attrs["nuisance_correction"] = "not_supplied"
         return series
+
+    def _clusters_on_cancelled(self) -> bool:
+        """Whether the active covariance is the cluster on the cancelled groups."""
+        active = (
+            self._inference_override
+            if self._inference_override is not None
+            else self._initial_scale()
+        )
+        request = getattr(active, "request", None)
+        clusters: tuple[ClusterCodes, ...] = tuple(getattr(request, "clusters", ()))
+        return (
+            getattr(request, "kind", None) == "cluster"
+            and getattr(request, "adjustment", None) != "wz"
+            and len(clusters) == 1
+            and clusters[0].name == self.envelope.cancelled_name
+            and np.array_equal(
+                clusters[0].codes, self.envelope.geometry.structure.cancel_codes
+            )
+        )
 
     def summary(self, level: float = 0.95) -> str:
         """Render actual sample, formulation, coverage and retained inference."""
@@ -542,6 +586,11 @@ class CancelledResultBackend:
             scale = self._initial_scale()
             if type(scale) is SaturatedCovariance:
                 lines.append(f"Note: {scale.note}")
+            elif self._clusters_on_cancelled():
+                lines.append(
+                    f"Note: SEs cluster on `{self.envelope.cancelled_name}` "
+                    "(BBP Prop. 7); vcov='robust' is observation-level."
+                )
         else:
             lines.append("Inference withheld: the retained solution is not certified.")
             if self._bias is not None:

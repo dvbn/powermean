@@ -15,6 +15,7 @@ from typing import cast
 import numpy as np
 import pandas as pd
 
+from powermean._prepare.compose import PreparedFrame
 from powermean.data.numeric_fit import NumericFit, NumericParts
 from powermean.data.raw import Column
 from powermean.data.retained import OrderSample
@@ -50,11 +51,13 @@ from powermean.interface import retained_outcomes as _outcomes
 from powermean.interface.owned_fit_state import _passive_values
 from powermean.interface.retained_context import (
     PerFitPreparationContext,
+    _AdmissionMaps,
     _OwnedOperation,
 )
 from powermean.interface.retained_metadata import RetainedColumnMetadata
 from powermean.interface.retained_preparation import RetainedPreparation
 from powermean.interface.sample import _EXISTENCE_BASIS, SampleOutcome
+from powermean.model.order import IndexArray
 from powermean.results import absorbed_outcome_records as _outcome_records
 from powermean.results import absorbed_partitions as _partitions
 from powermean.results import absorbed_sample as _snapshots
@@ -67,6 +70,7 @@ from powermean.results.absorbed_outcome_records import (
 from powermean.results.absorbed_partitions import (
     GroupingIdentityMap,
     PartitionIdentityMap,
+    RetainedGroupingSnapshot,
     RetainedPartitionSnapshot,
     RetainedTopologySnapshot,
 )
@@ -223,7 +227,9 @@ def _plain_labels(snapshot: RetainedSampleSnapshot) -> bool:
     return values.dtype.kind != "O" or _copy_free_labels(tuple(values))
 
 
-def _numeric_grouping(snapshot: RetainedSampleSnapshot) -> Grouping:
+def _numeric_grouping(
+    snapshot: RetainedSampleSnapshot, *, positions: IndexArray | None = None
+) -> Grouping:
     """A canonical internal code view on already admitted detached topology bytes."""
     final = snapshot._final_grouping
     assert final is not None
@@ -245,11 +251,14 @@ def _numeric_grouping(snapshot: RetainedSampleSnapshot) -> Grouping:
         blocks.append(block)
     grouping = object.__new__(Grouping)
     object.__setattr__(grouping, "blocks", tuple(blocks))
-    object.__setattr__(grouping, "positions", snapshot._ledger.positions.view())
+    rows = snapshot._ledger.positions if positions is None else positions
+    object.__setattr__(grouping, "positions", rows.view())
     return grouping
 
 
-def _numeric_rows(snapshot: RetainedSampleSnapshot) -> NumericFit:
+def _numeric_rows(
+    snapshot: RetainedSampleSnapshot, *, grouping_positions: IndexArray | None = None
+) -> NumericFit:
     """Transfer the authoritative detached row buffers without rebuilding a sample."""
     design = snapshot._design
     matrix = np.zeros((snapshot.count, 0)) if design is None else design.matrix
@@ -262,7 +271,7 @@ def _numeric_rows(snapshot: RetainedSampleSnapshot) -> NumericFit:
         snapshot._ledger.positions,
         snapshot._active,
         scale,
-        _numeric_grouping(snapshot),
+        _numeric_grouping(snapshot, positions=grouping_positions),
         snapshot.active_names,
         snapshot.omega,
         snapshot.frequency,
@@ -278,6 +287,7 @@ class NumericExecution:
     preparation: RetainedPreparation
     _sample: FESample | None = None
     _basis_native: ModuleType | None = None
+    _count_grouping_positions: IndexArray | None = None
 
     def prepare_basis(self, sample: FESample) -> CertificateBasis:
         """One structural construction for a live actually admitted sample owner.
@@ -322,10 +332,13 @@ class NumericExecution:
             basis = cast(CertificateBasis, offered[0])
         if basis is None:
             basis = (
-                _prepare_fit_basis(sample, _native=backend)
+                _prepare_fit_basis(
+                    sample,
+                    _native=backend if type(backend) is ModuleType else None,
+                    _retain_connectivity=True,
+                )
                 if (
                     type(self) is NumericExecution
-                    and type(backend) is ModuleType
                     and _prepare_fit_basis is _PREPARE_RETAINED_ISSUER
                 )
                 else _prepare_fit_basis(sample)
@@ -629,6 +642,7 @@ def bind_numeric_execution(
     snapshot: RetainedOutcomeSnapshot,
     *,
     source: RetainedInputSnapshot | None,
+    _admitted_frame: PreparedFrame | None = None,
 ) -> NumericExecution | None:
     """Enter the normal owned route only AFTER actual original graph admission.
 
@@ -648,7 +662,11 @@ def bind_numeric_execution(
     columns = snapshot.input_snapshot._base.inputs.metadata.columns
     if not all(_plain_column(column) for column in columns.values()):
         return None
-    numeric = _numeric_rows(detached)
+    opening_sample = _retained_opening_sample(
+        preparation, outcome, snapshot, _admitted_frame
+    )
+    grouping_positions = None if opening_sample is None else final._positions
+    numeric = _numeric_rows(detached, grouping_positions=grouping_positions)
     context = preparation.context._after_numeric_admission(
         outcome.prepared, snapshot.input_snapshot, numeric
     )
@@ -658,7 +676,14 @@ def bind_numeric_execution(
         # Its existing maps already contain this exact admitted sample, input,
         # partition and outcome. Carry them through solve/result; don't discard
         # and reconstruct a second key space at numeric-owner binding.
-        return NumericExecution(numeric, preparation)
+        return NumericExecution(
+            numeric,
+            preparation,
+            opening_sample,
+            _count_grouping_positions=(
+                None if opening_sample is None else detached._ledger.positions.view()
+            ),
+        )
     maps = operation.maps
     maps.input_map.register_snapshot(
         snapshot.input_snapshot, base=sample.base, prepared=outcome.prepared
@@ -674,3 +699,76 @@ def bind_numeric_execution(
     object.__setattr__(retained, "_context", context)
     object.__setattr__(retained, "input_snapshot", snapshot.input_snapshot)
     return NumericExecution(numeric, retained)
+
+
+_NUMERIC_ADMISSION = PerFitPreparationContext._after_numeric_admission
+_FRAME_ADMISSION = PerFitPreparationContext.authenticate_frame
+_NUMERIC_OWNERSHIP_GUARD = _numeric_ownership_original
+
+
+def _retained_opening_sample(
+    preparation: RetainedPreparation,
+    outcome: SampleOutcome,
+    snapshot: RetainedOutcomeSnapshot,
+    frame: PreparedFrame | None,
+) -> FESample | None:
+    """Read the original rich admission of this exact private operation."""
+    if (
+        type(frame) is not PreparedFrame
+        or type(preparation) is not RetainedPreparation
+        or type(outcome) is not SampleOutcome
+        or type(snapshot) is not RetainedOutcomeSnapshot
+        or PerFitPreparationContext._after_numeric_admission is not _NUMERIC_ADMISSION
+        or PerFitPreparationContext.authenticate_frame is not _FRAME_ADMISSION
+        or _numeric_ownership_original is not _NUMERIC_OWNERSHIP_GUARD
+        or _live_retained_original is not _LIVE_RETAINED_GUARD
+    ):
+        return None
+    context = preparation.context
+    if type(context) is not PerFitPreparationContext:
+        return None
+    operation = context._operation
+    sample, detached = outcome.sample, snapshot.sample
+    if (
+        type(operation) is not _OwnedOperation
+        or operation.numeric is not None
+        or operation.frame is not frame
+        or outcome.prepared is not frame
+        or operation.input_snapshot is not snapshot.input_snapshot
+        or outcome.status != "complete"
+        or outcome.origin is not None
+        or type(sample) is not FESample
+        or sample.base is not frame.base
+        or type(detached) is not RetainedSampleSnapshot
+        or detached.input_snapshot is not operation.input_snapshot
+        or _EXISTENCE_BASIS in vars(sample)
+    ):
+        return None
+    # Both identity records were registered by the rich admission. In particular,
+    # a detached record or an id key without its live original grants no lease.
+    maps = operation.maps
+    if (
+        type(maps) is not _AdmissionMaps
+        or type(maps.sample_map) is not SampleIdentityMap
+        or type(maps.partition_map) is not PartitionIdentityMap
+        or type(maps.grouping_map) is not GroupingIdentityMap
+        or maps.outcome_memo.get(id(outcome)) is not snapshot
+        or not any(owned is outcome for owned in maps._outcome_refs)
+        or maps.sample_map._by_id.get(id(sample)) is not detached
+        or not any(owned is sample for owned in maps.sample_map._refs)
+        or not _numeric_ownership_original()
+        or not _live_retained_original()
+    ):
+        return None
+    grouping, final = sample.grouping, detached._final_grouping
+    if (type(grouping) is not Grouping and type(grouping) is not Derived) or type(
+        final
+    ) is not RetainedGroupingSnapshot:
+        return None
+    # The ledger has its own position bytes. The live basis reader requires this
+    # grouping header to retain the original grouping's complete immutable owner.
+    original = _retained_header(grouping.positions)
+    stored = _retained_header(final._positions)
+    if original is None or stored is None or original[1] is not stored[1]:
+        return None
+    return sample if original[2:] == stored[2:] else None

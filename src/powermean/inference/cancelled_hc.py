@@ -49,10 +49,11 @@ import numpy as np
 
 from powermean.data.accounting import frozen_index
 from powermean.data.inference_requests import HCMethod
-from powermean.errors import CovarianceWarning, SpecificationError
-from powermean.fe.cancel import to_original
+from powermean.errors import CovarianceWarning, CoverageWarning, SpecificationError
+from powermean.fe.cancel import CancelStructure, to_original
+from powermean.fe.geometry_design import NumericalGeometry
 from powermean.inference.absorbed_block_hc import singleton_rows
-from powermean.inference.absorbed_rank import absorbed_count
+from powermean.inference.absorbed_rank import absorbed_count, exact_absorbed
 from powermean.inference.block_leverage import eliminated_forms
 from powermean.inference.hc import (
     LEVERAGE_METHODS,
@@ -67,6 +68,7 @@ from powermean.inference.hc import (
 from powermean.inference.leverage import Leverage, _traced
 from powermean.inference.ssc import (
     AppliedConvention,
+    ConventionCounts,
     ResolvedConvention,
     apply_convention,
     convention_counts,
@@ -172,6 +174,97 @@ def cancelled_counts(
     kept[singletons] = False
     rank = state.design.n_identified + groups - int(singletons.size)
     return frozen_index(np.flatnonzero(kept)), singletons, rank
+
+
+def robust_rows(structure: CancelStructure) -> IndexArray:
+    """The observations of the robust covariance: every row but rule U1's singletons.
+
+    A cancelled sample holds no all-zero group (with a zero outcome the joint
+    route's separation and singleton walk runs before the fit), so every row is
+    an observation of :func:`cancelled_counts` there and the two agree; the rows of
+    a positive sample alone in a cancelled group or in a retained level are those
+    a joint fit drops, and their terms are zero at the root.
+    """
+    codes = [structure.cancel_codes]
+    codes.extend(block[structure.inverse] for block in structure.retained_sorted_codes)
+    kept = np.ones(structure.n_rows, dtype=bool)
+    kept[singleton_rows(codes, kept.astype(np.float64))] = False
+    return frozen_index(np.flatnonzero(kept))
+
+
+def robust_counts(geometry: NumericalGeometry) -> ConventionCounts:
+    """The counts of a robust request: the joint fit's, on the same observations.
+
+    ``N`` is the number of :func:`robust_rows`, ``K`` the full count of
+    :func:`cancelled_counts` (the identified coordinates and the cancelled groups,
+    less one per singleton row) and ``df_a`` the convention count of every block
+    on those rows, made exact from the third block on as for a joint robust
+    request (:func:`powermean.inference.absorbed_rank.exact_absorbed`).  The robust
+    factor of the convention in force reads them as on the joint route, so that
+    ``N / (N - 1)`` of ``"stata"`` and ``N / (N - K*)`` of ``"regression"`` are
+    the joint fit's at ``tau = 1``.
+    """
+    structure = geometry.structure
+    active = robust_rows(structure)
+    codes = [structure.cancel_codes]
+    codes.extend(block[structure.inverse] for block in structure.retained_sorted_codes)
+    blocks = tuple((str(place), block[active]) for place, block in enumerate(codes))
+    absorbed = exact_absorbed(absorbed_count(blocks, ()), lambda: blocks, None)
+    groups = int(np.unique(structure.cancel_codes).size)
+    rank = geometry.n_identified + groups - (structure.n_rows - int(active.size))
+    return convention_counts(
+        int(active.size), geometry.n_slopes_identified, rank, absorbed
+    )
+
+
+# Rows per cancelled group below which the observation-level forms are noted. On
+# independent rows robust and HC0 give about (T - 1) / T of the group-sandwich
+# variance with T rows per group: one half at 2 rows, 0.9 at 10, 0.97 at 30
+# (calibration of the CANCELCOV report, round 2; ruling R30).
+SHORT_GROUP_ROWS = 30
+SHORT_GROUP_METHODS = ("robust", "HC0")
+
+
+def typical_group_size(structure: CancelStructure) -> int:
+    """The row-weighted median size of the cancelled groups, on the robust rows.
+
+    Half or more of the rows lie in groups of at most this size, so that a panel
+    whose rows are mostly in short groups has a short typical group.  The rows are
+    those of :func:`robust_rows`: a singleton that the covariance drops does not
+    count as a group of one row.
+    """
+    codes = structure.cancel_codes[robust_rows(structure)]
+    if not codes.size:
+        codes = structure.cancel_codes
+    sizes = np.sort(np.bincount(codes))
+    sizes = sizes[sizes > 0]
+    cumulative = np.cumsum(sizes)
+    return int(sizes[np.searchsorted(cumulative, cumulative[-1] / 2.0)])
+
+
+def note_short_groups(
+    structure: CancelStructure, block: str, method: str, *, stacklevel: int
+) -> None:
+    """One ``coverage.robust_short_groups`` note for an observation-level request.
+
+    Owner's rulings R30 and R31: robust, and HC0, which has the same meat, on a
+    cancelled fit whose typical group has fewer than ``SHORT_GROUP_ROWS`` rows.
+    HC5 is not noted (R31), although it understates on very short groups (about
+    a quarter of the variance at two rows per group, a tenth at five, none from
+    ten); HC1 stays close to the group sandwich and HC3 and HC4m overstate it.
+    """
+    if method not in SHORT_GROUP_METHODS:
+        return
+    size = typical_group_size(structure)
+    if size >= SHORT_GROUP_ROWS:
+        return
+    warnings.warn(
+        CoverageWarning(
+            "coverage.robust_short_groups",
+            {"method": method, "block": block, "size": size},
+        ),
+        stacklevel=stacklevel + 1,
+    )
 
 
 def cancelled_convention(
@@ -302,4 +395,7 @@ __all__ = [
     "cancelled_hc",
     "cancelled_leverage",
     "expected_weights",
+    "note_short_groups",
+    "robust_counts",
+    "robust_rows",
 ]

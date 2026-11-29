@@ -552,6 +552,12 @@ class AbsorbedState:
     operation: str | None = None
     root_options: RootOptions | None = None
     saturated: bool = False
+    # Owner's ruling R39: how the existence of the estimate was decided on a sample
+    # whose existence analysis was deferred to the solve; ``None`` elsewhere.
+    existence: Mapping[str, object] | None = None
+    # R61, R68: the pre-solve analysis that ran ("light" or "exact"), for the
+    # provenance; ``None`` on log-OLS, which runs neither.
+    sample_analysis: str | None = None
 
 
 @dataclass(frozen=True)

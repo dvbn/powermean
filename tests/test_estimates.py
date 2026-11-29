@@ -126,3 +126,27 @@ def test_readme_example():
     assert int((data["y"] == 0).sum()) == 66
     assert result.coef()["x1"] == pytest.approx(0.224509, abs=5e-7)
     assert result.se()["x1"] == pytest.approx(0.053047, abs=5e-7)
+
+
+@pytest.mark.parametrize("use_offset", [False, True])
+def test_formula_cannot_mask_an_invalid_input_row(use_offset):
+    data = pd.DataFrame({
+        "y": [1., 2., 3., 1., 4., 5.],
+        "x": [0., 1., 2., 1., 3., 2.],
+        "other x": [.1, np.nan, .2, .3, .5, -.1],
+    })
+    original = data.copy(deep=True)
+    expression = 'np.nan_to_num(Q("other x"))'
+    formula = "y ~ x" if use_offset else f"y ~ {expression}"
+    options = {"offset": expression} if use_offset else {}
+    fitted = pm.fit(formula, data, omega=1, tau=1, vcov="HC0", ssc="none", **options)
+    retained = np.array([0, 2, 3, 4, 5])
+    manual = pm.fit(
+        formula, original.iloc[retained], omega=1, tau=1, vcov="HC0", ssc="none", **options
+    )
+
+    np.testing.assert_array_equal(fitted.sample.positions, retained)
+    pd.testing.assert_frame_equal(data, original)
+    np.testing.assert_array_equal(fitted.coef(), manual.coef())
+    np.testing.assert_array_equal(fitted.vcov(), manual.vcov())
+    np.testing.assert_array_equal(fitted.predict(), manual.predict())

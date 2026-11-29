@@ -12,7 +12,7 @@ from numpy.typing import ArrayLike, NDArray
 from powermean import messages
 from powermean.errors import SampleError, SpecificationError
 from powermean.formula.formulaic_api import formulaic, formulaic_errors
-from powermean.formula.frame import Design, prediction_template
+from powermean.formula.frame import Design, _working_frame, prediction_template
 from powermean.formula.grammar import FormulaParts, collapsed_powers, parse_formula
 from powermean.formula.materialization import materialize_formula
 from powermean.formula.names import columns_read
@@ -113,8 +113,7 @@ def _design(
     parts: FormulaParts, data: pd.DataFrame
 ) -> tuple[FloatArray, FloatArray, Design]:
     """Materialize the Formulaic right-hand side once, preserving every row."""
-    working = data.copy(deep=False)
-    working.index = pd.RangeIndex(len(data))
+    working = _working_frame(data)
     try:
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             matrix = materialize_formula(parts.first_part, working)
@@ -129,11 +128,11 @@ def _design(
     names = tuple(str(name) for name in rhs.columns)
     if not names:
         raise _invalid("formula", parts.formula, "at least one slope")
-    referenced = columns_read(spec, working.columns)
-    if columns_invalid(working, (parts.outcome, *referenced)).any():
+    referenced = columns_read(spec, data.columns)
+    if columns_invalid(data, (parts.outcome, *referenced)).any():
         raise _sample_error("missing or non-finite outcomes or regressors")
     try:
-        y = _numeric(working[parts.outcome].to_numpy())
+        y = _numeric(data[parts.outcome].to_numpy())
         x = _numeric(rhs.to_numpy())
     except (TypeError, ValueError, OverflowError) as error:
         raise _sample_error(

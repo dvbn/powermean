@@ -95,11 +95,15 @@ from powermean.inference.convention import (
     _source_average,
     robust_factor,
 )
+from powermean.inference.covariance_range import ExactCovariance, ScoreMap
 from powermean.inference.psd import Sequence as PsdSequence
 from powermean.inference.vcov import (
     CovarianceEstimate,
+    RangedEstimate,
     cluster_covariance,
     hc_covariance,
+    ordinary_cluster_covariance,
+    ordinary_hc_covariance,
 )
 from powermean.model.order_scale import OrderScale
 from powermean.model.rows import _immutable
@@ -696,6 +700,9 @@ def primitive_estimate(
     *,
     frequency: bool,
     cluster: tuple[str, IntegerArray] | None = None,
+    ordinary: bool = False,
+    order: OrderScale | None = None,
+    score_map: ScoreMap | None = None,
 ) -> CovarianceEstimate:
     """The primitive estimate of the active rows, as the accepted ``fe_covariance``.
 
@@ -720,6 +727,11 @@ def primitive_estimate(
         raise TypeError("frequency must be a bool")
     if influence.ndim != 2 or weights.shape != (influence.shape[0],):
         raise ValueError("influence rows and weights must be aligned")
+    if cluster is None and ordinary:
+        return ordinary_hc_covariance(
+            influence, frequencies=weights if frequency else None,
+            order=order, score_map=score_map,
+        )
     if cluster is None:
         rows = _replicated_rows(influence, weights) if frequency else influence
         if rows.shape[0] == 1:
@@ -731,6 +743,10 @@ def primitive_estimate(
     if np.unique(codes).size < 2:
         raise ValueError(
             f"cluster dimension {name!r} must contain at least two clusters"
+        )
+    if ordinary:
+        return ordinary_cluster_covariance(
+            influence, {name: codes}, order=order, score_map=score_map,
         )
     return cluster_covariance(_source_average(influence), {name: codes})
 
@@ -757,6 +773,11 @@ class ConventionCovariance:
     kind: MeatKind
 
     @property
+    def exact(self) -> ExactCovariance | None:
+        """Wide arithmetic belongs to the ordinary-only record."""
+        return None
+
+    @property
     def factor(self) -> float:
         """The scalar applied."""
         found = self.applied.factor
@@ -769,14 +790,23 @@ class ConventionCovariance:
         return self.applied.reference
 
 
+@dataclass(frozen=True, eq=False, kw_only=True)
+class _RangedConventionCovariance(ConventionCovariance):
+    wide: ExactCovariance
+
+    @property
+    def exact(self) -> ExactCovariance:
+        return self.wide
+
+
 def scaled_covariance(
-    estimate: CovarianceEstimate, applied: AppliedConvention
+    estimate: CovarianceEstimate, applied: AppliedConvention, *, ordinary: bool = False,
 ) -> ConventionCovariance:
     """``factor * estimate.covariance``, once; ``FloatingPointError`` on range.
 
     A cluster estimate must hold the cluster count of the applied counts.
     """
-    if type(estimate) is not CovarianceEstimate:
+    if type(estimate) not in (CovarianceEstimate, RangedEstimate):
         raise TypeError("estimate must be a CovarianceEstimate")
     if applied.kind not in ("robust", "cluster"):
         raise ValueError("the primitive covariance is robust or one cluster")
@@ -791,10 +821,18 @@ def scaled_covariance(
             )
     elif estimate.components:
         raise ValueError("a robust request takes the robust primitive")
-    with np.errstate(over="ignore", invalid="ignore"):
-        covariance: FloatArray = applied.factor.value * estimate.covariance
-    return ConventionCovariance(
-        _immutable(_finite_result(covariance, "covariance")), estimate, applied, kind
+    found = estimate.exact
+    if found is None:
+        with np.errstate(over="ignore", invalid="ignore"):
+            covariance = applied.factor.value * estimate.covariance
+        if not ordinary or np.isfinite(covariance).all():
+            return ConventionCovariance(
+                _immutable(_finite_result(covariance, "covariance")), estimate, applied, kind
+            )
+        found = ExactCovariance.from_rounded(estimate.covariance)
+    exact = found.scaled(applied.factor.numerator, applied.factor.denominator)
+    return _RangedConventionCovariance(
+        _immutable(exact.working()), estimate, applied, kind, wide=exact
     )
 
 

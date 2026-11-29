@@ -8,7 +8,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "powermean"
-version = "0.1.1"
+version = "0.2.0.dev0"
 description = "Power-mean regression: logs, zeros, fixed effects and proportional effects"
 authors = [{ name = "David Benatia" }]
 license = "BSD-3-Clause"  # the package only, by the author's statement (decision D2)
@@ -479,7 +479,7 @@ skip_covered = true
 name = "Only the exact FE basis adapter imports the optional basis kernel"
 type = "protected"
 protected_modules = ["powermean._native.basis", "powermean._native.basis.**"]
-allowed_importers = ["powermean._native.basis", "powermean._native.basis.**", "powermean.fe.certificate_basis"]
+allowed_importers = ["powermean._native.basis", "powermean._native.basis.**", "powermean.fe.certificate_basis", "powermean.solve.support_gamma_native"]
 
 # Named exceptions to the size limits (owner's rulings 116 and 117): the functions
 # over the limits at the 0.1 release, one entry per file with the rules it needs and

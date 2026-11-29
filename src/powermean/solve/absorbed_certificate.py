@@ -67,6 +67,7 @@ from powermean.fe.certificate_basis import (
 )
 from powermean.fe.profile_arithmetic import ProfileProblem
 from powermean.model.rows import RowEvaluation
+from powermean.model.variance import FloatArray
 from powermean.solve.absorbed_certificate_geometry import (
     FEGeometry,
     assembled,
@@ -104,10 +105,16 @@ from powermean.solve.absorbed_certificate_scale import (
     bound_request,
     owned_result,
 )
-from powermean.solve.absorbed_certificate_sparse import SparseMeasures, sparse_measures
+from powermean.solve.absorbed_certificate_sparse import (
+    SparseMeasures,
+    _buffers,
+    sparse_measures,
+)
+from powermean.solve.absorbed_dense_factor import live_buffers
 from powermean.solve.absorbed_direction import IndexPoint
 from powermean.solve.absorbed_root_records import (
     AbsorbedRootCandidate,
+    BlockMerit,
     MeritFactor,
     RootPoint,
     ScoreMetric,
@@ -143,6 +150,8 @@ FEGate = Literal[
 ]
 FE_GATES: tuple[FEGate, ...] = get_args(FEGate)
 Level = Literal["strict", "secondary"]
+
+_GAMMA_CENTER_RCOND = math.sqrt(np.finfo(float).eps)
 
 
 # ---------------------------------------------------------------- certificate
@@ -398,21 +407,33 @@ def _measured(
 ]:
     """The geometry, the sparse measures and the coefficient gate of the fresh rows."""
     merit, reuse = factors
+    del factors
     geometry = _geometry(point, rows, basis, steps, reuse)
     if isinstance(geometry, str):
         errors["evaluation"] = geometry
         return None, None, None, None
     ordinary = None if reuse is None else (reuse.record, reuse.factor)
+    del reuse
     measures = sparse_measures(geometry, controls.rcond_min, merit, ordinary=ordinary)
+    del ordinary
     steps.extend(measures.steps())
-    if not measures.conditioned and merit is None:
+    # Passing the conditioning gate does not ensure accuracy of the observed
+    # sandwich. Below sqrt(eps), solving in the original chart can lose over
+    # half of float64's digits before the slope influence is contracted.
+    if merit is None and (
+        not measures.conditioned or measures.rcond < _GAMMA_CENTER_RCOND
+    ):
         centered = centered_gamma_geometry(geometry)
         if centered is not None:
             retry = sparse_measures(centered, controls.rcond_min)
             steps.append(WorkStep("Gamma slope centering", "completed", "", None))
             steps.extend(centered.steps())
             steps.extend(retry.steps())
-            if retry.conditioned and retry.positive_definite:
+            if (
+                retry.conditioned
+                and retry.positive_definite
+                and (not measures.conditioned or retry.rcond > measures.rcond)
+            ):
                 geometry, measures = centered, retry
     for gate in ("curvature", "conditioning"):
         if gate in measures.errors:
@@ -428,8 +449,19 @@ def _measured(
     if map_refused:
         errors["coefficient"] = "the raw slope map is not representable in float64"
         return geometry, measures, None, None
-    scaled, check = _coefficients(geometry, measures, scale, controls.coef_tol)
+    _release_geometry_working(geometry)
+    # Charge the retained geometry's distinct buffers to the provider's
+    # expected or constant bread factor.
+    with live_buffers(_buffers(geometry)):
+        scaled, check = _coefficients(geometry, measures, scale, controls.coef_tol)
     return geometry, measures, scaled, check
+
+
+def _release_geometry_working(geometry: FEGeometry) -> None:
+    """Release transient scaled partition caches before covariance evaluation."""
+    for matrix in (geometry.ordinary, geometry.curvature):
+        if type(matrix) is CompactMatrix:
+            matrix._release_working()
 
 
 def _coefficients(
@@ -525,6 +557,39 @@ def _check_with_mixed_retry(
     return checked
 
 
+def _valid_block_merit(bm: object, l_data: FloatArray, size: int) -> bool:
+    """Validate the stored reduced components of a block-eliminated merit."""
+    if type(bm) is not BlockMerit:
+        return False
+    start, stop = bm.block
+    m, r = stop - start, int(bm.remaining.size)
+    if not (0 <= start < stop <= size and m + r == size):
+        return False
+    if not (
+        bm.block_diagonal.shape == (m,)
+        and bm.left_shape == (r, m)
+        and bool(np.isfinite(bm.block_diagonal).all())
+        and bool((bm.block_diagonal > 0).all())
+        and bool(np.isfinite(bm.left_data).all())
+    ):
+        return False
+    if r == 0:
+        return True
+    if bm.dense_lower is not None:
+        return bm.dense_lower.shape == (r, r) and bool(
+            np.isfinite(bm.dense_lower).all()
+        )
+    return (
+        bm.reduced_perm_r is not None
+        and bm.reduced_diagonal is not None
+        and bm.reduced_perm_r.shape == (r,)
+        and bm.reduced_diagonal.shape == (r,)
+        and bool(np.isfinite(l_data).all())
+        and bool(np.isfinite(bm.reduced_diagonal).all())
+        and bool((bm.reduced_diagonal > 0).all())
+    )
+
+
 def _merit_of(point: AdmittedPoint, merit: object) -> MeritFactor | None:
     """The fixed merit of a selected root, checked; ``None`` without one.
 
@@ -544,7 +609,11 @@ def _merit_of(point: AdmittedPoint, merit: object) -> MeritFactor | None:
         and merit.dimension == basis_size
         and merit.diagonal.shape == (basis_size,)
         and merit.perm_r.shape == (basis_size,)
-        and bool(np.isfinite(merit.l_data).all())
+        and (
+            bool(np.isfinite(merit.l_data).all())
+            if merit.block_merit is None
+            else _valid_block_merit(merit.block_merit, merit.l_data, basis_size)
+        )
         and bool(np.isfinite(merit.scale).all())
         and bool((merit.diagonal > 0).all())
     )
@@ -616,6 +685,20 @@ def _certify_numeric_point(
             if type(matrix) is CompactMatrix:
                 matrix._release_working()
     return certificate
+
+
+def _take_final(
+    execution: ReducedExecution | None,
+    point: AdmittedPoint,
+    rows: FreshRows,
+    basis: CertificateBasis,
+) -> FinalFactor | None:
+    """Consume the one-shot final ordinary factor offer and drop live solver state."""
+    if execution is None:
+        return None
+    found = execution.offer(point, rows, basis)
+    execution.current, execution.final = None, None
+    return found
 
 
 def _certify(
@@ -694,17 +777,19 @@ def _certify(
         steps.extend(inner.steps)
         if inner.applicable and not inner.passed:
             errors["inner"] = inner.reason
-        reuse = None if execution is None else execution.offer(point, rows, basis)
+        factors = (fixed, _take_final(execution, point, rows, basis))
+        del execution
         geometry, measures, scaled, check = _measured(
             point,
             rows,
             basis,
             controls,
             scale,
-            factors=(fixed, reuse),
+            factors=factors,
             errors=errors,
             steps=steps,
         )
+        del factors
     parts = (controls, point, basis, rows, effects, inner, geometry, measures)
     found = FEPointCertificate(
         *parts, scaled, check, MappingProxyType(errors), tuple(steps), merit=fixed

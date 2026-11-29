@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, fields, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -110,6 +110,9 @@ class CancelledMeasures:
     # A saturated fit (rows = identified slopes + cancelled groups): no coefficient
     # gate.
     saturated: bool = False
+    conditioning_method: Literal["factor_estimate", "operator_lower_bound"] = (
+        "factor_estimate"
+    )
 
 
 @dataclass(frozen=True, eq=False)
@@ -120,7 +123,7 @@ class CancelledCertificate:
     controls: CertificateControls
     measures: CancelledMeasures
     _score: FloatStorage | None
-    _hessian: FloatStorage | None
+    _hessian: FloatStorage | Callable[[], FloatArray] | None
     _correction: FloatStorage | None
     errors: Mapping[GateName, str]
     strict: tuple[GateName, ...]
@@ -144,7 +147,10 @@ class CancelledCertificate:
     @property
     def hessian(self) -> FloatArray | None:
         """Actual negative Jacobian, if every implicit column completed."""
-        return None if self._hessian is None else self._hessian.view()
+        stored = self._hessian
+        if callable(stored):
+            return stored()
+        return None if stored is None else stored.view()
 
     @property
     def correction(self) -> FloatArray | None:
@@ -203,7 +209,7 @@ class RootOptions:
 
     root_armijo: float = 1e-4
     root_max_backtracks: int = 60
-    root_max_iter: int = 200
+    root_max_iter: int = 10000
     merit_metric: MeritMetric = "gamma"
     continuation: ContinuationPolicy = "fallback"
     continuation_step: float = 0.5
@@ -252,11 +258,12 @@ def resolve_absorbed_options(
 
 @dataclass(frozen=True)
 class RootExecutionBounds:
-    """Certificate and initializer attempt bounds for a root-Newton solve."""
+    """Certificate, initializer and inner projection controls for root Newton."""
 
     certificate: AttemptBounds
     attempt: AttemptBounds | None = None
     identity_atol: float = 1e-10
+    absorbed: AbsorbedOptions | Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -332,7 +339,7 @@ class RootSolveResult:
     status: Status
     merit_metric: MeritMetric
     _root_options: RootOptions
-    _merit_cholesky: FloatStorage | None
+    _merit_cholesky: FloatStorage | Callable[[], FloatArray] | None
     initializer: RootInitializerRecord
     stages: tuple[RootStageRecord, ...]
     continuation_used: bool
@@ -349,7 +356,10 @@ class RootSolveResult:
     @property
     def merit_cholesky(self) -> FloatArray | None:
         """Detached lower Cholesky factor ``L_M`` of the fixed merit metric ``M``."""
-        return None if self._merit_cholesky is None else self._merit_cholesky.view()
+        lower = self._merit_cholesky
+        if callable(lower):
+            return lower()
+        return None if lower is None else lower.view()
 
     @property
     def final(self) -> CertifiedCancelledPoint:

@@ -451,20 +451,21 @@ class RetainedAbsorbedEnvelope:
     def expected_inputs(self) -> ExpectedInformationInputs | None:
         """Return lossless same-point inputs for expected information assembly."""
         self.require_influence("expected_information")
+        certificate = self.certificate
         if (
             self.selected_point is None
-            or self.certificate is None
-            or self.certificate.rows is None
-            or self.certificate.geometry is None
+            or certificate is None
+            or certificate.rows is None
+            or certificate.geometry is None
         ):
             return None
         return ExpectedInformationInputs(
             sample=self.sample,
             point=self.selected_point,
-            basis=self.certificate.basis,
-            rows=self.certificate.rows,
+            basis=certificate.basis,
+            rows=certificate.rows,
             order=self.order,
-            design=self.certificate.geometry.design,
+            design=certificate.geometry.design,
         )
 
     def expected_hessian(self) -> SparseMatrix | None:

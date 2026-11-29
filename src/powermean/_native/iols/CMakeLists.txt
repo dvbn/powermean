@@ -29,7 +29,7 @@ if(NOT POWERMEAN_IOLS_OPENBLAS64_LIBRARY AND APPLE)
   endif()
 endif()
 
-pybind11_add_module(_kernel_cpp MODULE NO_EXTRAS bind.cpp)
+pybind11_add_module(_kernel_cpp MODULE NO_EXTRAS bind.cpp block_residual.cpp ordered_slope.cpp)
 target_compile_features(_kernel_cpp PRIVATE cxx_std_17)
 target_include_directories(_kernel_cpp PRIVATE "${EIGEN3_INCLUDE_DIR}")
 if(POWERMEAN_IOLS_OPENBLAS64_LIBRARY)
@@ -48,11 +48,13 @@ elseif(APPLE)
 endif()
 if(MSVC)
   target_compile_options(_kernel_cpp PRIVATE /fp:precise)
+  set_source_files_properties(ordered_slope.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
   target_compile_definitions(_kernel_cpp PRIVATE
     POWERMEAN_IOLS_BUILD_FP_FLAGS="/fp:precise")
 else()
   target_compile_options(_kernel_cpp PRIVATE
     -fno-fast-math -fno-finite-math-only -ffp-contract=off)
+  set_source_files_properties(ordered_slope.cpp PROPERTIES COMPILE_OPTIONS "-frounding-math")
   target_compile_definitions(_kernel_cpp PRIVATE
     POWERMEAN_IOLS_BUILD_FP_FLAGS="-fno-fast-math,-fno-finite-math-only,-ffp-contract=off")
 endif()

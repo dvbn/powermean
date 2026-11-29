@@ -278,11 +278,13 @@ def _owned_reported(reported: ReportedScale) -> ReportedScale:
             gamma=owned_array(reported.gamma),
             standard_errors=owned_array(reported.standard_errors),
             order=OrderScale(order.omega, owned_array(order.scale)),
+            covariance_rank=reported.covariance_rank,
         )
     return ReportedScale(
         gamma=owned_array(reported.gamma),
         transform=owned_array(reported.transform),
         standard_errors=owned_array(reported.standard_errors),
+        covariance_rank=reported.covariance_rank,
     )
 
 
@@ -367,6 +369,7 @@ def _owned_state(state: AcceptedState) -> AcceptedState:
         raw_prediction=_optional(state.raw_prediction),
         loss=state.loss,
         gradient=_optional(state.gradient),
+        represented_point=state.represented_point,
     )
 
 

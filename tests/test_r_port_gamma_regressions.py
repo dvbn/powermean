@@ -54,7 +54,7 @@ def test_cancelled_gamma_certifies_the_centered_equation():
     assert slope == pytest.approx(-shift, abs=1e-8)
 
 
-def fit_joint_gamma(epsilon, prepared):
+def fit_joint_gamma(epsilon, prepared, **extra):
     slopes = (0.0, 1.0, 2.0 - epsilon)
     data = pd.DataFrame(
         [
@@ -63,14 +63,20 @@ def fit_joint_gamma(epsilon, prepared):
         ]
     )
     formula = "y ~ 0 + x | g^h + period"
-    options = {"tau": 2, "vcov": "robust", "ssc": "none", "on_failure": "return"}
+    options = {
+        "tau": 2,
+        "vcov": "robust",
+        "ssc": "none",
+        "on_failure": "return",
+        **extra,
+    }
     if prepared:
         return pm.prepare(formula, data).fit(**options)
     return pm.fit(formula, data, **options)
 
 
 @pytest.mark.parametrize("prepared", [False, True], ids=["formula", "prepared"])
-@pytest.mark.parametrize("exponent", [39, 40])
+@pytest.mark.parametrize("exponent", [31, 37, 38, 39, 40])
 @pytest.mark.filterwarnings("ignore:Low fitted means:powermean.errors.NumericalWarning")
 def test_joint_gamma_certifies_the_finite_root_near_the_support_boundary(
     exponent, prepared
@@ -118,7 +124,28 @@ def test_joint_gamma_certifies_the_finite_root_near_the_support_boundary(
 
 @pytest.mark.parametrize("prepared", [False, True], ids=["formula", "prepared"])
 def test_joint_gamma_at_the_boundary_has_genuine_recession(prepared):
-    fit = fit_joint_gamma(0.0, prepared)
+    # Owner's ruling R61: the existence analysis that names the recession is opt-in
+    # (sample_analysis="exact"); by default the uncertified fit keeps the solver's
+    # status and its provenance names the opt-in.
+    from powermean.interface import sample  # noqa: PLC0415
+
+    ran = []
+    original = sample.analyze_recession
+
+    def spied(*args, **kwargs):
+        ran.append(1)
+        return original(*args, **kwargs)
+
+    sample.analyze_recession = spied
+    try:
+        default = fit_joint_gamma(0.0, prepared)
+    finally:
+        sample.analyze_recession = original
+    assert not ran
+    assert not default.provenance.certified
+    assert default.provenance.status != "no_finite_root"
+    assert default.provenance.to_dict()["existence"]["analysis"] == "not_requested"
+    fit = fit_joint_gamma(0.0, prepared, sample_analysis="exact")
     assert fit.provenance.status == "no_finite_root"
     assert not fit.provenance.certified
     assert fit.certificate is None

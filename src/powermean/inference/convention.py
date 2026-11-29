@@ -72,13 +72,15 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from powermean.inference.contributions import Influence
-from powermean.inference.influence import influence_values
+from powermean.inference.contributions import _replicated_rows as _replicated_rows
+from powermean.inference.covariance_range import ExactCovariance
 from powermean.inference.numeric import finite_array, symmetric_part
 from powermean.inference.vcov import (
     CovarianceEstimate,
-    cluster_covariance,
-    hc_covariance,
+    ordinary_cluster_covariance,
+    ordinary_hc_covariance,
 )
+from powermean.model.order_scale import OrderScale
 from powermean.model.rows import _immutable
 from powermean.model.variance import FloatArray, _finite_result
 from powermean.systems.joint import SamplingUnits
@@ -161,6 +163,31 @@ class Covariance:
     estimate: CovarianceEstimate
     reference: Literal["normal", "t"] = "normal"
 
+    @property
+    def exact(self) -> ExactCovariance | None:
+        """Wide arithmetic is carried by the ordinary-only subclass."""
+        return None
+
+    def with_exact(self, value: ExactCovariance | None) -> Covariance:
+        """Keep the ordinary wide result separate from the baseline record."""
+        if value is None:
+            return self
+        return RangedCovariance(
+            self.covariance, self.kind, self.factor, self.count, self.clusters,
+            self.estimate, self.reference, wide=value,
+        )
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class RangedCovariance(Covariance):
+    """A scaled ordinary covariance whose working entries can exceed native range."""
+
+    wide: ExactCovariance
+
+    @property
+    def exact(self) -> ExactCovariance:
+        return self.wide
+
 
 def _check_influence(influence: object) -> None:
     """``influence`` is an :class:`~powermean.inference.contributions.Influence`."""
@@ -180,17 +207,26 @@ def _scaled(
     estimate: CovarianceEstimate, factor: float, influence: Influence, kind: Kind
 ) -> Covariance:
     """The primitive's estimate times the factor of the convention, once."""
-    with np.errstate(over="ignore", invalid="ignore"):
-        covariance: FloatArray = factor * estimate.covariance
     clusters = estimate.components[0].n_clusters if kind == "cluster" else None
+    found = estimate.exact
+    if found is None:
+        with np.errstate(over="ignore", invalid="ignore"):
+            covariance = factor * estimate.covariance
+        if not np.isfinite(covariance).all():
+            found = ExactCovariance.from_rounded(estimate.covariance)
+    exact = None
+    if found is not None:
+        n = influence.count if clusters is None else clusters
+        exact = found.scaled(n, n - 1)
+        covariance = exact.working()
     return Covariance(
-        covariance=_immutable(_finite_result(covariance, "covariance")),
+        covariance=_immutable(covariance),
         kind=kind,
         factor=factor,
         count=influence.count,
         clusters=clusters,
         estimate=estimate,
-    )
+    ).with_exact(exact)
 
 
 def robust_factor(count: int) -> float:
@@ -200,14 +236,7 @@ def robust_factor(count: int) -> float:
     return count / (count - 1)
 
 
-def _replicated_rows(contributions: FloatArray, weights: FloatArray) -> FloatArray:
-    """``s_i / sqrt(f_i)``: the rows whose crossproducts are ``f_i r_i^2 x_i x_i'``."""
-    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        rows: FloatArray = contributions / np.sqrt(weights)[:, None]
-    return _finite_result(rows, "contribution matrix")
-
-
-def robust_covariance(influence: Influence) -> Covariance:
+def robust_covariance(influence: Influence, *, order: OrderScale | None = None) -> Covariance:
     """The robust covariance of a candidate, with the factor ``N/(N - 1)``.
 
     Parameters
@@ -231,14 +260,22 @@ def robust_covariance(influence: Influence) -> Covariance:
     """
     _check_influence(influence)
     factor = robust_factor(influence.count)
-    rows = influence.contributions
-    if influence.frequency:
-        rows = _replicated_rows(rows, influence.weights)
-    values = influence_values(rows, influence.influence_map)
-    if values.shape[0] == 1:
-        # One stored row: the rows 2 u_1 and zero, whose divisor two cancels exactly.
-        values = np.vstack([values, np.zeros_like(values)])
-    estimate = hc_covariance(_source_average(values))
+    weights = influence.weights if influence.frequency else None
+    score_map = (
+        (influence.contributions, influence.influence_map)
+        if influence._direct_rows is None else None
+    )
+    try:
+        values = influence.row_values()
+    except FloatingPointError:
+        if weights is None:
+            raise
+        values = influence.row_values(scale_replicas=True)
+        weights = None
+        score_map = None
+    estimate = ordinary_hc_covariance(
+        values, frequencies=weights, order=order, score_map=score_map,
+    )
     return _scaled(estimate, factor, influence, "robust")
 
 
@@ -258,7 +295,9 @@ def _active_codes(cluster: ClusterCodes, units: SamplingUnits) -> IntegerArray:
     return codes
 
 
-def one_way_covariance(influence: Influence, cluster: ClusterCodes) -> Covariance:
+def one_way_covariance(
+    influence: Influence, cluster: ClusterCodes, *, order: OrderScale | None = None,
+) -> Covariance:
     """The one-way cluster covariance of a candidate, with the factor ``G/(G - 1)``.
 
     Parameters
@@ -288,8 +327,14 @@ def one_way_covariance(influence: Influence, cluster: ClusterCodes) -> Covarianc
     if type(cluster) is not ClusterCodes:
         raise TypeError("cluster must be ClusterCodes")
     codes = _active_codes(cluster, influence.units)
-    values = influence_values(influence.contributions, influence.influence_map)
-    estimate = cluster_covariance(_source_average(values), {cluster.name: codes})
+    values = influence.row_values()
+    score_map = (
+        (influence.contributions, influence.influence_map)
+        if influence._direct_rows is None else None
+    )
+    estimate = ordinary_cluster_covariance(
+        values, {cluster.name: codes}, order=order, score_map=score_map,
+    )
     groups = estimate.components[0].n_clusters
     return _scaled(estimate, groups / (groups - 1), influence, "cluster")
 
@@ -344,17 +389,23 @@ def reported_covariance(
     FloatingPointError
         ``M V M'`` is not representable in float64.
     """
-    if type(covariance) is not Covariance:
+    if type(covariance) not in (Covariance, RangedCovariance):
         raise TypeError("covariance must be a Covariance")
     size = covariance.covariance.shape[0]
     matrix = np.eye(size) if transform is None else _transform(transform, size)
-    with np.errstate(over="ignore", invalid="ignore"):
-        product: FloatArray = matrix @ covariance.covariance @ matrix.T
-    reported = symmetric_part(_finite_result(product, "reported covariance"))
-    diagonal = np.diag(reported)
-    errors = np.full(diagonal.shape, np.nan)
-    valid = diagonal >= 0
-    errors[valid] = np.sqrt(diagonal[valid])
+    exact = covariance.exact
+    if exact is None:
+        with np.errstate(over="ignore", invalid="ignore"):
+            product: FloatArray = matrix @ covariance.covariance @ matrix.T
+        reported = symmetric_part(_finite_result(product, "reported covariance"))
+        diagonal = np.diag(reported)
+        errors = np.full(diagonal.shape, np.nan)
+        valid = diagonal >= 0
+        errors[valid] = np.sqrt(diagonal[valid])
+    else:
+        mapped = exact if transform is None else exact.mapped(matrix)
+        reported = mapped.reported()
+        errors = mapped.standard_errors()
     return ReportedCovariance(
         transform=_immutable(matrix),
         covariance=_immutable(reported),

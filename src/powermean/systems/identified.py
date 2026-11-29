@@ -18,7 +18,6 @@ from powermean.fe._cancel_storage import BuilderRecord, FloatStorage, finite_pro
 from powermean.fe.admission import AdmittedGeometry
 from powermean.fe.geometry_checks import GeometryCheck, GeometryInputs, check_geometry
 from powermean.fe.geometry_design import NumericalGeometry
-from powermean.fe.geometry_gram import reserve_geometry
 from powermean.fe.geometry_storage import _build_record
 from powermean.model.variance import FloatArray, Variance
 from powermean.systems.cancelled import (
@@ -72,18 +71,20 @@ class IdentifiedState(BuilderRecord):
         None where that assembly does not apply; the caller then forms the columns.
         """
         full = self.full_state
-        return assembled_jacobian(
-            full.design,
-            full.k,
-            full.pi,
-            self.design.basis_matrix,
-            self.design.selected_columns,
-        )
+        columns = self.design.selected_columns
+        basis = self.design.basis_matrix if columns is None else None
+        return assembled_jacobian(full.design, full.k, full.pi, basis, columns)
 
     def jac_t_vec(self, values: ArrayLike) -> FloatArray:
         """T'H'(Tv), preserving the true nonsymmetric transpose."""
         return self.design.expand_transpose(
             self.full_state.jac_t_vec(self.design.expand(values))
+        )
+
+    def jac_symmetric_vec(self, values: ArrayLike) -> FloatArray:
+        """Apply the current symmetric curvature on the identified chart."""
+        return self.design.expand_transpose(
+            self.full_state.jac_symmetric_vec(self.design.expand(values))
         )
 
     def group_score_dot(self, values: ArrayLike) -> FloatArray:
@@ -102,13 +103,15 @@ class IdentifiedState(BuilderRecord):
 
     def group_scores(self) -> FloatArray:
         """Detached G-by-d coordinate contributions; full sparse scores remain held."""
+        columns = self.design.selected_columns
+        sparse_scores = self.full_state.group_scores_sparse()
         with np.errstate(over="raise", invalid="raise"):
-            return finite_product(
-                np.asarray(
-                    self.full_state.group_scores_sparse() @ self.design.basis_matrix,
-                    dtype=np.float64,
-                )
+            dense = (
+                sparse_scores[:, columns].toarray()
+                if columns is not None
+                else sparse_scores @ self.design.basis_matrix
             )
+            return finite_product(np.asarray(dense, dtype=np.float64))
 
     def rows(self) -> CancelledRows:
         """Detached original positional row quantities, without retransforming."""
@@ -154,7 +157,7 @@ def _admitted_check(
         or not same_bits(positions, geometry.structure.positions)
     ):
         return None
-    reserve_geometry(geometry.design, geometry.max_bytes)
+    geometry.reserve()
     return admitted.check
 
 

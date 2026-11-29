@@ -12,8 +12,13 @@ from typing import Literal, cast
 import numpy as np
 
 from powermean.fe._cancel_storage import BuilderRecord, FloatStorage, IndexArray
-from powermean.fe.admission_records import AdmissionWork
-from powermean.fe.cancel import CancelStructure, pair_positions
+from powermean.fe.admission_records import AdmissionWork, EvidenceValue
+from powermean.fe.cancel import (
+    PAIR_TILE_SIZE,
+    CancelStructure,
+    pair_position_tiles,
+    pair_positions,
+)
 from powermean.fe.geometry_errors import GeometryBudgetError
 from powermean.fe.geometry_storage import _build_record
 from powermean.fe.retained import CenteredDesign
@@ -78,6 +83,8 @@ class SelectionPreparation(BuilderRecord):
         "n_slope_gram_builds",
         "n_split_products",
         "n_triangular_solve_calls",
+        "operator_evidence",
+        "operator_work",
         "outcome",
         "quotient_work",
     )
@@ -91,6 +98,8 @@ class SelectionPreparation(BuilderRecord):
     n_canonical_gram_builds: int
     n_quotient_attempts: int
     quotient_work: AdmissionWork
+    operator_work: AdmissionWork
+    operator_evidence: EvidenceValue
     n_cholesky_calls: int
     n_triangular_solve_calls: int
     n_compensated_matmul_cols: int
@@ -196,6 +205,8 @@ def default_selection_preparation() -> SelectionPreparation:
             n_canonical_gram_builds=0,
             n_quotient_attempts=0,
             quotient_work=AdmissionWork(()),
+            operator_work=AdmissionWork(()),
+            operator_evidence=None,
             n_cholesky_calls=0,
             n_triangular_solve_calls=0,
             n_compensated_matmul_cols=0,
@@ -356,6 +367,27 @@ def symmetric_gram(matrix: FloatArray) -> FloatArray:
         return symmetric_average(matrix)
 
 
+def _symmetrize_owned_gram(gram: FloatArray) -> None:
+    """Form the original symmetric average in the Gram's private buffer."""
+    panels = range(0, gram.shape[0], 128)
+    for i in panels:
+        rows = slice(i, i + 128)
+        for j in range(0, i + 1, 128):
+            cols = slice(j, j + 128)
+            left, right = gram[rows, cols], gram[cols, rows].T
+            with np.errstate(over="ignore", under="ignore"):
+                total = left + right
+                overflow = np.isinf(total)
+                if np.any(overflow):
+                    total[overflow] = 0.5 * left[overflow] + 0.5 * right[overflow]
+                    np.multiply(total, 0.5, out=total, where=~overflow)
+                else:
+                    total *= 0.5
+            left[:] = total
+            if i != j:
+                right[:] = total
+
+
 def geometry_gram(
     design: CenteredDesign, *, max_bytes: int
 ) -> tuple[FloatArray, GeometryBudget, GeometryPasses]:
@@ -386,7 +418,7 @@ def geometry_gram(
             zero_columns.append(col)
         gram[:, col] = design.rmatvec_sorted(u_sorted)
         unit[col] = 0.0
-    gram = symmetric_gram(gram)
+    _symmetrize_owned_gram(gram)
     if zero_columns:
         gram[zero_columns, :] = 0.0
         gram[:, zero_columns] = 0.0
@@ -474,6 +506,33 @@ def _fill_retained_gram(
                 gram[col : col + n_cols, row : row + n_rows] = block_mat.T
 
 
+def _add_retained_gram_tiles(
+    structure: CancelStructure,
+    blocks: tuple[tuple[IndexArray, int, int], ...],
+    gram: FloatArray,
+    work: AssemblyWork | None = None,
+) -> None:
+    """Accumulate the same ordered terms without retaining every row pair."""
+    counts = structure.counts[structure.sorted_codes]
+    for left, right in pair_position_tiles(structure):
+        if work is not None:
+            work.pairs += int(left.size)
+        weight = np.where(left == right, 1.0, 0.0) - 1.0 / counts[left]
+        for b1, (row_codes, row, rows) in enumerate(blocks):
+            i = row_codes[left]
+            for col_codes, col, cols in blocks[b1:]:
+                np.add.at(
+                    gram[row : row + rows, col : col + cols],
+                    (i, col_codes[right]),
+                    weight,
+                )
+    for b1, (_, row, rows) in enumerate(blocks):
+        for _, col, cols in blocks[b1 + 1 :]:
+            gram[col : col + cols, row : row + rows] = gram[
+                row : row + rows, col : col + cols
+            ].T
+
+
 def assembled_gram(
     design: CenteredDesign, *, max_bytes: int, work: AssemblyWork | None = None
 ) -> tuple[FloatArray, GeometryBudget, GeometryPasses] | None:
@@ -514,9 +573,13 @@ def assembled_gram(
                 codes, weights=x[:, column], minlength=size
             )
     gram[:k, k:] = gram[k:, :k].T
+    tiled = n_pairs > PAIR_TILE_SIZE
     if blocks:
-        _fill_retained_gram(structure, blocks, gram, work)
-    gram = symmetric_gram(gram)
+        if tiled:
+            _add_retained_gram_tiles(structure, blocks, gram, work)
+        else:
+            _fill_retained_gram(structure, blocks, gram, work)
+    _symmetrize_owned_gram(gram)
     zero_columns = _constant_levels(design, work)
     gram[zero_columns, :] = 0.0
     gram[:, zero_columns] = 0.0
@@ -531,8 +594,9 @@ def assembled_gram(
             n_matvec_sorted_calls=0,
             n_rmatvec_sorted_calls=0,
             n_center_sorted_calls=0,
-            n_bincount_calls=k * n_blocks + n_blocks * (n_blocks + 1) // 2,
-            max_row_work_shape=(n_pairs,),
+            n_bincount_calls=k * n_blocks
+            + (0 if tiled else n_blocks * (n_blocks + 1) // 2),
+            max_row_work_shape=(max(structure.n_rows, min(n_pairs, PAIR_TILE_SIZE)),),
             max_matrix_work_shape=(p, p),
             exact_zero_columns=tuple(zero_columns.tolist()),
             eigh_complement_dimensions=(),
@@ -591,5 +655,52 @@ def reserve_geometry(design: CenteredDesign, max_bytes: int) -> GeometryBudget:
             n_rows=budget.n_rows,
             n_slopes=budget.n_slopes,
             n_retained_levels=budget.n_retained_levels,
+        )
+    return budget
+
+
+def reserve_operator_geometry(
+    design: CenteredDesign, max_bytes: int, *, n_kept: int, n_dependent: int
+) -> GeometryBudget:
+    """Reserve the operator proof's linear buffers and small dense factors.
+
+    Includes eight n-by-K raw binding arrays, 24 n-by-K projection/absorber
+    buffers, sixteen node-by-K arrays, row/group/index work, six r-by-m witness
+    buffers, eight min(r,m)-square factors and forty K-square slope buffers.
+    Deliberately sums mutually exclusive lifetimes and finalization copies.
+    Python object overhead, the owned input and vendor-internal work are excluded
+    as in geometry_budget. Explicit full Gram/null/map requests have their own
+    ordinary dense reservation and are counted on actual materialization.
+    """
+    limit = _checked_max_bytes(max_bytes)
+    n, g = design.structure.n_rows, design.structure.n_groups
+    k, p = design.n_slopes, design.n_columns
+    r, m = n_kept, n_dependent
+    maps = 8 * (6 * r * m + 8 * min(r, m) ** 2 + 40 * k * k + 16 * (g + p) * max(k, 1))
+    rows = 8 * (24 * n * max(k, 1) + 16 * n + 8 * g)
+    checks = 8 * (8 * n * k + 8 * n + 8 * p)
+    metadata = 8 * (64 * p + 32 * g + 16)
+    prospective = maps + rows + checks + metadata
+    budget = cast(
+        GeometryBudget,
+        _build_record(
+            GeometryBudget,
+            n_rows=n,
+            n_groups=g,
+            n_slopes=k,
+            n_retained_levels=p - k,
+            n_columns_full=p,
+            gram_bytes=0,
+            eigensolver_bytes=0,
+            basis_map_max_bytes=maps,
+            row_work_bytes=rows,
+            original_check_bytes=checks,
+            metadata_bytes=metadata,
+            prospective_bytes=prospective,
+        ),
+    )
+    if prospective > limit:
+        raise GeometryBudgetError(
+            prospective, limit, n_rows=n, n_slopes=k, n_retained_levels=p - k
         )
     return budget

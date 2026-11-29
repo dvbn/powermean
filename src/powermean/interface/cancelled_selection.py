@@ -131,6 +131,9 @@ class CancelledFitControls:
     inference: AttemptBounds
     diagnostic: DiagnosticControls
     collinear: str
+    # R61, R68 (PRESOLVE-2C, D3): the fit's sample_analysis, read by the tau = 1
+    # origin walk; set by the dispatch from the fit option.
+    sample_analysis: str = "light"
 
 
 # Existing numerical-geometry threshold relative to its largest eigenvalue.  This

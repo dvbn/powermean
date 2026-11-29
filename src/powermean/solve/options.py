@@ -61,7 +61,7 @@ from __future__ import annotations
 import math
 import operator
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from numbers import Integral, Real
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, get_args
@@ -304,6 +304,15 @@ class SolverOptions:
 # The valid keys of a mapping of options: the fields of the record, in their order.
 OPTION_NAMES: tuple[str, ...] = tuple(option.name for option in fields(SolverOptions))
 _KEYS = Choices(values=OPTION_NAMES)
+
+
+def root_initializer_options(options: SolverOptions) -> SolverOptions:
+    """R41/R49: no start assessment retry; keep the native start accuracy.
+
+    A caller may tighten the start's gradient test. A loosened value applies to
+    the target stage alone, so it cannot change the nearest-convex start.
+    """
+    return replace(options, retry=0, gradient_tol=min(1e-10, options.gradient_tol))
 
 
 def resolve_options(options: object) -> SolverOptions:

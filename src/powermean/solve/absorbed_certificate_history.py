@@ -38,14 +38,14 @@ Root candidates (:func:`root_history`, route ``"root"``;
 sample, family (a power variance outside ``[1, 2]``), options, root options and the
 requested organization's options; the initializer: a caller's start (uncertified, no
 convex candidate) or the nearest convex member (PPML below 1, Gamma above 2) solved
-by the requested organization on the SAME sample object, its certified flag, status
-and reason those of its own audit; stages on variances outside ``[1, 2]``, the
+by the requested organization on the SAME sample object, with its native convergence
+flag, status, reason and history (R41); stages on variances outside ``[1, 2]``, the
 direct one on the target, each with one or two attempts and a valid retained one, the
 native reason that of the target stage's retained attempt, a merit wherever a stage
 ran; a selected point and its certificate together or neither, none without a stage;
 an operative reason of the accepted vocabulary.  The snapshot's attempts are the
 stages, ``retained`` the target stage; no final work, alarm or trigger belongs to the
-root stages (the initializer's are in its own audit).
+root stages (the initializer's are in its own native history).
 """
 
 from __future__ import annotations
@@ -70,6 +70,8 @@ from powermean.solve.absorbed_certificate_point import problem_of
 from powermean.solve.absorbed_direction import IndexPoint, IndexWork
 from powermean.solve.absorbed_rhs import RHSCall
 from powermean.solve.absorbed_root_records import (
+    LIGHT_ACCEPTED,
+    LIGHT_KEY,
     AbsorbedRootCandidate,
     AbsorbedRootInitializer,
     AbsorbedRootStage,
@@ -88,16 +90,24 @@ from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.newton_absorbed import IndexAttempt, IndexCandidate, IndexFinal
 from powermean.solve.newton_profiled import ProfiledAttempt, ProfiledCandidate
 from powermean.solve.newton_trace import Timing
-from powermean.solve.options import SolverOptions
+from powermean.solve.options import SolverOptions, root_initializer_options
 from powermean.solve.profiled_indications import Alarm
 from powermean.solve.profiled_loss import (
+    DIVERGENCE_SWEEPS,
     AbsorptionCall,
     FinalWork,
+    FinalWorkPurpose,
     ProfileCall,
     SolveWork,
 )
 from powermean.solve.profiled_trigger import TriggerRecord
 from powermean.solve.reduced_nonlinear import ConditionalPoint
+from powermean.solve.root_kernel import (
+    RUNAWAY_PREFIX,
+    PathStage,
+    path_max_stages,
+    replay_path,
+)
 from powermean.systems.profiled import PointProfile, ProfiledProblem
 
 Route = Literal["profiled", "reduced", "index", "linear", "root"]
@@ -113,7 +123,7 @@ NATIVE = (
     "numerical_breakdown",
 )
 FINAL_REASONS = ("native_stop", "final_failure", "profile_only")
-# An uncertified convex initializer's operative reason is the root candidate's.
+# An unconverged convex initializer's reason is the root candidate's.
 ROOT_REASONS = (*NATIVE, "inner_limit", "alarm", "final_failure", "profile_only")
 
 
@@ -211,7 +221,18 @@ def _controls(candidate: ProfiledCandidate | IndexCandidate) -> None:
     rhs: tuple[RHSCall, ...] = work.rhs if isinstance(work, IndexWork) else ()
     calls: list[AbsorptionCall | RHSCall] = [*work.absorptions, *rhs]
     require(all(c.max_sweeps == budget and c.acceleration is flag for c in calls))
-    require(all(p.max_sweeps in (options.profile_max_sweeps, 1) for p in work.profiles))
+    # R63: a trial profile from a diverging point runs under the divergence bound;
+    # the opening of a retry or a light resume runs in chunks of at most that bound,
+    # the last one cut to the caller's budget (D4).
+    bounded = min(options.profile_max_sweeps, DIVERGENCE_SWEEPS)
+    require(
+        all(
+            p.max_sweeps in (options.profile_max_sweeps, 1)
+            or (p.role == "trial" and p.max_sweeps == bounded)
+            or (p.role == "initial" and 1 <= p.max_sweeps <= bounded)
+            for p in work.profiles
+        )
+    )
     for call in (*work.profiles, *calls):
         attempt, step = call.attempt, call.iteration
         require(type(attempt) is int and 0 <= attempt < len(attempts))
@@ -243,6 +264,10 @@ def _common(
     sample, absorbed = candidate.sample, candidate.absorbed
     if type(candidate) is ProfiledCandidate:
         require(candidate.execution in ("profiled", "reduced_nonlinear"))
+        require(candidate.final_work_purpose in ("result", "root_initializer"))
+        if candidate.final_work_purpose == "root_initializer":
+            require(candidate.options.retry == 0)
+            require(candidate.assessments == 0 and candidate.initial_assessment is None)
     require(type(sample) is FESample and type(candidate.options) is SolverOptions)
     require(type(absorbed) is AbsorbedOptions and absorbed.absorbed == organization)
     attempts, retained = candidate.attempts, candidate.retained
@@ -282,11 +307,19 @@ def _profiled_attempt(
 
 
 def profiled_history(
-    candidate: object, *, _problem: ProfiledProblem | None = None
+    candidate: object,
+    *,
+    _problem: ProfiledProblem | None = None,
+    purpose: FinalWorkPurpose = "result",
 ) -> CandidateHistory:
-    """The admitted history of a :class:`ProfiledCandidate` (module docstring)."""
+    """Admit a candidate for this caller's purpose; reported results by default."""
     if type(candidate) is not ProfiledCandidate:
         raise TypeError("candidate must be a ProfiledCandidate")
+    if (
+        purpose not in ("result", "root_initializer")
+        or candidate.final_work_purpose != purpose
+    ):
+        raise ValueError("candidate final-work purpose does not match this history")
     problem = _common(candidate, "profiled", _problem)
     _controls(candidate)
     count = range(len(candidate.attempts))
@@ -300,11 +333,19 @@ def profiled_history(
     attempt = attempts[candidate.retained]
     final = attempt.final
     point = final.point if final is not None and final.complete else attempt.point
-    names = ("point", "equations", "absorbed", "alarm")
+    names: tuple[str, ...] = ("point", "equations", "absorbed", "alarm")
     present: tuple[str, ...] = ()
     unreached: tuple[str, ...] = ()
     if final is not None:
-        values = (final.point, final.equations, final.absorbed, final.alarm)
+        values: tuple[object, ...] = (
+            final.point,
+            final.equations,
+            final.absorbed,
+            final.alarm,
+        )
+        if final.purpose == "root_initializer":
+            names = ("point", "equations", "alarm")
+            values = (final.point, final.equations, final.alarm)
         present, unreached = _parts(names, values)
     native = None if attempt.iteration is None else attempt.iteration.native
     return CandidateHistory(
@@ -402,19 +443,15 @@ def index_history(
 # ----------------------------------------------------------------------- root
 
 
-def _convex_status(initializer: AbsorbedRootInitializer) -> tuple[bool, str, str]:
-    """The certified flag, status and reason of a convex initializer's own audit."""
-    audit = initializer.audit
-    require(audit is not None)
-    assert audit is not None
-    certificate = audit.certificate
-    certified = certificate is not None and certificate.accepted
-    reason = audit.history.reason
-    status = reason
-    if certified:
-        assert certificate is not None
-        status = "verified" if certificate.level == "strict" else "verified_secondary"
-    return certified, status, reason
+def convex_convergence(history: CandidateHistory) -> tuple[bool, str]:
+    """Native convergence and completed final work of an uncertified start."""
+    converged = (
+        history.reason in ("native_stop", "profile_only")
+        and history.native in (None, "native_stop")
+        and isinstance(history.final, FinalWork | IndexFinal)
+        and history.final.complete
+    )
+    return converged, "converged" if converged else history.reason
 
 
 def _root_initializer(candidate: AbsorbedRootCandidate) -> None:
@@ -427,8 +464,8 @@ def _root_initializer(candidate: AbsorbedRootCandidate) -> None:
     gap = initializer.gap
     if initializer.kind == "user_start":
         require(candidate.start is not None)
-        require(initializer.variance is None and not initializer.certified)
-        require(initializer.candidate is None and initializer.audit is None)
+        require(initializer.variance is None and not initializer.converged)
+        require(initializer.candidate is None and initializer.history is None)
         require(gap is None and initializer.status is None)
         require(initializer.reason is None)
         return
@@ -442,16 +479,17 @@ def _root_initializer(candidate: AbsorbedRootCandidate) -> None:
     require(convex.sample is candidate.sample)
     require(convex.variance == initializer.variance)
     require(convex.absorbed == candidate.absorbed)
-    require(convex.options == candidate.options)
-    audit = initializer.audit
-    require(audit is not None)
-    assert audit is not None
-    require(audit.history.sample is candidate.sample)
-    require(audit.history.candidate is convex)
-    require(audit.history.variance == initializer.variance)
-    certified, status, reason = _convex_status(initializer)
-    require(initializer.certified == certified)
-    require(initializer.status == status and initializer.reason == reason)
+    require(convex.options == root_initializer_options(candidate.options))
+    require(convex.assessments == 0 and convex.initial_assessment is None)
+    history = initializer.history
+    require(type(history) is CandidateHistory)
+    assert history is not None
+    require(history.sample is candidate.sample)
+    require(history.candidate is convex)
+    require(history.variance == initializer.variance)
+    converged, status = convex_convergence(history)
+    require(initializer.converged == converged)
+    require(initializer.status == status and initializer.reason == history.reason)
     require(gap is None or (type(gap) is float and gap >= 0.0))
 
 
@@ -474,10 +512,15 @@ def _root_stages(candidate: AbsorbedRootCandidate) -> None:
         attempts, retained = stage.attempts, stage.retained
         require(isinstance(attempts, tuple) and 1 <= len(attempts) <= 2)
         require(type(retained) is int and 0 <= retained < len(attempts))
-    require(stages[0].variance == candidate.variance)
     start = candidate.initializer.point
     require(start is not None)
     assert start is not None
+    if candidate.path_end:
+        _root_path(candidate)
+        final = stages[target]
+        require(candidate.native == final.attempts[final.retained].native)
+        return
+    require(stages[0].variance == candidate.variance)
     opening = start.gamma
     for position, stage in enumerate(stages):
         _root_attempts(candidate, stage)
@@ -487,6 +530,63 @@ def _root_stages(candidate: AbsorbedRootCandidate) -> None:
     _root_continuation(candidate)
     final = stages[target]
     require(candidate.native == final.attempts[final.retained].native)
+
+
+def _root_path(candidate: AbsorbedRootCandidate) -> None:
+    """The stages of the path in the power, as ``root_kernel.run_path`` runs them.
+
+    Its schedule and bisections, each stage from its replayed opening, and the
+    target stage last, on the target equation.
+    """
+    stages, start = candidate.stages, candidate.initializer.point
+    assert start is not None
+    require(candidate.target_stage == len(stages) - 1)
+    require(stages[-1].variance == candidate.variance)
+    if candidate.path_end != "direct":
+        require(candidate.initializer.converged)
+        require(candidate.root_options.continuation == "fallback")
+    origin = 1.0 if candidate.variance.tau < 1 else 2.0
+    root_options, options = candidate.root_options, candidate.options
+    initializer = candidate.initializer
+    recorded = tuple(
+        PathStage(
+            stage.variance,
+            stage.summary.level is not None or stage.status == LIGHT_ACCEPTED,
+            any(
+                a.native == "numerical_breakdown"
+                and a.message.startswith(RUNAWAY_PREFIX)
+                for a in stage.attempts
+            ),
+        )
+        for stage in stages
+    )
+    openings = replay_path(
+        candidate.variance,
+        recorded,
+        step=root_options.continuation_step,
+        origin=origin,
+        max_stages=path_max_stages(
+            max(0, options.max_evaluations - initializer.evaluations),
+            max(0, options.max_iter - initializer.iterations),
+        ),
+        refine=root_options.root_max_iter >= 3,
+        end=candidate.path_end,
+    )
+    require(openings is not None)
+    assert openings is not None
+    for position, (stage, opened) in enumerate(zip(stages, openings, strict=True)):
+        _root_attempts(candidate, stage)
+        # Only a stage before the target, other than the runaway's closing stage
+        # and the direct stage, may carry the light check.
+        if LIGHT_KEY in stage.summary.errors:
+            require(position < len(stages) - 1)
+            require(stage.variance != candidate.variance)
+        source = (
+            start.gamma
+            if opened is None
+            else stages[opened].attempts[stages[opened].retained].point
+        )
+        require(same_bits(stage.attempts[0].opening, source))
 
 
 def _root_attempts(candidate: AbsorbedRootCandidate, stage: AbsorbedRootStage) -> None:
@@ -508,6 +608,12 @@ def _root_attempts(candidate: AbsorbedRootCandidate, stage: AbsorbedRootStage) -
     require(stage.iterations == sum(a.iterations for a in stage.attempts))
     require(stage.evaluations == sum(a.evaluations for a in stage.attempts))
     summary = stage.summary
+    if LIGHT_KEY in summary.errors:
+        # A stage before the target with the light check only (R43): no certificate.
+        require(candidate.path_end != "" and summary.level is None)
+        accepted = stage.attempts[stage.retained].native == "native_stop"
+        require((stage.status == LIGHT_ACCEPTED) == accepted)
+        return
     level = (
         "strict"
         if not summary.strict
@@ -529,7 +635,7 @@ def _root_continuation(candidate: AbsorbedRootCandidate) -> None:
     require(candidate.target_stage == reached)
     if len(stages) == 1:
         return
-    require(candidate.initializer.certified)
+    require(candidate.initializer.converged)
     require(candidate.root_options.continuation == "fallback")
     require(stages[0].summary.level is None)
     origin = 1.0 if candidate.variance.tau < 1 else 2.0

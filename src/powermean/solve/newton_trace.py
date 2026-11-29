@@ -30,13 +30,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from powermean.model.variance import FloatArray
 from powermean.solve.assessment import Assessment
 from powermean.solve.options import Provider, SolverOptions
 from powermean.solve.point_loss import Call
 from powermean.solve.starts import Start
+
+if TYPE_CHECKING:
+    from powermean.model.represented_point import RepresentedPoint
 
 NativeReason = Literal[
     "native_stop",
@@ -122,6 +125,7 @@ class AcceptedState:
     raw_prediction: FloatArray | None
     loss: float | None
     gradient: FloatArray | None
+    represented_point: RepresentedPoint | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -179,6 +183,7 @@ class NewtonCandidate:
     assessments: int
     assessment_timing: Timing
     timing: Timing
+    native_opening: bool = False
 
     @property
     def state(self) -> AcceptedState:

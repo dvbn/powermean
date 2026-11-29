@@ -51,6 +51,13 @@ The retry uses the remaining budgets and the same sample and accuracy
 requirements. If it does not certify, the original refusal stands. Set
 `retry=0` to disable retries.
 
+For a joint fit outside `tau in [1, 2]`, the automatic PPML or Gamma
+initializer uses `retry=0` and `gradient_tol=min(1e-10, gradient_tol)`.
+A tighter caller threshold applies to the start; a loosened one applies only to
+the final stage. The initializer uses its native convergence test without a
+result certificate. Its native absorption controls also match a direct convex
+fit: `profile_max_sweeps` and `absorb_max_sweeps` do not limit this start.
+
 Pass a mapping through `solver_options` or a complete `SolverOptions` record.
 Unknown keys are errors. Booleans are not numeric tolerances or budgets; a
 floating point value is not accepted in place of an integer budget.
@@ -105,6 +112,11 @@ ordinary no-FE solver keywords.
 | `absorb_acceleration` | `True` | Boolean acceleration choice. |
 | `profile_tol` | `2e-11` | Positive finite profiling tolerance. |
 | `profile_max_sweeps` | `20000` | Positive integer profiling sweep limit. |
+
+For an automatic PPML or Gamma initializer of a joint fit outside
+`tau in [1, 2]`, `absorb_tol_final` applies to the reported fit, not to
+that internal start. The initializer also follows a direct convex fit's handling
+of `profile_max_sweeps` and `absorb_max_sweeps`: these limits do not bind it.
 
 Ordinary joint and cancelled fits use the package's default sample and numerical
 controls. To customize them, use `SampleRequest` for a joint fit or

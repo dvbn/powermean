@@ -8,9 +8,12 @@ assessment; this optimization loss makes no certificate or existence decision.
 
 The accepted row_components kernel supplies t, including its log-scale checks.
 No cancellation row/group equations or ownership machinery are duplicated.
-Curvature is written into the provider's d-by-d buffer: assembled from the rows
-where ``systems.cancelled.assembled_jacobian`` applies, and otherwise formed one
-implicit column at a time.
+An admitted positive Gamma metric can use a checked inverse of the row curvature.
+The factor fallback writes curvature into the provider's d-by-d buffer,
+assembled from rows where ``systems.cancelled.assembled_jacobian`` applies and
+formed one implicit column at a time otherwise. Where the sparse producer applies
+(:mod:`powermean.solve.cancelled_sparse`) the same matrix is assembled sparse,
+written into the buffer, and held for the provider's inner solve.
 
 Admission covers the complete evaluation, including its earliest raw product.
 Setup's raw helper reserves a loss; search's raw direction reserves its first
@@ -22,15 +25,26 @@ Budget across retries; reservations never cross attempts.
 
 from __future__ import annotations
 
-from typing import Literal, NotRequired, TypedDict, Unpack
+import importlib
+from dataclasses import dataclass
+from typing import Literal, NamedTuple, NotRequired, TypedDict, Unpack
 
 import numpy as np
 
 from powermean.fe._cancel_storage import finite_product
+from powermean.fe.admission_records import WorkLog
 from powermean.fe.cancel import to_sorted
 from powermean.model.variance import FloatArray, PowerVariance
+from powermean.solve.cancelled_gamma import (
+    INVERSE_ERRORS,
+    GammaInverse,
+    inverse_available,
+)
+from powermean.solve.cancelled_gamma_support import GammaSupport
 from powermean.solve.cancelled_operator import CancelledOperator, CancelledProblem
+from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.point_loss import Budget, Call
+from powermean.solve.sparse_matrix import SparseMatrix
 from powermean.systems._cancel_rows import RowComponents, row_components
 from powermean.systems.cancelled import assembled_jacobian, gamma_score
 
@@ -52,6 +66,23 @@ class CancelledHessianCall(CancelledCall):
 
     gradient_out: FloatArray
     hessian_out: FloatArray
+
+
+@dataclass(frozen=True)
+class GammaAttemptControls:
+    """Fit-owned controls and work ledger for the absorbed Gamma attempt."""
+
+    absorption: AbsorbedOptions
+    work: WorkLog
+    support: GammaSupport
+
+
+class GammaDerivatives(NamedTuple):
+    """The gradient and its actual row metric at one provider derivative call."""
+
+    gradient: FloatArray
+    rows: FloatArray
+    sorted_rows: FloatArray
 
 
 class SingleOutput:
@@ -101,12 +132,29 @@ class CancelledLinearLoss:
 
     fit_intercept: Literal[False] = False
 
-    def __init__(self, problem: CancelledProblem, budget: Budget) -> None:
+    def __init__(
+        self,
+        problem: CancelledProblem,
+        budget: Budget,
+        gamma: GammaAttemptControls | None = None,
+    ) -> None:
         self.problem = problem
         self.budget = budget
         self.base_loss = SingleOutput()
         self._raw_kind: Literal["loss", "loss_gradient"] = "loss"
         self._prepaid: Call | None = None
+        # The sparse form of the Hessian last written to the provider's buffer, for
+        # the provider's inner solve (``newton_convex``); None on the dense route.
+        self.sparse_hessian: SparseMatrix | None = None
+        geometry = problem.operator.geometry
+        self.gamma = (
+            gamma
+            if gamma is not None
+            and geometry is not None
+            and inverse_available(geometry, gamma.absorption)
+            and gamma.support.proven
+            else None
+        )
 
     def _admit(self, kind: Call) -> None:
         """Consume one successful raw reservation, or charge before any new work."""
@@ -209,21 +257,88 @@ class CancelledLinearLoss:
             for values in inputs
         ):
             raise ValueError("provider buffers must not alias inputs or each other")
+        terms = self._gamma_terms(call)
+        self.write_curvature(terms, hess)
+        grad[:] = terms.gradient
+        return grad, hess, False
+
+    def _gamma_terms(self, call: CancelledCall) -> GammaDerivatives:
         rows = self._rows(call)
+        sorted_t = to_sorted(self.problem.operator.design.structure, rows.t)
+        return GammaDerivatives(self._gradient(rows, sorted_t), rows.t, sorted_t)
+
+    def prepare_gamma(self, **call: Unpack[CancelledCall]) -> GammaDerivatives:
+        """Charge the derivative call and evaluate its rows once for either inverse."""
+        self._admit("gradient_hessian")
+        return self._gamma_terms(call)
+
+    def gamma_step(
+        self, terms: GammaDerivatives
+    ) -> tuple[FloatArray, np.float64] | None:
+        """Solve and check the existing averaged Gamma Newton equation."""
+        gamma, operator = self.gamma, self.problem.operator
+        assert gamma is not None
+        geometry = operator.geometry
+        assert geometry is not None
+
+        def solve() -> tuple[FloatArray, np.float64] | None:
+            try:
+                with np.errstate(over="raise", invalid="raise", divide="raise"):
+                    diagonal = terms.rows / terms.rows.size
+                    inverse = GammaInverse(
+                        geometry,
+                        terms.sorted_rows / terms.rows.size,
+                        gamma.absorption.absorb_max_sweeps,
+                        support=gamma.support,
+                    )
+                    found = inverse.solve(
+                        -terms.gradient,
+                        lambda step: operator.rmatvec(diagonal * operator.matvec(step)),
+                    )
+                    if found is not None:
+                        product = np.float64(terms.gradient @ found)
+                        if np.isfinite(product) and product <= 0.0:
+                            return found, product
+            except INVERSE_ERRORS:
+                pass
+            return None
+
+        return gamma.work.run("gamma_absorbed_direction", solve)
+
+    def gamma_decrement(self, terms: GammaDerivatives, step: FloatArray) -> float:
+        """Squared Newton decrement in the original row curvature."""
+        index = self.problem.operator.matvec(step)
+        return float(index @ ((terms.rows / terms.rows.size) * index))
+
+    def write_curvature(self, terms: GammaDerivatives, hess: FloatArray) -> None:
+        """Materialize the original Hessian after a declined absorbed offer."""
+        operator = self.problem.operator
+        self.sparse_hessian = None
+        sorted_t, count = terms.sorted_rows, terms.rows.size
         with np.errstate(over="raise", invalid="raise"):
-            sorted_t = to_sorted(operator.design.structure, rows.t)
-            gradient = self._gradient(rows, sorted_t)
+            selected = operator.selected
+            # Imported here: the sparse producer reaches the joint certificate's
+            # modules, which import the Newton adapter that imports this module.
+            route = importlib.import_module("powermean.solve.cancelled_sparse")
+            found: SparseMatrix | None = route.sparse_route(
+                operator.design, sorted_t, None, selected
+            )
+            if found is not None:
+                scaled = finite_product(found.data / count)
+                held = SparseMatrix(found.shape, found.indptr, found.indices, scaled)
+                hess.fill(0.0)
+                hess[held.indices, held.columns] = scaled
+                self.sparse_hessian = held
+                return
             assembled = assembled_jacobian(
                 operator.design,
                 sorted_t,
                 None,
-                operator.expansion,
-                operator.selected,
+                operator.expansion if selected is None else None,
+                selected,
             )
             if assembled is None:
-                _column_hessian(operator, rows.t, hess)
+                _column_hessian(operator, terms.rows, hess)
             else:
-                hess[:] = finite_product(assembled / rows.t.size)
-        # Leave the last accepted gradient intact if any Hessian product failed.
-        grad[:] = gradient
-        return grad, hess, False
+                np.divide(assembled, count, out=hess)
+                finite_product(hess)

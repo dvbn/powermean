@@ -23,6 +23,7 @@ from powermean.fe._cancel_storage import (
     finite_product,
     finite_vector,
 )
+from powermean.fe.geometry_design import NumericalGeometry
 from powermean.fe.geometry_errors import GeometryAdmissionError
 from powermean.fe.retained import CenteredDesign
 from powermean.model.variance import FloatArray, PowerVariance, Variance
@@ -200,11 +201,20 @@ class CancelledOperator(BuilderRecord):
     fresh downstream geometry gates, never a trusted-success field here.
     """
 
-    __slots__ = ("_columns", "_expand", "_reduce", "bounds", "design", "plan")
+    __slots__ = (
+        "_columns",
+        "_expand",
+        "_geometry",
+        "_reduce",
+        "bounds",
+        "design",
+        "plan",
+    )
 
     _columns: IndexStorage | None
-    _expand: FloatStorage
-    _reduce: FloatStorage
+    _expand: FloatStorage | None
+    _reduce: FloatStorage | None
+    _geometry: NumericalGeometry | None
     design: CenteredDesign
     bounds: AttemptBounds
     plan: WorkspacePlan
@@ -212,11 +222,17 @@ class CancelledOperator(BuilderRecord):
     @property
     def shape(self) -> tuple[int, int]:
         """Rows by supplied identified coordinates; genuine operator metadata."""
+        if self._geometry is not None:
+            return self.design.structure.n_rows, self._geometry.n_identified
+        assert self._expand is not None
         return self.design.structure.n_rows, self._expand.shape[1]
 
     @property
     def expansion(self) -> FloatArray:
         """Detached immutable view of T, with independent shape metadata."""
+        if self._geometry is not None:
+            return self._geometry.basis_matrix
+        assert self._expand is not None
         return self._expand.view()
 
     @property
@@ -226,8 +242,16 @@ class CancelledOperator(BuilderRecord):
         return None if found is None else found.view()
 
     @property
+    def geometry(self) -> NumericalGeometry | None:
+        """The admitted chart, available when bound from the fit's geometry."""
+        return self._geometry
+
+    @property
     def reduction(self) -> FloatArray:
         """Detached immutable view of P; P is not used as a score pullback."""
+        if self._geometry is not None:
+            return self._geometry.reduction_matrix
+        assert self._reduce is not None
         return self._reduce.view()
 
     def expand(self, values: FloatArray) -> FloatArray:
@@ -243,6 +267,8 @@ class CancelledOperator(BuilderRecord):
 
     def reduce(self, values: FloatArray) -> FloatArray:
         """Map full coefficients by P, without asserting index reconstruction."""
+        if self._geometry is not None:
+            return self._geometry.reduce(values)
         theta = finite_vector(values, self.design.n_columns, "full coefficients")
         with np.errstate(over="raise", invalid="raise"):
             return finite_product(self.reduction @ theta)
@@ -311,8 +337,46 @@ def coordinate_map(
     for name, value in (
         ("_columns", stored_columns),
         ("_expand", expansion),
+        ("_geometry", None),
         ("_reduce", reduction),
         ("design", design),
+        ("bounds", bounds),
+        ("plan", plan),
+    ):
+        object.__setattr__(record, name, value)
+    return record
+
+
+def coordinate_geometry(
+    geometry: NumericalGeometry, *, identity_atol: float, bounds: AttemptBounds
+) -> CancelledOperator:
+    """Bind the admitted exact selection without materializing its maps.
+
+    The quotient gives a unit reduction column for each selected coordinate,
+    so PT is the identity. Other maps use the original left-inverse check.
+    """
+    if type(geometry) is not NumericalGeometry or type(bounds) is not AttemptBounds:
+        raise TypeError("use NumericalGeometry and explicit AttemptBounds")
+    columns = geometry.selected_columns
+    if columns is None:
+        return coordinate_map(
+            geometry.design,
+            geometry.basis_matrix,
+            geometry.reduction_matrix,
+            identity_atol=identity_atol,
+            bounds=bounds,
+        )
+    if not math.isfinite(identity_atol) or not 0 <= identity_atol < 1:
+        raise ValueError("PT identity tolerance must be finite in [0, 1)")
+    plan = workspace_plan(geometry.design, geometry.n_identified)
+    plan.require(bounds)
+    record = object.__new__(CancelledOperator)
+    for name, value in (
+        ("_columns", IndexStorage.store(columns)),
+        ("_expand", None),
+        ("_reduce", None),
+        ("_geometry", geometry),
+        ("design", geometry.design),
         ("bounds", bounds),
         ("plan", plan),
     ):
@@ -376,7 +440,7 @@ def cancelled_problem(
         Detached rows. Singletons, zeros and all-zero groups are retained.
     """
     if type(operator) is not CancelledOperator:
-        raise TypeError("operator must come from coordinate_map")
+        raise TypeError("operator must come from an admitted coordinate map")
     if type(variance) is not PowerVariance or not isinstance(variance, PowerVariance):
         raise ValueError("cancelled convex attempts require exact PowerVariance(2)")
     if variance.tau != 2.0:

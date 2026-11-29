@@ -109,6 +109,41 @@ Requirement = Callable[[Coefficients], bool]
 
 
 @dataclass(frozen=True)
+class OptionalWorkspace:
+    """The workspace record of one optional attempt, in bytes; records, not checks.
+
+    Attributes
+    ----------
+    request_estimate : int
+        The routing estimate of the factorization's request (capacity and
+        growth) that selected the route; an estimate, not a bound.
+    logical_factor_bytes : int
+        The factor's logical entries, ``12 * factor.nnz`` (a float64 value and a
+        32-bit index each).  Not the native allocation: SuperLU's factor keeps the
+        capacity-sized buffers it allocated (at least its initial request), which
+        Python cannot read.
+    native_capacity_bytes : int or None
+        The native capacity retained by the returned factor; ``None``: unavailable.
+    csc_export_bytes : int
+        The six backing arrays of the two CSC factors that the first read of
+        ``factor.L`` builds and caches: ``12 * factor.nnz + 8 * (n + 1)``.
+    correction_buffers_bytes : int
+        A selected-buffer subtotal of the correction's scratch beside the retained
+        factor, not its peak: one weighted column of rows, the stacked level sums
+        and their correction (levels by columns each), the right-hand side and the
+        solution (coordinates by columns each), all float64.  Other live
+        temporaries (index masks, the solver's work array, balancing arrays) are
+        not counted.
+    """
+
+    request_estimate: int
+    logical_factor_bytes: int
+    native_capacity_bytes: int | None
+    csc_export_bytes: int
+    correction_buffers_bytes: int
+
+
+@dataclass(frozen=True)
 class Work:
     """The reserved budget units and the attempted block work of one absorption.
 
@@ -127,12 +162,24 @@ class Work:
     diagnostic_passes : int
         Block-mean evaluations attempted by the fresh checks: ``G`` per completed
         check, fewer when an evaluation refuses (the refused one counted).
+    optional_sweeps, optional_visits, optional_passes : int
+        The same work of an optional attempt beside the realization (the direct
+        correction of :mod:`powermean.fe.absorb_direct`): its row reads, block
+        visits and fresh-check evaluations, recorded apart and not charged against
+        the budget, which counts the realization's own sweeps.  Zero otherwise.
+    optional_workspace : OptionalWorkspace or None
+        The workspace record of that attempt (:class:`OptionalWorkspace`); ``None``
+        without an attempt.  A record, never read by a check or a route.
     """
 
     sweeps: int = 0
     visits: int = 0
     operators: int = 0
     diagnostic_passes: int = 0
+    optional_sweeps: int = 0
+    optional_visits: int = 0
+    optional_passes: int = 0
+    optional_workspace: OptionalWorkspace | None = None
 
     def reserved(self, sweeps: int, operators: int = 0) -> Work:
         """The work after ``sweeps`` units are reserved for a sweep or an operator."""
@@ -147,6 +194,25 @@ class Work:
     def checked(self, passes: int) -> Work:
         """The work after a fresh check attempted ``passes`` block evaluations."""
         return replace(self, diagnostic_passes=self.diagnostic_passes + passes)
+
+    def optional(
+        self,
+        sweeps: int,
+        visits: int,
+        passes: int = 0,
+        memory: OptionalWorkspace | None = None,
+    ) -> Work:
+        """The work after an optional attempt read, visited and checked this much.
+
+        ``memory`` replaces the recorded workspace of the attempt.
+        """
+        return replace(
+            self,
+            optional_sweeps=self.optional_sweeps + sweeps,
+            optional_visits=self.optional_visits + visits,
+            optional_passes=self.optional_passes + passes,
+            optional_workspace=self.optional_workspace if memory is None else memory,
+        )
 
 
 def operator_cost(n_blocks: int) -> tuple[int, int]:

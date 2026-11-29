@@ -75,8 +75,18 @@ from powermean.inference.ssc import (
 from powermean.model.order import IndexArray
 from powermean.model.rows import _immutable
 from powermean.model.variance import FloatArray, _finite_array
-from powermean.solve.absorbed_certificate_geometry import hessian
+from powermean.solve.absorbed_certificate_geometry import compact_hessian
 from powermean.solve.absorbed_certificate_point import FreshRows
+from powermean.solve.compact_matrix import CompactMatrix
+from powermean.solve.sparse_matrix import SparseMatrix
+
+
+def _same_bits(left: FloatArray, right: FloatArray) -> bool:
+    """Bit equality of float64 vectors, including signed zeros."""
+    return left.shape == right.shape and np.array_equal(
+        np.ascontiguousarray(left).view(np.uint64),
+        np.ascontiguousarray(right).view(np.uint64),
+    )
 
 
 def singleton_rows(
@@ -210,6 +220,7 @@ def block_composition(
     *,
     bread: Bread,
     observed_influence: FloatArray | None = None,
+    observed_hessian: SparseMatrix | CompactMatrix | None = None,
 ) -> HCCovariance:
     """The named HC covariance of given rows of a joint fixed-effect fit.
 
@@ -219,8 +230,8 @@ def block_composition(
     ``preflight`` is the request's own (:func:`block_preflight` of the same basis,
     weights and kind: the method, the counts, the singleton rows), and
     ``observed_influence`` the influence rows of the observed bread where the caller
-    holds them; they are formed here otherwise.  As the earlier composition, this is
-    an internal helper: the caller binds the four inputs to one point.
+    holds them; otherwise the caller can pass its checked ``observed_hessian``.
+    This is an internal helper: the caller binds the inputs to one point.
     """
     if type(rows) is not FreshRows or type(basis) is not CertificateBasis:
         raise TypeError("rows must be FreshRows and basis a CertificateBasis")
@@ -271,9 +282,17 @@ def block_composition(
             if bread == "observed"
             else checked_product(a, fisher, "Gram weight")
         )
-        influence = same_point_influence(
-            matrix, basis, rows.b, hessian(matrix, curvature, basis), bread=bread
-        ).influence
+        if observed_influence is not None and _same_bits(curvature, rows.curvature):
+            influence = observed_influence
+        else:
+            information = observed_hessian if bread == "observed" else None
+            influence = same_point_influence(
+                matrix,
+                basis,
+                rows.b,
+                information or compact_hessian(matrix, curvature, basis),
+                bread=bread,
+            ).influence
     estimate = adjusted_estimate(
         influence[active], a[active], values, frequency=frequency
     )

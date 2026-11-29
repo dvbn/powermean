@@ -56,7 +56,9 @@ equation is computed.
 | `vcov` | `"robust"` for no-FE fits; see [FE defaults below](#fit-time-covariance-for-fixed-effects) | `"robust"`; a named HC method, `"HC0"` to `"HC5"` or `"HC4m"`, never beside a cluster; or a cluster mapping: `{"cluster": "unit"}` for one classification, `{"cluster": "a + b"}` for several dimensions, with optional `"multiway"` and `"psd"` keys. |
 | `cluster` | Omitted | Cluster shorthand; must agree with `vcov` if both appear. |
 | `ssc` | Omitted | The covariance convention, given as `"stata"`, `"none"`, `"regression"` or a `pm.ssc(...)` record. If omitted, the default `"stata"` or the prepared request's own convention applies. At fit time, pass `ssc` as a keyword alongside `vcov` or `cluster`. |
-| `bread` | `"observed"` | Without fixed effects, `"expected"` is accepted only beside a named HC method; robust and cluster requests use the observed bread. |
+| `sample_analysis` | `"light"` | For fits with zero outcomes, use the light separation screens with bounded follow-up when flagged, or request the exact analysis with `"exact"`. |
+| `keep_singletons` | `False` | In joint, cancelled and mixed fixed-effect fits, pass `True` to keep rows that the singleton-removal step would otherwise drop. Other sample and identification checks still apply. |
+| `bread` | `"observed"` | `"observed"` or `"expected"`. Supported for `"robust"`, named HC (`"HC0"` to `"HC5"`, `"HC4m"`) and one-way or multiway `"cluster"` on ordinary (no-FE) and joint FE fits; cancelled, mixed and WZ-adjusted FE covariances require `"observed"`. |
 | `solver` | `"newton"` | `"newton"`, or the optional no-FE `"iols"`; order zero uses a dedicated linear calculation and refuses IOLS. |
 | `solver_options` | Canonical defaults | A mapping or `SolverOptions` record; inspect `pm.solver_defaults()`. With IOLS, a mapping or the record from `pm.solver_defaults("iols")`. A no-FE Newton fit with `tau` outside `[1, 2]` also reads the root-Newton keys of the [range note](#full-family-scope-and-the-current-entry-restriction). |
 | `tol` | Canonical default | Shorthand for the numerical `tol`; contradictory explicit values are refused. |
@@ -139,6 +141,24 @@ The convention takes effect when a covariance request uses it.
 | `psd` | `"cgm"`, `"fixest"`, `"none"` | Treatment of an indefinite signed multiway estimate: `reghdfe`'s and `ppmlhdfe`'s eigenvalue adjustment in standardized coordinates, `fixest`'s rule (eigenvalues below `1e-12` set to `1e-12` on the reported matrix), or none. |
 | `absorbed_count` | `"fixest"` (default), `"exact"` | Count of absorbed effects for fixed-effect log OLS when the covariance factor or reference uses that count. |
 
+For signed multiway covariance, `psd="none"` returns the raw signed matrix.
+A negative variance leaves the corresponding standard error or interval
+unavailable. If the coefficient gate fails solely because a requested standard
+error is unusable, the fit reports `convergence.unusable_covariance`. You can
+fit with usable inference and request the raw signed matrix with `with_vcov`.
+
+The CGM adjustment under `ssc="stata"` uses the legacy `ppmlhdfe` sequence,
+clipping negative eigenvalues of the full matrix in standardized coordinates
+(with the private reporting constant included on absorbed FE fits, or
+`reghdfe` on fixed-effect log OLS). Under `ssc="regression"`, `ssc="none"` with
+an explicit `psd="cgm"`, or a custom `pm.ssc(..., psd="cgm")` record, the
+modern `reghdfe` sequence clips the full standardized matrix and then clips and
+restores the slope block separately when an intercept is reported; the
+`covariance.psd_adjusted` warning names `reghdfe`, and if the resulting full
+matrix remains indefinite `covariance.indefinite` is also issued. Choosing
+`psd="fixest"` floors eigenvalues below `1e-12` at `1e-12` directly on the
+reported matrix and names `fixest`.
+
 Here `K*` is the count `K_factor` used by the factor. With fixed effects it is
 the number of retained regressors plus the count of the absorbed parameters.
 For fixed-effect log OLS (`omega=0`), `"fixest"` counts levels less one per
@@ -182,10 +202,12 @@ fit = pm.fit("y ~ 1 + x1 + x2", data, vcov="robust", ssc=convention)
 ```
 
 When a fit of a prepared problem gives `vcov` or `cluster`, that request and
-its convention replace the prepared ones; `ssc` given alone applies to the
-prepared request, as does `bread` to a prepared named HC method. After a fit
-without fixed effects, `vcov(spec, ssc=...)` and `with_vcov(spec, ssc=...)`
-use the request's explicit convention or inherit the fit's. Both reuse
+its convention and bread replace the prepared ones; `ssc` or `bread` given
+alone applies to the prepared ordinary request. After a fit without fixed
+effects, `vcov(spec, ssc=..., bread=...)` and `with_vcov(spec, ssc=..., bread=...)`
+use the request's explicit convention and bread (with omitted `bread` defaulting
+to `"observed"` for a new `spec`, or inheriting the fit's bread when `spec` is
+`None`) and inherit the fit's convention when `ssc` is omitted. Both reuse
 the fitted point. See the [fixed-effect options](#fixed-effect-options)
 for FE requests.
 
@@ -217,15 +239,27 @@ for example `cluster="pair"` for a block named `pair`.
 An explicit covariance request, including `vcov="robust"`, takes precedence
 on this route. Omitting covariance does not request a coefficient correction
 or the WZ covariance adjustment. WZ-corrected fits and cancelled fits use
-their own covariance rules.
+their own covariance rules: without a request, a cancelled or mixed fit
+clusters on the cancelled block, the form Proposition 7 of Benatia et al.
+(2026) establishes, and its `vcov().attrs` record
+`method="cluster"` and that block. An explicit `vcov="robust"` on a cancelled
+or mixed fit is the observation-level covariance with the joint fit's
+counts: `N` is the number of observations a joint fit of the same blocks
+keeps (positive singletons excluded), with the same `N/(N-1)` or `N/(N-K*)`,
+and `attrs` record `method="robust"` with no cluster. When the typical
+cancelled group has fewer than 30 rows, a robust or `"HC0"` request issues a
+`CoverageWarning` (`coverage.robust_short_groups`).
 
 At fit time, joint fits accept robust, `"HC0"` to `"HC5"`, `"HC4m"` and
-one-way or multiway cluster requests, subject to the requirements of each
-covariance. Supply `ssc=` and `bread=` as fit keywords. Cancelled fits
-also accept robust, named HC and one-way or multiway cluster requests
-within their domains.
-They use observed bread. FE fits also accept `bias_correction` (`False`, `True`,
-`"short_group"`, `"cell"` or `"wz"`) within the
+one-way or multiway cluster requests with `"observed"` or `"expected"` bread
+(except WZ pair-adjusted covariance, which uses `"observed"`), subject to the
+requirements of each covariance. Supply `ssc=` and `bread=` as fit keywords.
+Cancelled and mixed fits also accept robust, named HC and one-way or multiway
+cluster requests within their domains, and intentionally require
+`bread="observed"` because the cancelled estimating equation profiles out the
+group effects through outcome totals and has no nuisance-free conditional
+expected bread away from `tau=1`. FE fits also accept `bias_correction`
+(`False`, `True`, `"short_group"`, `"cell"` or `"wz"`) within the
 [correction domains](experimental-fixed-effects.md#coefficient-corrections).
 Fixed-effect fits use unit multipliers. Supplied observation weights are unavailable.
 Unsupported families, domains and inference requests are refused; see the
@@ -297,13 +331,14 @@ The keywords `advise`, `gmm` and `threads` are reserved. Supplying any of
 them raises an unsupported-feature error. To fit GMM1 or GMM2, use the
 [`estimator` option](#two-way-difference-options) on a complete two-way
 array. Coefficient bias correction requires a supported fixed-effect fit.
-Instrumental-variable estimation is unavailable. For a model without fixed
-effects, expected bread is available with a named HC covariance.
+Instrumental-variable estimation is unavailable. Expected bread (`bread="expected"`)
+is supported on ordinary (no-FE) and joint FE robust, named HC and cluster
+covariances, and refused on cancelled, mixed and WZ-adjusted FE covariances.
 
 Inactive `cancel=None`, `difference=False`, `bias_correction=False` and
-`moment="multiplicative"` are accepted, as is `bread="observed"` beside a
-robust or cluster request. Without fixed effects, `ssc` always belongs to the
-covariance request; see [small-sample conventions](#small-sample-conventions).
+`moment="multiplicative"` are accepted, as is `bread="observed"`. Without fixed
+effects, `ssc` and `bread` belong to the covariance request; see
+[small-sample conventions](#small-sample-conventions).
 See [availability](../availability.md).
 
 For computational controls, continue to [Solver options](solver-options.md).

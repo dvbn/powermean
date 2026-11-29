@@ -300,7 +300,7 @@ def _opening_context(
             or type(row.numerators) is not tuple
             or type(row.denominators) is not tuple
             or len(row.positions) != len(row.numerators)
-            or len(row.positions) != len(row.denominators)
+            or (row.denominators and len(row.positions) != len(row.denominators))
             or any(
                 type(c) is not int or c not in dependent_columns for c in row.positions
             )
@@ -419,6 +419,8 @@ def _opening_range(
                     ),
                     Fraction(0),
                 )
+                if row.denominators
+                else Fraction(sum(map(abs, row.numerators)))
                 for row in context.factors.tails
             ),
             default=Fraction(1),

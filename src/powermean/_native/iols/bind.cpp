@@ -422,6 +422,44 @@ py::array_t<double> group_sum(
     return vector_to_array(out);
 }
 
+// The internal matrix reducer keeps the original order of every scalar sum.
+py::array_t<double> group_sum_rows(
+    const py::array_t<double, py::array::c_style>& values,
+    const py::array_t<std::int64_t, py::array::c_style>& groups,
+    py::ssize_t n_groups) {
+    if (values.ndim() != 2 || !values.size() || groups.ndim() != 1
+        || groups.shape(0) != values.shape(0) || n_groups <= 0) {
+        throw py::value_error("group sums require a nonempty matrix and one code per row");
+    }
+    const auto* source = values.data();
+    const auto* codes = groups.data();
+    if (reinterpret_cast<std::uintptr_t>(source) % alignof(double)
+        || reinterpret_cast<std::uintptr_t>(codes) % alignof(std::int64_t)) {
+        throw py::value_error("group sums require aligned values and codes");
+    }
+    const auto rows = values.shape(0);
+    const auto columns = values.shape(1);
+    const auto max_elements = std::numeric_limits<py::ssize_t>::max() / sizeof(double);
+    if (static_cast<std::size_t>(n_groups) > max_elements / columns) {
+        throw py::value_error("group sum output exceeds the array size limit");
+    }
+    py::array_t<double> result({n_groups, columns});
+    auto* totals = result.mutable_data();
+    std::fill_n(totals, result.size(), 0.0);
+    for (py::ssize_t row = 0; row < rows; ++row) {
+        const auto group = codes[row];
+        if (group < 0 || group >= n_groups) {
+            throw py::value_error("group code is outside [0, count)");
+        }
+        auto* bucket = totals + group * columns;
+        const auto* current = source + row * columns;
+        for (py::ssize_t column = 0; column < columns; ++column) {
+            bucket[column] += current[column];
+        }
+    }
+    return result;
+}
+
 py::array_t<double> group_logsumexp(
     py::array_t<double, py::array::c_style | py::array::forcecast> values,
     py::array_t<std::int64_t, py::array::c_style | py::array::forcecast> groups,
@@ -2964,14 +3002,78 @@ py::dict solve_nofe_direct_fixed_tau_cpp(
     return out;
 }
 
+// Sum each column of rounded products in units of 2^-1074. Each limb is
+// a signed sum of unsigned 32-bit digits. Python combines the limbs before
+// rounding, so a large intermediate can cancel without overflowing a double.
+py::array_t<std::int64_t> signed_product_limbs(
+    const py::array_t<double, py::array::c_style>& design,
+    const py::array_t<double, py::array::c_style>& weighted) {
+    static_assert(std::numeric_limits<double>::is_iec559 && sizeof(double) == 8);
+    if (design.ndim() != 2 || weighted.ndim() != 1 ||
+        design.shape(0) != weighted.shape(0) ||
+        reinterpret_cast<std::uintptr_t>(design.data()) % alignof(double) != 0 ||
+        reinterpret_cast<std::uintptr_t>(weighted.data()) % alignof(double) != 0) {
+        throw py::value_error("signed moment products require aligned row arrays");
+    }
+    constexpr std::uint64_t digit_mask = (UINT64_C(1) << 32) - 1;
+    constexpr std::uint64_t mantissa_mask = (UINT64_C(1) << 52) - 1;
+    constexpr py::ssize_t limbs = 66;
+    const auto rows = design.shape(0);
+    const auto columns = design.shape(1);
+    if (static_cast<std::uint64_t>(rows) >
+        static_cast<std::uint64_t>(INT64_MAX) / digit_mask) {
+        throw py::value_error("signed moment rows exceed the limb sum range");
+    }
+
+    py::array_t<std::int64_t> result({columns, limbs});
+    auto* sums = result.mutable_data();
+    std::fill_n(sums, result.size(), 0);
+    const auto* cell = design.data();
+    const auto* mass = weighted.data();
+    for (py::ssize_t row = 0; row < rows; ++row) {
+        auto* totals = sums;
+        for (py::ssize_t col = 0; col < columns; ++col, ++cell, totals += limbs) {
+            const double product = *cell * mass[row];
+            std::uint64_t bits;
+            std::memcpy(&bits, &product, sizeof(bits));
+            const auto exponent = (bits >> 52) & 0x7ff;
+            if (exponent == 0x7ff) {
+                throw py::value_error("moment has a nonfinite row product");
+            }
+            const auto mantissa = (bits & mantissa_mask) |
+                                  (exponent == 0 ? 0 : UINT64_C(1) << 52);
+            const auto shift = exponent == 0 ? 0 : exponent - 1;
+            const auto slot = shift / 32;
+            const auto offset = shift % 32;
+            const auto low = mantissa << offset;
+            const auto upper = (mantissa >> 32) << offset;
+            const auto sign = 1 - 2 * static_cast<std::int64_t>(bits >> 63);
+            totals[slot] += sign * static_cast<std::int64_t>(low & digit_mask);
+            totals[slot + 1] += sign * static_cast<std::int64_t>(low >> 32);
+            totals[slot + 2] += sign * static_cast<std::int64_t>(upper >> 32);
+        }
+    }
+    return result;
+}
+
 }  // namespace
+
+// block_residual.cpp: the accurate residual of an ordinary block operator.
+void register_block_residual(py::module_& m);
+void register_ordered_slope(py::module_& m);
 
 PYBIND11_MODULE(_kernel_cpp, m) {
     m.doc() = "Restricted pybind11/Eigen backend for the direct no-FE IOLS loop.";
     m.def("backend_info", &backend_info);
+    m.def("_signed_product_limbs", &signed_product_limbs,
+          py::arg("design").noconvert(), py::arg("weighted").noconvert());
+    register_block_residual(m);
+    register_ordered_slope(m);
     m.def("exp_guard", &exp_guard, py::arg("values"));
     m.def("group_sum", &group_sum, py::arg("values"), py::arg("groups"),
           py::arg("n_groups"));
+    m.def("_group_sum_rows", &group_sum_rows, py::arg("values").noconvert(),
+          py::arg("groups").noconvert(), py::arg("n_groups"));
     m.def("group_logsumexp", &group_logsumexp, py::arg("values"),
           py::arg("groups"), py::arg("n_groups"));
     m.def("demean_oneway", &demean_oneway, py::arg("values"),

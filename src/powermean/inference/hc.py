@@ -110,12 +110,16 @@ from powermean.inference.bread import Bread
 from powermean.inference.contributions import (
     Influence,
     linear_influence,
+    mapped_rows,
     statistical_count,
 )
+from powermean.inference.covariance_range import ExactCovariance, ScoreMap
+from powermean.inference.dense_action import needs_orthogonal_action, orthogonal_rows
 from powermean.inference.influence import influence_values, moment_influence_map
 from powermean.inference.leverage import (
     FullRank,
     Leverage,
+    _dense_leverage_qr,
     dense_leverage,
     detached,
     exact_full_rank,
@@ -126,11 +130,14 @@ from powermean.inference.ssc import (
     ResolvedConvention,
     apply_convention,
     convention_counts,
+    direct_errors,
     primitive_estimate,
     scaled_covariance,
 )
-from powermean.inference.vcov import CovarianceEstimate
+from powermean.inference.vcov import CovarianceEstimate, ordinary_hc_covariance
+from powermean.model.log_affine import LogDisplacement
 from powermean.model.order import IndexArray
+from powermean.model.order_scale import OrderScale
 from powermean.model.rows import _immutable
 from powermean.model.variance import FloatArray, _finite_array, _finite_result
 from powermean.solve.linear import LinearCandidate, solve
@@ -253,6 +260,11 @@ class HCCovariance:
     undefined: int = 0
 
     @property
+    def exact(self) -> ExactCovariance | None:
+        """Wide arithmetic belongs to the ordinary-only record."""
+        return None
+
+    @property
     def factor(self) -> float:
         """The scalar applied, the method's own."""
         found = self.applied.factor
@@ -269,13 +281,30 @@ class HCCovariance:
         """``covariance``, or the unadjusted estimate where the request is undefined."""
         if not self.undefined:
             return self.covariance
+        if self.exact is not None:
+            return self.exact.working()
         scaled: FloatArray = self.factor * self.estimate.covariance
         return scaled
+
+    def gate_errors(self, order: OrderScale) -> FloatArray:
+        """The direct errors read by the coefficient certificate."""
+        if self.exact is not None:
+            return self.exact.standard_errors(order)
+        return direct_errors(self.gate_covariance, order)
 
     @property
     def hat_geometry(self) -> str:
         """The leverage convention: the expected-information geometry (D57)."""
         return "expected" if self.leverage is None else self.leverage.geometry
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class _RangedHCCovariance(HCCovariance):
+    wide: ExactCovariance
+
+    @property
+    def exact(self) -> ExactCovariance:
+        return self.wide
 
 
 def missing_covariance(like: FloatArray) -> FloatArray:
@@ -385,8 +414,32 @@ def multipliers(method: HCMethod, leverage: Leverage, count: int) -> Multipliers
 # ----------------------------------------------------------------------- meat
 
 
+def _replayable_rows(
+    influence: FloatArray, *, ordinary: bool, score_map: ScoreMap | None
+) -> FloatArray:
+    """The influence rows, finite unless an ordinary score map replays them exactly.
+
+    A mapped row of an ordinary dense covariance that overflows its working units
+    is kept non-finite: the estimator contracts ``score_map`` exactly instead.
+    Every other route keeps the finiteness refusal.
+    """
+    if not (ordinary and score_map is not None):
+        return _finite_array(influence, "influence")
+    if np.iscomplexobj(influence):
+        raise ValueError("influence must be real-valued")
+    rows: FloatArray = np.asarray(influence, dtype=np.float64)
+    return rows
+
+
 def adjusted_estimate(
-    influence: FloatArray, weights: FloatArray, values: FloatArray, *, frequency: bool
+    influence: FloatArray,
+    weights: FloatArray,
+    values: FloatArray,
+    *,
+    frequency: bool,
+    ordinary: bool = False,
+    order: OrderScale | None = None,
+    score_map: ScoreMap | None = None,
 ) -> CovarianceEstimate:
     """The primitive estimate of the rows ``sqrt(q_i) u_i``: the adjusted meat.
 
@@ -407,12 +460,20 @@ def adjusted_estimate(
         ``sum_i q_i u_i u_i' / f_i`` through the accepted primitive, no factor; HC0
         (``q = 1``) is the robust primitive bit for bit.
     """
-    rows = _finite_array(influence, "influence")
+    rows = _replayable_rows(influence, ordinary=ordinary, score_map=score_map)
     q = _finite_array(values, "multipliers")
     if rows.ndim != 2 or q.shape != (rows.shape[0],):
         raise ValueError("influence rows and multipliers must be aligned")
     if np.any(q <= 0):
         raise ValueError("every HC multiplier is positive")
+    if ordinary:
+        return ordinary_hc_covariance(
+            rows,
+            frequencies=weights if frequency else None,
+            multipliers=q,
+            order=order,
+            score_map=score_map,
+        )
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
         scaled: FloatArray = np.sqrt(q)[:, None] * rows
     scaled = _finite_result(scaled, "adjusted influence")
@@ -535,7 +596,7 @@ def hc_preflight(
 # ------------------------------------------------------------------ composition
 
 
-def hc_covariance(
+def hc_covariance(  # noqa: PLR0913
     influence: FloatArray,
     weights: FloatArray,
     leverage: Leverage,
@@ -544,6 +605,8 @@ def hc_covariance(
     frequency: bool,
     bread: Bread,
     layout: Layout,
+    order: OrderScale | None = None,
+    score_map: ScoreMap | None = None,
 ) -> HCCovariance:
     """Compose the named HC covariance from its components (module docstring).
 
@@ -568,7 +631,7 @@ def hc_covariance(
     if method is None or applied.kind != "robust":
         raise ValueError("the applied convention must name an HC method")
     owned = detached(leverage)
-    rows = _finite_array(influence, "influence")
+    rows = _replayable_rows(influence, ordinary=layout == "dense", score_map=score_map)
     if rows.ndim != 2 or rows.shape[0] != owned.active.size:
         raise ValueError("the influence rows are not the active rows of the leverage")
     if applied.counts.rank != owned.rank:
@@ -578,9 +641,18 @@ def hc_covariance(
     undefined = _unstable(method, owned) if method in LEVERAGE_METHODS else 0
     found = None if undefined else multipliers(method, owned, applied.counts.count)
     values = np.ones(rows.shape[0]) if found is None else found.values
-    estimate = adjusted_estimate(rows, weights, values, frequency=frequency)
-    scaled = scaled_covariance(estimate, applied)
-    return HCCovariance(
+    ordinary = layout == "dense"
+    estimate = adjusted_estimate(
+        rows,
+        weights,
+        values,
+        frequency=frequency,
+        ordinary=ordinary,
+        order=order,
+        score_map=score_map,
+    )
+    scaled = scaled_covariance(estimate, applied, ordinary=ordinary)
+    fields = (
         method,
         missing_covariance(scaled.covariance) if undefined else scaled.covariance,
         estimate,
@@ -590,8 +662,11 @@ def hc_covariance(
         bread,
         layout,
         _immutable(rows),
-        unstable=undefined,
-        undefined=undefined,
+    )
+    if scaled.exact is None:
+        return HCCovariance(*fields, unstable=undefined, undefined=undefined)
+    return _RangedHCCovariance(
+        *fields, unstable=undefined, undefined=undefined, wide=scaled.exact
     )
 
 
@@ -646,6 +721,7 @@ def joint_hc(
     *,
     frequency: bool,
     bread: Bread = "observed",
+    order: OrderScale | None = None,
 ) -> HCCovariance:
     """The named HC covariance of a joint system without effects at an evaluation.
 
@@ -691,7 +767,13 @@ def joint_hc(
     preflight = hc_preflight(matrix, a, method, convention, frequency=frequency)
     fresh = _bound_evaluation(system, evaluation)
     return _joint_composition(
-        matrix, a, fresh, preflight.applied, frequency=frequency, bread=bread
+        matrix,
+        a,
+        fresh,
+        preflight.applied,
+        frequency=frequency,
+        bread=bread,
+        order=order,
     )
 
 
@@ -703,6 +785,7 @@ def _joint_composition(
     *,
     frequency: bool,
     bread: Bread,
+    order: OrderScale | None = None,
 ) -> HCCovariance:
     """The composition of a joint evaluation: an internal helper, not an entry point.
 
@@ -714,9 +797,21 @@ def _joint_composition(
     binds the evaluation to its system first, and the fit-time provider of
     :mod:`powermean.inference.hc_provider` binds its scores to its rows.
     """
-    leverage = dense_leverage(matrix, a, fresh.expected_curvature, frequency=frequency)
+    leverage, q, r = _dense_leverage_qr(
+        matrix, a, fresh.expected_curvature, frequency=frequency
+    )
     jacobian = fresh.jacobian if bread == "observed" else fresh.expected_jacobian
-    rows = influence_values(fresh.contributions, moment_influence_map(jacobian))
+    mapping = moment_influence_map(jacobian)
+    rows = None
+    if needs_orthogonal_action(jacobian, mapping):
+        rows = orthogonal_rows(
+            matrix, fresh, expected=bread == "expected", factors=(q, r)
+        )
+    del q, r
+    score_map = None
+    if rows is None:
+        score_map = (fresh.contributions, mapping)
+        rows = mapped_rows(fresh.contributions, mapping)
     return hc_covariance(
         rows,
         a,
@@ -725,6 +820,8 @@ def _joint_composition(
         frequency=frequency,
         bread=bread,
         layout="dense",
+        order=order,
+        score_map=score_map,
     )
 
 
@@ -758,9 +855,12 @@ class LinearRequest:
     offset: FloatArray
     weights: FloatArray
     frequency: bool
+    _chart: LogDisplacement | None = None
 
     def __post_init__(self) -> None:
         """Validate direct construction and own every array, as the factory does."""
+        if self._chart is not None and type(self._chart) is not LogDisplacement:
+            raise TypeError("invalid log displacement")
         if not isinstance(self.frequency, bool):
             raise TypeError("frequency must be a bool")
         values, matrix = _linear_rows(self.response, self.design)
@@ -773,6 +873,19 @@ class LinearRequest:
         object.__setattr__(
             self, "weights", _immutable(_linear_weights(self.weights, rows))
         )
+        chart = self._chart
+        if chart is not None and chart.normal is not None:
+            with np.errstate(over="ignore", under="ignore"):
+                restored = self.design * chart.scale
+            if (
+                not np.array_equal(restored, chart.design)
+                or not _same(self.weights, chart.normal.weights.view())
+                or not _same(self.response, chart.normal.residual.view())
+                or self.offset.any()
+            ):
+                raise ValueError(
+                    "the exact least-squares point does not own this equation"
+                )
 
     @property
     def n_rows(self) -> int:
@@ -825,6 +938,15 @@ class LinearSolve:
         candidate = solve(
             owned.response, owned.design, offset=owned.offset, weights=owned.weights
         )
+        if owned._chart is not None and candidate.coefficients is not None:
+            point = candidate.coefficients
+            # The ordinary LAPACK rank check still decides which fits admit
+            # coefficients. A checked original-outcome endpoint is the origin
+            # of its chart. Re-solving on its rounded residual would move it.
+            if owned._chart.normal is not None:
+                point = np.zeros_like(point)
+            residual = owned._chart.residual(point)[candidate.units.identifiers]
+            candidate = replace(candidate, coefficients=point, residuals=residual)
         object.__setattr__(self, "_request", owned)
         object.__setattr__(self, "_candidate", candidate)
 
@@ -856,6 +978,7 @@ def linear_request(
     offset: ArrayLike | None = None,
     weights: ArrayLike | None = None,
     frequency: bool,
+    _chart: LogDisplacement | None = None,
 ) -> LinearRequest:
     """The owner of one linear equation, captured before its solve.
 
@@ -891,6 +1014,7 @@ def linear_request(
         _linear_offset(offset, rows),
         _linear_weights(weights, rows),
         frequency,
+        _chart,
     )
 
 
@@ -939,9 +1063,12 @@ def _bound_candidate(request: LinearRequest, candidate: LinearCandidate) -> Floa
     )
     if not bound:
         raise ValueError(NOT_SOLVED)
-    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        target: FloatArray = request.response[active] - request.offset[active]
-        fresh: FloatArray = target - request.design[active] @ coefficients
+    if request._chart is None:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            target = request.response[active] - request.offset[active]
+            fresh = target - request.design[active] @ coefficients
+    else:
+        fresh = request._chart.residual(coefficients)[active]
     if not np.isfinite(fresh).all() or not _same(fresh, residuals):
         raise ValueError(NOT_SOLVED)
     return fresh
@@ -987,7 +1114,11 @@ def _corrected_rows(influence: Influence) -> FloatArray:
 
 
 def linear_hc(
-    solved: LinearSolve, method: HCMethod, convention: ResolvedConvention
+    solved: LinearSolve,
+    method: HCMethod,
+    convention: ResolvedConvention,
+    *,
+    order: OrderScale | None = None,
 ) -> HCCovariance:
     """The named HC covariance of the linear path at its request's solve.
 
@@ -1056,6 +1187,8 @@ def linear_hc(
         frequency=frequency,
         bread="observed",
         layout="dense",
+        order=order,
+        score_map=(influence.contributions, influence.influence_map),
     )
 
 

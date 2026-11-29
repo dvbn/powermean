@@ -21,7 +21,19 @@ stored rows. The gravity example uses a normal reference. Match these
 choices explicitly when comparing intervals across implementations.
 [Small-sample conventions](../reference/options.md#small-sample-conventions)
 
-In a cancelled fit the default classification is the cancelled groups.
+In a cancelled or mixed fit the default classification is the cancelled
+groups. `vcov="robust"` there forms, as in a joint fit, the outer products of
+the row contributions of the observations a joint fit keeps, with the same
+$N/(N-1)$; at `tau=1`, where the two estimators coincide, it equals the joint
+robust covariance. Proposition 7 of Benatia et al. (2026) establishes the
+group sandwich for many short groups. The row form does not account for the
+dependence that removing the group scale creates within a group, in a
+cancelled fit as in a joint fit with short groups. The default is the
+cluster on the cancelled block because it is the form Proposition 7
+establishes; `cluster=<cancelled block>` requests it explicitly. A robust or
+`"HC0"` request on a cancelled fit whose typical group (the row-weighted
+median) has fewer than 30 rows issues a `CoverageWarning`, since the row form
+can then understate the variance by 5% or more.
 If several cancelled groups form one independent history, cluster at
 that history level when the requested method supports it. Cancellation
 determines the equation and clustering determines how score contributions

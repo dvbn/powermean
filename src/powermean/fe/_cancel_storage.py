@@ -7,6 +7,7 @@ These internal buffers store already checked values; they certify no input.
 
 from __future__ import annotations
 
+import zlib
 from typing import NamedTuple, Never, SupportsIndex
 
 import numpy as np
@@ -28,9 +29,45 @@ class FloatStorage(NamedTuple):
         """Detach the data and shape, using the package's immutable-byte convention."""
         return cls(array.tobytes(order="C"), array.shape)
 
+    @classmethod
+    def from_view(cls, array: FloatArray) -> FloatStorage:
+        """Share a complete C-order view of immutable bytes where available."""
+        base: object = array.base
+        data: object = base.base if type(base) is np.ndarray else base
+        if (
+            type(data) is bytes
+            and array.dtype == np.float64
+            and array.flags.c_contiguous
+            and array.nbytes == len(data)
+        ):
+            return cls(data, array.shape)
+        return cls.store(array)
+
     def view(self) -> FloatArray:
         """A fresh read-only view of the stored doubles."""
         return np.frombuffer(self.data, dtype=np.float64).reshape(self.shape)
+
+
+class PackedFloatStorage(NamedTuple):
+    """Lossless backing for a large Gram matrix kept for diagnostics."""
+
+    data: bytes
+    shape: tuple[int, ...]
+
+    @classmethod
+    def pack(cls, raw: FloatStorage) -> FloatStorage | PackedFloatStorage:
+        """Keep only the smaller representation of the owned binary64 values."""
+        if len(raw.data) < (8 << 20):
+            return raw
+        try:
+            packed = zlib.compress(raw.data, level=1)
+        except MemoryError:
+            return raw
+        return cls(packed, raw.shape) if len(packed) < len(raw.data) else raw
+
+    def view(self) -> FloatArray:
+        """Decode full, immutable values when a caller requests the Gram."""
+        return FloatStorage(zlib.decompress(self.data), self.shape).view()
 
 
 class IndexStorage(NamedTuple):

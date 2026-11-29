@@ -24,8 +24,11 @@ from powermean.inference.correction._cancelled_operator import (
     group_congruence,
     group_right_form,
 )
-from powermean.inference.correction._inputs import BiasOperatorRequest
-from powermean.inference.correction._row_derivatives import certified_ppml_primitives
+from powermean.inference.correction._inputs import BiasOperatorRequest, PointInputs
+from powermean.inference.correction._row_derivatives import (
+    certified_ppml_primitives,
+    compute_bias_row_primitives,
+)
 from powermean.inference.correction.budget import (
     ShortGroupWorkspacePlan,
     reserve_short_group_bias,
@@ -42,7 +45,8 @@ from powermean.inference.correction.selector import (
     resolve_selector,
     selector_size,
 )
-from powermean.model.variance import Variance
+from powermean.model.variance import PowerVariance, Variance
+from powermean.solve.cancelled_sparse import dense_factor
 from powermean.solve.factorization import Factor, factorize
 from powermean.systems.admitted import CapturedFit
 from powermean.systems.identified import IdentifiedState
@@ -65,7 +69,37 @@ class _Trmm(Protocol):
         ...
 
 
+class _LuSolveOverwrite(Protocol):
+    """``scipy.linalg.lu_solve`` with ``overwrite_b``."""
+
+    def __call__(
+        self,
+        lu_and_piv: tuple[NDArray[np.float64], NDArray[np.int32]],
+        b: NDArray[np.float64],
+        /,
+        *,
+        overwrite_b: bool = False,
+        check_finite: bool = True,
+    ) -> NDArray[np.float64]:
+        """The solution ``x`` of ``a x = b`` from the LU factor of ``a``."""
+        ...
+
+
 _trmm = cast("_Trmm", importlib.import_module("scipy.linalg.blas").dtrmm)
+_lu_solve = cast("_LuSolveOverwrite", importlib.import_module("scipy.linalg").lu_solve)
+
+
+def _factor_inverse(factor: Factor) -> NDArray[np.float64]:
+    """Form ``H^-1`` in one Fortran-ordered buffer matching ``factor.solve(I)``."""
+    size = int(factor.ds.size)
+    if size == 0:
+        return np.zeros((0, 0), dtype=np.float64, order="F")
+    inv = np.zeros((size, size), dtype=np.float64, order="F")
+    idx = np.arange(size)
+    inv[idx, idx] = 1.0 / factor.ds
+    inv = _lu_solve(factor.lu, inv, overwrite_b=True, check_finite=True)
+    inv /= factor.ds[:, None]
+    return inv
 
 
 def _sandwich(
@@ -89,7 +123,8 @@ def _sandwich(
         return (h_inv @ meat) @ h_inv.T
     if not np.isfinite(lower).all():
         return (h_inv @ meat) @ h_inv.T
-    product = np.ascontiguousarray(_trmm(1.0, lower, h_inv, side=1, lower=1))
+    product = _trmm(1.0, lower, h_inv, side=1, lower=1)
+    del lower
     return product @ product.T
 
 
@@ -253,19 +288,28 @@ def _accumulate_meat_and_prow(
     of ``i`` are formed from the entries of each group where ``gathers_apply``
     holds, and by the loop over identified columns otherwise.
     """
-    cb, basis = op.cancelled_bias_state, op.geometry.basis_matrix
-    if not gathers_apply(cb, op.geometry.n_identified, basis, h_inv):
+    cb = op.cancelled_bias_state
+    extra = (
+        (h_inv,)
+        if op.geometry.selected_columns is not None
+        else (op.geometry.basis_matrix, h_inv)
+    )
+    if not gathers_apply(cb, op.geometry.n_identified, *extra):
         return _meat_and_prow_by_columns(op, h_inv)
     rho = cb.state.rho
     with np.errstate(over="raise", invalid="raise"):
         outer = group_congruence(cb.design, None, rho, rho)
         meat = op.geometry.compress(outer)
+        del outer
+        sym_meat = _exact_symmetric(meat)
+        del meat
         gathered = op.geometry.gathered(h_inv)
         if gathered is None:
             p_row = group_right_form(cb.design, op.geometry.inflate(h_inv), rho)
         else:
             p_row = group_right_form(cb.design, gathered[0], rho, gathered[1])
-    return _exact_symmetric(meat), finite_product(p_row)
+            del gathered
+    return sym_meat, finite_product(p_row)
 
 
 def _meat_and_prow_by_columns(
@@ -312,6 +356,31 @@ def _group_adjoint_column(
         first = segment_sum(cb.design.structure, finite_product(gamma * p_row))
         second = segment_sum(cb.design.structure, finite_product(centered * zeta_row))
     return first, second
+
+
+def _fit_point_operator(
+    geometry: NumericalGeometry,
+    fit_point: ShortGroupFitPoint,
+    variance: Variance,
+    plan: ShortGroupWorkspacePlan,
+) -> tuple[IdentifiedBiasState, Factor]:
+    """Build ``IdentifiedBiasState`` from already certified fit-owned equations."""
+    capture, state, factor = fit_point.capture, fit_point.state, fit_point.factor
+    if (
+        type(variance) is PowerVariance
+        and variance.tau == 1.0
+        and capture.obs_weights is None
+    ):
+        primitives = certified_ppml_primitives(state.full_state)
+    else:
+        point = PointInputs(
+            capture.z, state.theta, capture.centered_offset, capture.obs_weights
+        )
+        primitives, _ = compute_bias_row_primitives(
+            state.full_state, point, variance, cell=False
+        )
+    cb = CancelledBiasState(state.full_state, primitives, None, plan.operator)
+    return IdentifiedBiasState(geometry, state, cb, plan.operator), factor
 
 
 def bbp_short_group_correction(
@@ -364,7 +433,9 @@ def _short_group_correction(
     selector = resolve_selector(geometry, projection, bounds=options.bounds)
     if options.order.dimension != selector.n_selected:
         raise ValueError("order requires one scale per selected coefficient")
-    if fit_point is None:
+    use_fit = fit_point is not None and projection is None
+    hessian: NDArray[np.float64] | None = None
+    if not use_fit:
         op = evaluate_identified_bias_state(
             geometry,
             z,
@@ -380,24 +451,27 @@ def _short_group_correction(
         )
         hessian = op.hessian()
         factor = factorize(hessian, options.rcond_min)
+        adjoint_weights = transpose_rhs(factor, selector.matrix)
     else:
-        state, factor = fit_point.state, fit_point.factor
-        primitives = certified_ppml_primitives(state.full_state)
-        cb = CancelledBiasState(state.full_state, primitives, None, plan.operator)
-        op = IdentifiedBiasState(geometry, state, cb, plan.operator)
-    n_id = geometry.n_identified
-    h_inv = factor.solve(np.eye(n_id, dtype=np.float64))
-    adjoint_weights = (
-        transpose_rhs(factor, selector.matrix)
-        if fit_point is None
-        else fit_point.adjoint
-    )
+        assert fit_point is not None
+        op, factor = _fit_point_operator(geometry, fit_point, variance, plan)
+        adjoint_weights = fit_point.adjoint
 
+    # The correction forms the full inverse and covariance in the identified chart:
+    # a sparse factor's dense factor of the same H serves it (quadratic storage).
+    factor = dense_factor(factor)
+    h_inv = _factor_inverse(factor)
     meat, p_row = _accumulate_meat_and_prow(op, h_inv)
     # C = H^-1 K H^-T from the inverse already formed, in place of two solves with
     # d right-hand sides: the same matrix to rounding.
     with np.errstate(over="raise", invalid="raise"):
         cov_theta = _exact_symmetric(finite_product(_sandwich(h_inv, meat)))
+        del h_inv
+        vcov_gamma = _exact_symmetric(
+            finite_product(adjoint_weights.T @ meat @ adjoint_weights)
+        )
+        if use_fit:
+            del meat
 
     cb = op.cancelled_bias_state
     with np.errstate(over="raise", invalid="raise"):
@@ -407,24 +481,24 @@ def _short_group_correction(
         first_term = finite_product(-geometry.rmatvec_sorted(first_sorted))
 
     second_term, zeta_row = op.contract_second_derivative_with_rows(cov_theta)
+    if use_fit:
+        del cov_theta
     with np.errstate(over="raise", invalid="raise"):
         combined_rhs = finite_product(first_term + 0.5 * second_term)
         bias_theta = factor.solve(combined_rhs)
         bias_gamma = finite_product(adjoint_weights.T @ combined_rhs)
         uncorrected_gamma = selector.project_vector(op.theta)
         corrected_gamma = finite_product(uncorrected_gamma - bias_gamma)
-        vcov_gamma = _exact_symmetric(
-            finite_product(adjoint_weights.T @ meat @ adjoint_weights)
-        )
 
     mapped = apply_single_order_mapping(
         uncorrected_gamma, bias_gamma, corrected_gamma, vcov_gamma, order=options.order
     )
 
-    if fit_point is not None:
+    if use_fit:
         return ShortGroupReport(
             mapped.uncorrected, mapped.bias, mapped.corrected, bias_theta, plan
         )
+    assert hessian is not None
     return ShortGroupBiasResult(
         op,
         selector,

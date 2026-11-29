@@ -107,8 +107,8 @@ from powermean.model.matrix import MomentJacobianRankError
 from powermean.model.rows import _immutable
 from powermean.model.variance import (
     FloatArray,
-    PowerVariance,
     _finite_array,
+    outside_convex as outside_convex,
     score_unit,
 )
 from powermean.solve.assessment import Assessment, CertificateControls
@@ -138,17 +138,6 @@ Level = Literal["strict", "secondary"]
 # definite, the fixed merit metric of a selected root's solve, or none (NaN score).
 ScoreMetric = Literal["current_symmetric_hessian", "fixed_merit", "none"]
 NOT_FINITE = "the candidate is not finite"
-
-
-def outside_convex(variance: object) -> bool:
-    """Whether ``variance`` is a power variance with ``tau`` outside ``[1, 2]``.
-
-    The joint criterion is convex for NB2 and for the power family on ``[1, 2]``
-    (file 01, Sections 4.2 and 5.1); outside it the equation's root is the selected
-    local root of file 01, Section 6, and the certificate's curvature gate does not
-    apply (module docstring).
-    """
-    return isinstance(variance, PowerVariance) and not 1.0 <= variance.tau <= 2.0
 
 
 class GateMeasures(Protocol):
@@ -236,12 +225,15 @@ UNEVALUATED = Measures(
 )
 
 
-def failed_gates(measures: GateMeasures, tolerance: float) -> tuple[GateName, ...]:
+def failed_gates(
+    measures: GateMeasures, tolerance: float, *, component_score: float = 0.,
+) -> tuple[GateName, ...]:
     """The gates that ``measures`` do not pass, in their order.
 
     ``tolerance`` bounds the scaled score and the index correction, which pass when
-    they are at most ``tolerance``: a NaN does not.  Every other gate is the same at
-    either level.  The coefficient gate does not apply to a saturated fit
+    they are at most ``tolerance``: a NaN does not. A relative score in a represented
+    independent row component must also pass that tolerance. Every other gate is the
+    same at either level. The coefficient gate does not apply to a saturated fit
     (:func:`powermean.solve.reported.saturated`): it is neither failed nor passed.
     """
     coefficients = measures.coefficients
@@ -249,7 +241,7 @@ def failed_gates(measures: GateMeasures, tolerance: float) -> tuple[GateName, ..
         "evaluation": measures.evaluated,
         "curvature": measures.positive_definite,
         "conditioning": measures.conditioned,
-        "score": measures.scaled_score <= tolerance,
+        "score": measures.scaled_score <= tolerance and component_score <= tolerance,
         "index": measures.index_correction <= tolerance,
         "coefficient": coefficients is not None and coefficients.accepted,
     }
@@ -301,6 +293,10 @@ class Certificate:
         Whether the fit is saturated, as many observations as coefficients
         (:func:`powermean.solve.reported.saturated_rows`): the coefficient gate does not
         apply, the provider is not called, and every covariance of the fit is missing.
+    component_score : float
+        The largest residual imbalance relative to the summed absolute score
+        contributions within a resolution-limited independent row component.
+        Zero where the extra check does not apply.
     """
 
     gamma: FloatArray
@@ -321,6 +317,7 @@ class Certificate:
     require_positive_definite: bool = True
     score_metric: ScoreMetric = "none"
     saturated: bool = False
+    component_score: float = 0.
 
     @property
     def level(self) -> Level | None:
@@ -364,6 +361,7 @@ def _certificate(
     *,
     require: bool,
     metric: ScoreMetric,
+    component_score: float = 0.,
 ) -> Certificate:
     """The record of the measures of a candidate, with its gates at both levels."""
     return Certificate(
@@ -380,13 +378,17 @@ def _certificate(
         reported=measures.reported,
         coefficients=measures.coefficients,
         errors=MappingProxyType(dict(errors)),
-        strict=_route_gates(failed_gates(measures, controls.tol), require, metric),
+        strict=_route_gates(
+            failed_gates(measures, controls.tol, component_score=component_score), require, metric,
+        ),
         secondary=_route_gates(
-            failed_gates(measures, controls.tol_secondary), require, metric
+            failed_gates(measures, controls.tol_secondary, component_score=component_score),
+            require, metric,
         ),
         require_positive_definite=require,
         score_metric=metric,
         saturated=measures.saturated,
+        component_score=component_score,
     )
 
 
@@ -610,8 +612,12 @@ def certify(
     measures, errors, metric = _measures(
         system, evaluation, controls, reported, frequency, merit=merit
     )
+    component_score = system.component_score
+    if component_score > min(controls.tol, controls.tol_secondary):
+        errors["score"] = "relative score in a resolution-limited independent row component"
     return _certificate(
-        candidate, controls, frequency, measures, errors, require=require, metric=metric
+        candidate, controls, frequency, measures, errors, require=require, metric=metric,
+        component_score=component_score,
     )
 
 
@@ -621,11 +627,12 @@ def certify(
 def assessment(certificate: Certificate) -> Assessment:
     """What the retry of task M0.10 reads of a certificate.
 
-    ``accepted`` when the certificate passes at either level, ``score`` the scaled
-    score, ``error`` the larger of the scaled score and the index correction, NaN
-    when either is NaN (Python's ``max`` would keep the first of a NaN pair).
+    ``accepted`` when the certificate passes at either level, ``score`` the larger
+    of the scaled score and any relative score from a resolution-limited component, and
+    ``error`` the larger of that score and the index correction, NaN when either is NaN.
     """
-    score, index = certificate.scaled_score, certificate.index_correction
+    score = max(certificate.scaled_score, certificate.component_score)
+    index = certificate.index_correction
     error = math.nan if math.isnan(score) or math.isnan(index) else max(score, index)
     return Assessment(accepted=certificate.accepted, score=score, error=error)
 

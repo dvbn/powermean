@@ -130,6 +130,11 @@ class PowerVariance:
         return {"type": "PowerVariance", "tau": self.tau}
 
 
+def outside_convex(variance: object) -> bool:
+    """Whether the joint equation uses a power variance outside ``[1, 2]``."""
+    return isinstance(variance, PowerVariance) and not 1.0 <= variance.tau <= 2.0
+
+
 def _mean(z: FloatArray, weights: FloatArray | None) -> float:
     """Use NumPy's mean on ordinary inputs and recover its range failures.
 

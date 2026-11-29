@@ -7,13 +7,14 @@ only coefficient-sized tuples; arrays, metadata and tables are fresh copies.
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 from dataclasses import dataclass, field
 from typing import Literal
 
 import numpy as np
 import pandas as pd
 
-from powermean.effects.targets import ReportingContext
+from powermean.effects.targets import CovarianceProjection, ReportingContext, rounded_coordinate
 from powermean.inference.coefficient_combinations import (
     RestrictionEstimate,
     ScalarEstimate,
@@ -194,30 +195,42 @@ class RestrictionResult:
 
 
 def linear_result(
-    context: ReportingContext, expression: str, *, level: float
+    context: ReportingContext, expression: str, *, level: float,
+    projection: CovarianceProjection | None = None,
 ) -> CombinationResult:
     """Affine combination with full c'Vc and ordinary normal/t inference."""
     target = affine(expression, context.names)
-    value = math.fsum(
-        weight * beta for weight, beta in zip(target.weights, context.beta, strict=True)
-    )
-    numeric = scalar_estimate(
-        context, value + target.constant, target.weights, level=level
-    )
+    remainder = 0.0
+    if context.exact_beta:
+        total = context.affine_total(target.weights, target.constant)
+        estimate = rounded_coordinate(total)
+        if math.isfinite(estimate):
+            remainder = float(total - Fraction(estimate))
+    else:
+        value = math.fsum(
+            weight * beta for weight, beta in zip(target.weights, context.beta, strict=True)
+        )
+        estimate = value + target.constant
+    numeric = scalar_estimate(context, estimate, target.weights, level=level,
+                              remainder=remainder, projection=projection)
     return CombinationResult(context, numeric, expression, "lincom", level)
 
 
 def nonlinear_result(
-    context: ReportingContext, expression: str, *, level: float
+    context: ReportingContext, expression: str, *, level: float,
+    projection: CovarianceProjection | None = None,
 ) -> CombinationResult:
     """Smooth scalar value and analytic full gradient at reported beta."""
-    target = nonlinear(expression, context.names, context.beta)
-    numeric = scalar_estimate(context, target.value, target.gradient, level=level)
+    target = nonlinear(
+        expression, context.names, context.beta, exact=context.exact_beta, radius=context.beta_radius,
+    )
+    numeric = scalar_estimate(context, target.value, target.gradient, level=level,
+                              remainder=target.remainder, projection=projection)
     return CombinationResult(context, numeric, expression, "nlcom", level)
 
 
 def restriction_result(
-    context: ReportingContext, r: object, q: object
+    context: ReportingContext, r: object, q: object, *, projection: CovarianceProjection | None = None,
 ) -> RestrictionResult:
     """Explicit joint restrictions on the active reported coefficient basis.
 
@@ -226,14 +239,16 @@ def restriction_result(
     """
     rows, rhs = restrictions(context, r, q)
     return RestrictionResult(
-        context, joint_estimate(context, rows, rhs), rows, rhs, "wald"
+        context, joint_estimate(context, rows, rhs, projection=projection), rows, rhs, "wald"
     )
 
 
-def equality_result(context: ReportingContext, expression: str) -> RestrictionResult:
+def equality_result(
+    context: ReportingContext, expression: str, *, projection: CovarianceProjection | None = None,
+) -> RestrictionResult:
     """One affine equality, including its nonzero constant when supplied."""
     target = equality(expression, context.names)
     rows, rhs = restrictions(context, (target.weights,), (-target.constant,))
     return RestrictionResult(
-        context, joint_estimate(context, rows, rhs), rows, rhs, expression
+        context, joint_estimate(context, rows, rhs, projection=projection), rows, rhs, expression
     )

@@ -31,6 +31,7 @@ from powermean.solve.absorbed_loss import (
     SearchView,
     trial_rows,
 )
+from powermean.solve.accepted_forcing import AcceptedForcing
 from powermean.solve.line_search import AbsoluteSum, line_search
 from powermean.solve.newton_convex import LinearLoss, Solver
 from powermean.solve.newton_trace import AcceptedState, NativeReason, Tally
@@ -114,6 +115,7 @@ class ReducedEvaluator(ProfiledEvaluator):
         self.outer_step: FloatArray | None = None
         self.full_step: Direction | None = None
         self.trial_derivative: float | None = None
+        self._forcing = AcceptedForcing()
 
     @property
     def factorized(self) -> bool:
@@ -171,12 +173,19 @@ class ReducedEvaluator(ProfiledEvaluator):
     def row_direction(self, rows: OriginRows) -> None:
         """One full-current RHS; fresh original-level linear residual and tangent."""
         space = self.space
+        self.slope_pending = None
+        self.slope_cold_origin = None
+        forcing = self._forcing.issue(self._accepted(), rows.gradient)
         backend = self.problem.__dict__["_reduced_execution"]
-        solved, change, _ = backend.joint_step(
+        solved, change, prepared = backend.joint_step(
             rows.curvature,
             rows.right,
             tolerance=self.tolerance,
             ppml=self._arithmetic_mean,
+            max_sweeps=self.context.controls.absorb_max_sweeps,
+            acceleration=self.context.controls.absorb_acceleration,
+            forcing=forcing,
+            seed=self.slope_seed,
         )
         k = self.problem.n_slopes
         # Same-q row reuse, not a cached numerical verdict. Expected curvature
@@ -205,6 +214,10 @@ class ReducedEvaluator(ProfiledEvaluator):
         )
         view = self._view()
         view.gradient = rows.gradient
+        if backend.last_absorbed_state is not None:
+            self.slope_pending = (self._accepted(), backend.last_absorbed_state)
+        elif not (prepared.weights > 0).all():
+            self.slope_cold_origin = self._accepted()
 
     def completed(self, solver: Solver) -> NativeReason | None:
         """Hand the shared line search the retained step and full derivative."""
@@ -225,7 +238,7 @@ class ReducedEvaluator(ProfiledEvaluator):
 
     def _conditional(self, values: FloatArray, role: ProfileRole) -> ConditionalPoint:
         """Log the actual one-block solve before its checked reconstruction."""
-        limits = (self.controls.profile_tol, self.controls.profile_max_sweeps)
+        limits = (self.controls.profile_tol, self._sweeps(role))
         site = (self.attempt, self.steps, role, *limits)
         try:
             solved = self.space.solve(
@@ -262,6 +275,7 @@ class ReducedEvaluator(ProfiledEvaluator):
                 block=self.space.block,
             )
         )
+        self._bounded(role, found.status, limits[1])
         return self.space.reconstruct(solved)
 
     def _trial(
@@ -279,6 +293,8 @@ class ReducedEvaluator(ProfiledEvaluator):
     def end(self, coef: FloatArray | None) -> None:
         """Commit the actual conditional trial, or restore the accepted warm state."""
         held, self.held = self.held, []
+        slopes, self.slope_pending = self.slope_pending, None
+        cold_origin, self.slope_cold_origin = self.slope_cold_origin, None
         accepted = self._accepted()
         if coef is None:
             self.warm = accepted.state
@@ -293,6 +309,10 @@ class ReducedEvaluator(ProfiledEvaluator):
             raise ValueError("the accepted reduced trial was not evaluated")
         self.previous, self.accepted = accepted, found[-1]
         self.warm = self.accepted.state
+        if slopes is not None and slopes[0] is accepted:
+            self.slope_seed = slopes[1]
+        elif cold_origin is accepted:
+            self.slope_seed = None
 
     def search(
         self,

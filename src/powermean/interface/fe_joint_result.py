@@ -239,6 +239,7 @@ class AbsorbedResultBackend:
         self.root_options = state.root_options
         self.max_dense_bytes = state.max_dense_bytes
         self._bias = state.bias_correction
+        self._existence, self._sample_analysis = state.existence, state.sample_analysis
         self._announce_defaults = view.announce_defaults
         self.fit_vcov_spec = owned_record(fit_vcov_spec)
         self.requested_start = (
@@ -707,14 +708,22 @@ class AbsorbedResultBackend:
             prediction.check_fitted_groups(
                 data,
                 labels,
-                ((names, block.levels, block.codes) for names, block in zip(
-                    self.parts.fixed_effects, grouping.blocks, strict=True
-                )),
+                (
+                    (names, block.levels, block.codes)
+                    for names, block in zip(
+                        self.parts.fixed_effects, grouping.blocks, strict=True
+                    )
+                ),
             )
             beta = pd.Series(self.retained_result.coef(), index=self._names())
             q = prediction.counterfactual_index(
-                prediction.replayed_matrix(self.design, data), self.design.columns, beta,
-                sample.data.design[rows], sample.data.column_names, q=q, omega=omega,
+                prediction.replayed_matrix(self.design, data),
+                self.design.columns,
+                beta,
+                sample.data.design[rows],
+                sample.data.column_names,
+                q=q,
+                omega=omega,
             )
         if kind == "residual":
             series = prediction.residual_series(
@@ -899,6 +908,7 @@ class AbsorbedResultBackend:
                 None if initializer.variance is None else initializer.variance.tau
             ),
             "initializer_certified": initializer.certified,
+            "initializer_converged": initializer.converged,
             "initializer_status": initializer.status,
             "initializer_gap": initializer.gap,
             "merit_metric": root.root_options.merit_metric,
@@ -910,6 +920,7 @@ class AbsorbedResultBackend:
             "evaluations": root.evaluations,
             "root_iterations": root.root_iterations,
             "root_evaluations": root.root_evaluations,
+            "root_route": root.route,
         }
 
     def _build_provenance(self) -> Provenance:
@@ -942,6 +953,8 @@ class AbsorbedResultBackend:
         }
         if self._bias is not None:
             opts_dict["bias_correction"] = self._bias.to_dict()
+        if self._sample_analysis is not None:  # R61, R68: what ran before the solve
+            opts_dict["sample_analysis"] = self._sample_analysis
         if self.operation is not None and self.root_options is not None:
             opts_dict["operation"] = self.operation
             opts_dict["root_options"] = self.root_options.to_dict()
@@ -1071,6 +1084,7 @@ class AbsorbedResultBackend:
             covariance=cov_dict,
             references=citations.references(self.estimator),
             requested_start=req_start,
+            existence=None if self._existence is None else _frozen(self._existence),
             failure=None
             if self.certified
             else _frozen(

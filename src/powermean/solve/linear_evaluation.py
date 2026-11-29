@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from numpy.typing import ArrayLike
 
+from powermean.model.log_affine import LogDisplacement
 from powermean.model.rows import _immutable
 from powermean.model.variance import FloatArray, _finite_array, _finite_result
 from powermean.solve.linear import _offset, _response_and_design, _weights
@@ -140,6 +141,7 @@ class LinearProblem:
     active_design: FloatArray = field(repr=False)
     active_offset: FloatArray = field(repr=False)
     active_weights: FloatArray = field(repr=False)
+    _chart: LogDisplacement | None = field(repr=False)
 
     def __init__(
         self,
@@ -148,7 +150,9 @@ class LinearProblem:
         *,
         offset: ArrayLike | None = None,
         weights: ArrayLike | None = None,
+        _chart: LogDisplacement | None = None,
     ) -> None:
+        object.__setattr__(self, "_chart", _chart)
         values, matrix = _response_and_design(response, design)
         rows = int(values.size)
         given = {
@@ -184,6 +188,9 @@ class LinearProblem:
         Raises ``FloatingPointError`` where it is not representable.
         """
         coefficients = self._coefficients(b)
+        if self._chart is not None:
+            residual = self._chart.residual(coefficients)[self.units.identifiers]
+            return _immutable(_finite_result(residual, "linear residual"))
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             target: FloatArray = self.active_response - self.active_offset
             residual: FloatArray = target - self.active_design @ coefficients

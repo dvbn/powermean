@@ -71,6 +71,7 @@ import sys
 import warnings
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, replace
+from math import sumprod
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Unpack, cast
 
@@ -82,7 +83,7 @@ from powermean._prepare.owned import _owned_index
 from powermean.data import retained as _retained_rows
 from powermean.data.accounting import counts_of
 from powermean.data.collinearity import PIVOT_TOL, _within_levels, relative_pivots
-from powermean.data.collinearity_numeric import reversible
+from powermean.data.collinearity_numeric import EPSILON, reversible
 from powermean.data.collinearity_records import ABSORBED, COLLINEAR
 from powermean.data.fingerprint import sample_fingerprint
 from powermean.data.inference_conventions import ConventionValues
@@ -237,17 +238,21 @@ def _eligible(problem: Any, spec: Any) -> str | None:
     if controls is None or controls.absorbed_options is None:
         return "controls"
     # The linear solve reads these three controls; within's fixed settings do not
-    # implement them. The exact dispatch also resolves an explicit compiled basis
-    # before solving. Compare resolved values: flat, nested and typed requests with
+    # implement them. Compare resolved values: flat, nested and typed requests with
     # equivalent defaults have the same semantics and recorded provenance.
     for name in (
         "absorb_tol_final",
         "absorb_max_sweeps",
         "absorb_acceleration",
-        "basis_backend",
     ):
         if getattr(controls.absorbed_options, name) != getattr(AbsorbedOptions, name):
             return f"non-default {name}"
+    # The exact dispatch resolves an explicit compiled basis before solving; this
+    # route builds no basis, so the default ('auto') and 'python' keep it.
+    if controls.absorbed_options.basis_backend == "cpp":
+        return "non-default basis_backend"
+    if controls.keep_singletons:
+        return "keep_singletons"
     if controls.sample_request is not None:
         default = SampleRequest.default(
             0.0, None, problem.positive_only, default_diagnostic()
@@ -810,7 +815,13 @@ def _light_core(problem: Any) -> tuple[LightCore, dict[str, Any]]:
     )
     columns.flags.writeable = False
     wx = np.ascontiguousarray(w_general[:, kept])
-    beta = np.linalg.lstsq(wx, wt, rcond=None)[0]
+    if len(kept) == 1 and scales[kept[0]] < EPSILON:
+        # A rounding unit in the working slope can exceed one unit after
+        # reporting. Contract the single within column before undoing the scale.
+        norm = within_norms[kept[0]]
+        beta = np.array([sumprod(wx[:, 0].tolist(), wt.tolist()) / (norm * norm)])
+    else:
+        beta = np.linalg.lstsq(wx, wt, rcond=None)[0]
     residual = wt - wx @ beta
     rows, _ = within_influence(wx, np.ones(count), residual)
     # Undo only unit-norm normalization here.  Covariance diagnostics and HC read

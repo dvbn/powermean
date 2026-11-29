@@ -24,6 +24,21 @@ per-column symmetric conjugate gradient of :mod:`powermean.fe.absorb_acceleratio
 Columns that pass are held fixed while the others continue; every returned column is
 checked at the returned candidate.
 
+A direct correction (PM-023).  With exactly two blocks, at least
+:data:`~powermean.fe.absorb_direct.MIN_ROWS` rows and acceleration, the accelerated
+realization is :func:`~powermean.fe.absorb_direct.probed_gradient`: the same
+recurrence, which after a short probe of operators that has not finished is offered
+one direct sparse solve of the two-block weighted normal equations, declined before it
+is factored when its ordered envelope is too large, and released before the call
+continues or returns.  Its candidates are
+formed and checked by the same fresh check (and caller's requirement, if any), under
+the same budget; a call that finishes within the probe, or whose system is declined,
+is the accelerated realization bit for bit, and a call whose correction does not
+pass continues the same recurrence (the same candidates, counts and status).  The
+correction's work is recorded apart (``optional_sweeps``, ``optional_visits``,
+``optional_passes``) and is not charged against ``max_sweeps``, which counts the
+realization's own sweeps.
+
 Stopping (contract C).  Success requires a completed range-valid evaluation of all
 block means at the same candidate with the current weights, and a maximum absolute
 weighted group mean over every block, level and column at most the requested
@@ -90,6 +105,7 @@ from powermean.fe.absorb_acceleration import (
     CONVERGED,
     RANGE,
     STATUSES,
+    OptionalWorkspace,
     Outcome,
     Point,
     Requirement,
@@ -102,6 +118,8 @@ from powermean.fe.absorb_acceleration import (
     require_requirement,
     satisfied,
 )
+from powermean.fe.absorb_direct import eligible as direct_eligible
+from powermean.fe.absorb_direct import probed_gradient
 from powermean.fe.absorb_numeric import (
     Attempted,
     Coefficients,
@@ -221,6 +239,16 @@ class AbsorptionResult:
         fresh checks.
     acceleration : bool
         The realization requested.
+    optional_sweeps, optional_visits, optional_passes : int
+        The work of an optional direct correction offered beside the realization
+        (row reads, block visits, fresh-check evaluations), recorded apart from the
+        budgeted work above; zero when none was offered.
+    optional_workspace : OptionalWorkspace or None
+        That correction's workspace record
+        (:class:`~powermean.fe.absorb_acceleration.OptionalWorkspace`): the request
+        estimate, the factor's logical bytes (native capacity unavailable), the CSC
+        export and a selected-buffer subtotal of the correction's scratch; ``None``
+        when none was offered.
     """
 
     residual: FloatArray
@@ -235,6 +263,10 @@ class AbsorptionResult:
     operators: int
     diagnostic_passes: int
     acceleration: bool
+    optional_sweeps: int = 0
+    optional_visits: int = 0
+    optional_passes: int = 0
+    optional_workspace: OptionalWorkspace | None = None
 
     def __post_init__(self) -> None:
         """Check the status and own the arrays."""
@@ -431,6 +463,10 @@ def _result(
         operators=outcome.work.operators,
         diagnostic_passes=outcome.work.diagnostic_passes,
         acceleration=acceleration,
+        optional_sweeps=outcome.work.optional_sweeps,
+        optional_visits=outcome.work.optional_visits,
+        optional_passes=outcome.work.optional_passes,
+        optional_workspace=outcome.work.optional_workspace,
     )
 
 
@@ -444,6 +480,7 @@ def absorb(
     acceleration: bool,
     state: AbsorptionState | None = None,
     requirement: Requirement | None = None,
+    _allow_direct: bool = True,
 ) -> AbsorptionResult:
     """Absorb the blocks of ``prepared`` from every column of ``values``.
 
@@ -471,6 +508,9 @@ def absorb(
         The caller's requirement of a single-column candidate within the tolerance,
         given owned read-only copies of its block coefficients (module docstring); none
         by default.
+
+    _allow_direct : bool, optional
+        Whether this private call can try the two-block factor after its CG probe.
 
     Returns
     -------
@@ -504,7 +544,24 @@ def absorb(
     )
     # Only original loops receive the private local input lifetime. Changed hooks
     # keep their original argument lists and all numerical/requirement behavior.
-    if accelerated and prepared.n_blocks > 1:
+    if (
+        _allow_direct
+        and accelerated
+        and conjugate_gradient is _INPUT_CG
+        and direct_eligible(prepared)
+    ):
+        # PM-023: the original recurrence, offered one direct two-block correction
+        # after its probe; the candidate is decided by the same fresh check.
+        outcome = probed_gradient(
+            y,
+            prepared,
+            coefficients,
+            tolerance=tol,
+            max_sweeps=budget,
+            requirement=required,
+            _inputs=inputs,
+        )
+    elif accelerated and prepared.n_blocks > 1:
         outcome = (
             conjugate_gradient(
                 y,

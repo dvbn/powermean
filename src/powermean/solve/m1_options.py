@@ -69,7 +69,7 @@ from powermean.solve.options import (
 )
 
 Organization = Literal["profiled", "index"]
-BasisBackend = Literal["python", "cpp"]
+BasisBackend = Literal["auto", "python", "cpp"]
 # The field ``valid`` of a refused Boolean, as the interface words it.
 BOOLEANS = "True or False"
 
@@ -185,9 +185,18 @@ class AbsorbedOptions:
         Tolerance of the effect equations of a profile; a positive finite real.
     profile_max_sweeps : int, default 20000
         Budget of sweeps of one profile; a positive integer.
-    basis_backend : {'python', 'cpp'}, default 'python'
-        Exact FE basis implementation. Explicit cpp requires the built accelerator;
-        representation declines use Python exact arithmetic and are recorded.
+    basis_backend : {'auto', 'python', 'cpp'}, default 'auto'
+        Exact FE basis implementation.  'auto' runs the compiled kernel when the
+        accelerator is installed (built with ``POWERMEAN_BUILD_BASIS``) and the Python
+        kernel otherwise; 'python' always runs the Python kernel; explicit 'cpp'
+        requires the built accelerator.  The two kernels give the same exact basis
+        and run the same reduction without a work budget; a decline of the compiled
+        kernel (representation, allocation) runs the Python kernel exactly as
+        'python' does, and an explicit 'cpp' records it.  Release wheels include the
+        accelerator; a build from source without
+        ``-Ccmake.define.POWERMEAN_BUILD_BASIS=ON`` does not, and an accelerator
+        built for another interface (from older sources) is not used: 'auto' then
+        runs the Python kernel, with identical results, and 'cpp' is refused.
     """
 
     absorbed: Organization
@@ -197,7 +206,7 @@ class AbsorbedOptions:
     absorb_acceleration: bool = True
     profile_tol: float = 2e-11
     profile_max_sweeps: int = 20000
-    basis_backend: BasisBackend = "python"
+    basis_backend: BasisBackend = "auto"
 
     def __post_init__(self) -> None:
         """Validate every option, in the order of the fields, and store it resolved."""

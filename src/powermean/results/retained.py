@@ -85,6 +85,7 @@ from powermean.inference.contributions import Influence
 from powermean.inference.convention import Kind
 from powermean.inference.hc import LinearSolve
 from powermean.inference.ssc import AppliedConvention, ReferenceDistribution
+from powermean.model.log_affine import LogDisplacement
 from powermean.model.variance import FloatArray
 from powermean.solve.certificate import Certificate, Level
 from powermean.solve.iols.candidate import IolsCandidate
@@ -92,6 +93,7 @@ from powermean.solve.iols.normalization import IolsScaleFailure
 from powermean.solve.joint_root_records import JointRootCandidate
 from powermean.solve.linear import LinearCandidate
 from powermean.solve.linear_certificate import LinearCertificate
+from powermean.model.represented_point import RepresentedPoint
 from powermean.solve.newton_trace import NativeReason, NewtonCandidate
 from powermean.solve.no_point import StartFailure
 from powermean.solve.status import Status
@@ -269,6 +271,7 @@ class CovarianceRecord:
             )
         return record
 
+
     def _named(self, applied: AppliedConvention) -> dict[str, object]:
         """The applied convention's records, as plain data.
 
@@ -304,6 +307,17 @@ class CovarianceRecord:
 FitStatus = (
     Status | Literal["not_identified", "separation_unresolved", "recession_unresolved"]
 )
+
+
+@dataclass(frozen=True, slots=True)
+class LinearDisplacementOrigin:
+    """Initial coefficient-sized diagnostics retained across a log-OLS refinement."""
+
+    gamma: tuple[float, ...]
+    strict: tuple[str, ...]
+    secondary: tuple[str, ...]
+    corrections: tuple[float, ...]
+    standard_errors: tuple[float, ...]
 
 
 @dataclass(frozen=True, eq=False)
@@ -351,8 +365,14 @@ class RetainedFit:
     requested_start: FloatArray | None = None
     offset_design: Design | None = None
     linear_solve: LinearSolve | None = None
+    linear_offset_resolved: bool = False
+    linear_chart: LogDisplacement | None = None
+    linear_origin: LinearDisplacementOrigin | None = None
     sample_failure: RetainedSupportResult | RetainedGammaResult | None = None
     exhausted: RowLedger | None = None
+    # R61, R80: the pre-solve analysis that ran on the route without fixed effects
+    # ("light", "light_flagged" or "exact"); ``None`` on the linear route.
+    sample_analysis: str | None = None
 
     @property
     def level(self) -> Level | None:
@@ -361,8 +381,14 @@ class RetainedFit:
 
     @property
     def certified(self) -> bool:
-        """Whether an authentic certificate accepts the point at either level."""
+        """Whether an authentic certificate verifies the point."""
         return self.certificate is not None and self.certificate.accepted
+
+    @property
+    def represented_point(self) -> RepresentedPoint | None:
+        """Compensated coordinates of the retained ordinary convex attempt."""
+        candidate = self.candidate
+        return candidate.state.represented_point if isinstance(candidate, NewtonCandidate) else None
 
     @property
     def names(self) -> tuple[str, ...]:

@@ -206,12 +206,13 @@ def model_frame(formula: str, data: pd.DataFrame) -> ModelFrame:
     # Formulaic's own parts inside the first part give no single fitted spec.
     if not isinstance(spec, formulaic.ModelSpec):
         raise malformed(formula)
-    outcome = working[parts.outcome].copy(deep=True)
+    outcome = data[parts.outcome].copy(deep=True)
+    outcome.index = working.index
     return ModelFrame(
         parts=parts,
         outcome=outcome,
         outcome_invalid=validity.frozen(validity.values_invalid(outcome)),
-        design=_design(spec, regressors, working, data.index),
+        design=_design(spec, regressors, working, data),
     )
 
 
@@ -277,7 +278,7 @@ def replay_design(design: Design, data: pd.DataFrame) -> Design:
     working = _working_frame(data)
     with np.errstate(divide="ignore", invalid="ignore"):
         matrix = materialization.materialize_spec(design.spec, working)
-    return _design(design.spec, matrix, working, data.index)
+    return _design(design.spec, matrix, working, data)
 
 
 def _working_frame(data: pd.DataFrame) -> pd.DataFrame:
@@ -327,14 +328,14 @@ def _replay_fitted_design(
         matrix=table,
         labels=data.index.copy(deep=True),
         referenced_invalid=validity.frozen(
-            validity.columns_invalid(working, design.variables)
+            validity.columns_invalid(data, design.variables)
         ),
         evaluated_invalid=validity.frozen(invalid),
     )
 
 
 def _design(
-    spec: Spec, matrix: object, working: pd.DataFrame, labels: pd.Index[Any]
+    spec: Spec, matrix: object, working: pd.DataFrame, data: pd.DataFrame
 ) -> Design:
     """The record of the model matrix that ``spec`` evaluated on ``working``."""
     table = cast("pd.DataFrame", matrix).copy(deep=True)
@@ -342,8 +343,9 @@ def _design(
     terms = tuple(
         (str(term), columns[place]) for term, place in spec.term_slices.items()
     )
-    variables = names.columns_read(spec, working.columns)
-    referenced = validity.columns_invalid(working, variables)
+    variables = names.columns_read(spec, data.columns)
+    # A transform may write through a view of the owned evaluation frame.
+    referenced = validity.columns_invalid(data, variables)
     with np.errstate(divide="ignore", invalid="ignore"):
         kept = materialization.materialize_spec(spec, working, na_action="drop")
     dropped = validity.unretained(cast("pd.DataFrame", kept).index, len(table))
@@ -352,7 +354,7 @@ def _design(
         spec=spec,
         terms=terms,
         variables=variables,
-        labels=labels.copy(deep=True),
+        labels=data.index.copy(deep=True),
         referenced_invalid=validity.frozen(referenced),
         evaluated_invalid=validity.frozen(validity.design_invalid(table) | dropped),
         formulaic_version=FORMULAIC_VERSION,

@@ -91,6 +91,19 @@ class ResolvedFESolverOptions:
     # Whether the caller's root options state ``merit_metric``: a mapping with that
     # key, or a RootOptions record, which states every field.
     merit_metric_given: bool = False
+    # Owner's rulings R60 and R61: "light" (default) runs Stata's light screens
+    # before the solve and no exact analysis; "exact" runs the exact analyses.
+    sample_analysis: str = "light"
+    # Owner's ruling R70: the public keep_singletons option (default False).
+    keep_singletons: bool = False
+
+
+# Owner's rulings R60, R61 and R68: the public fit option, one switch for every
+# estimator.  "light": the sample closure and Stata's
+# light screens before the solve, the final certificate only; "exact": the exact
+# analyses (separation with its dual proof, the tau = 2 existence programs).
+SAMPLE_ANALYSIS = "sample_analysis"
+SAMPLE_ANALYSES = ("light", "exact")
 
 
 def _unknown(kind: str, key: object, valid: Sequence[str]) -> SpecificationError:
@@ -419,6 +432,8 @@ def resolve_fe_solver_options(
     *,
     cancel: str | Literal[True] | None,
     selected_root: bool = False,
+    sample_analysis: object = "light",
+    keep_singletons: bool = False,
 ) -> ResolvedFESolverOptions:
     """Resolve the FE organization and the numerical control records.
 
@@ -483,4 +498,13 @@ def resolve_fe_solver_options(
         max_dense_bytes,
         isinstance(root, RootOptions)
         or (isinstance(root, Mapping) and "merit_metric" in root),
+        _sample_analysis(sample_analysis),
+        keep_singletons,
     )
+
+
+def _sample_analysis(value: object) -> str:
+    """The sample analysis requested: ``"light"`` (default) or ``"exact"``."""
+    if not isinstance(value, str) or value not in SAMPLE_ANALYSES:
+        raise _invalid(SAMPLE_ANALYSIS, value, messages.format_keys(SAMPLE_ANALYSES))
+    return value

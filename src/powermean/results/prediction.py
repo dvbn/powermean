@@ -123,11 +123,12 @@ def _column(data: pd.DataFrame, name: str) -> pd.Series[Any]:
 
 
 def offset_of(
-    data: pd.DataFrame, *, offset: str | None, exposure: str | None
+    data: pd.DataFrame, *, offset: str | None, exposure: str | None, raw_exposure: bool = False,
 ) -> FloatArray:
     """The raw log-power-mean offset of the rows of ``data``: ``o``, or ``log e``.
 
     Zero without an offset or exposure column; NaN where the column is missing.
+    With raw_exposure, validate and return the scale before taking its logarithm.
     """
     rows = len(data)
     if offset is not None:
@@ -138,13 +139,15 @@ def offset_of(
     present = ~np.isnan(values)
     if np.any(values[present] <= 0):
         raise ValueError(f"exposure {exposure!r} must be strictly positive")
+    if raw_exposure:
+        return values
     logged = np.full(rows, np.nan)
     logged[present] = np.log(values[present])  # formed once; finite for a double > 0
     return logged
 
 
 def expression_offset(
-    design: Design, data: pd.DataFrame, *, exposure: bool
+    design: Design, data: pd.DataFrame, *, exposure: bool, raw_exposure: bool = False,
 ) -> FloatArray:
     """The raw offset of the rows of ``data`` from a replayed expression.
 
@@ -187,6 +190,8 @@ def expression_offset(
     present = ~np.isnan(values)
     if np.any(values[present] <= 0):
         raise ValueError(f"exposure {design.columns[0]!r} must be strictly positive")
+    if raw_exposure:
+        return values
     logged = np.full(values.shape, np.nan)
     # The logarithm once, as for an exposure column; finite for a positive double.
     logged[present] = np.log(values[present])
@@ -428,6 +433,11 @@ def residual_series(
     fitted = q if omega == 0 else exp_index(q, boundary=boundary)
     with np.errstate(over="raise", invalid="raise"):
         residual = response - fitted
+    return residual_values(residual, labels, omega)
+
+
+def residual_values(residual: FloatArray, labels: pd.Index[Any], omega: float) -> pd.Series[float]:
+    """Attach the residual scale and retained labels to the evaluated values."""
     series = pd.Series(residual, index=labels.copy(deep=True), name="residual")
     scale = (
         "log outcome" if omega == 0 else "outcome" if omega == 1 else "power outcome"

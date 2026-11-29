@@ -8,7 +8,8 @@ A covariance is formed again from the retained :class:`~powermean.inference.
 contributions.Influence` of the point, the primitive scores ``s_i``, the actual sum
 Jacobian ``-C`` and its map ``A = C^-1``, by the accepted ``"stata"`` convention
 (:mod:`powermean.inference.convention`): the robust estimator with ``N/(N - 1)``, or
-one cluster dimension with ``G/(G - 1)``, the observed bread, the normal reference,
+one cluster dimension with ``G/(G - 1)``, the bread of the request (observed unless
+``"expected"`` is requested), the normal reference,
 frequency weights as replicated rows.  Nothing is solved, the point is unchanged, no
 row is reselected and no factor is applied twice.
 
@@ -52,17 +53,17 @@ formed and retained under that requested name (``design/04``, Section 2.2; decis
 D41), whose codes number the observed pairs of exact values by first appearance; a
 dimension that was not retained is refused as any other name that was not, with no new
 sample, data, array or refit.  The key ``ssc`` of a mapping is unknown (Section 6(e)),
-the key ``adjustment`` and the expected bread of a robust or cluster covariance are
-refused as not available before their milestones (decision D41).  The keywords ``ssc``
-and ``bread`` of a request (Section 6(e)) carry the explicit convention and the bread
-of a named HC method; a post-fit robust or cluster request also accepts the explicit
-convention, taking the fit's when omitted; its bread remains observed.  An omitted
-bread is the observed one (rule B2).  The convention of an omitted ``ssc`` is resolved
+and the key ``adjustment`` is refused as not available before its milestone (decision
+D41).  The keywords ``ssc`` and ``bread`` of a request (Section 6(e)) carry the
+explicit convention and the bread, ``"observed"`` or ``"expected"``, of a named HC
+method, a robust request or a one-way or multiway cluster request; an omitted
+convention is the fit's.  An omitted bread is the observed one (rule B2), except for
+``None``, which keeps the fit's own.  The convention of an omitted ``ssc`` is resolved
 by the inference layer (contract, Section 3.1: the fit's, after the fit).  A request
 matches the record of the fit, which then answers it (rule B10), when it names the
 same covariance: the same kind, the same typed cluster request (dimensions, form and
-``"psd"`` key, as given), and a convention that is the record's own (omitted, or the
-one the fit requested).
+``"psd"`` key, as given), the same bread, and a convention that is the record's own
+(omitted, or the one the fit requested).
 
 A named HC record (:func:`hc_record`, :func:`hc_default`) holds the kernel's covariance
 of ``theta`` with the method's factor applied once, the reported covariance and the
@@ -96,8 +97,8 @@ from powermean.inference.convention import (
     one_way_covariance,
     robust_covariance,
 )
+from powermean.inference.covariance_range import reported_influences
 from powermean.inference.hc import HCCovariance
-from powermean.inference.influence import influence_values
 from powermean.model.order_scale import OrderScale
 from powermean.model.variance import FloatArray
 from powermean.results.retained import Convention, CovarianceRecord
@@ -142,17 +143,21 @@ class Request:
     def matches(self, record: CovarianceRecord) -> bool:
         """Whether ``record`` is the covariance of this request, its own cached record.
 
-        A robust or cluster request matches the record of its kind and typed cluster
-        request: a record of the first milestone under the ``"stata"`` convention,
-        omitted or explicit; a record of the convention engine under its requested
-        convention, or any where the request gives none (it takes the fit's
+        A robust or cluster request matches the record of its kind, typed cluster
+        request and bread: a record of the first milestone under the ``"stata"``
+        convention, omitted or explicit; a record of the convention engine under its
+        requested convention, or any where the request gives none (it takes the fit's
         convention in force, the record's).  A named HC request matches the record of
         its method and bread whose requested convention is its own, or any where the
         request gives none (it takes the fit's convention in force, under which the
         method's factor and reference are the record's).
         """
         if self.method is None:
-            if record.method is not None or record.kind != self.kind:
+            if (
+                record.method is not None
+                or record.kind != self.kind
+                or record.bread != self.bread
+            ):
                 return False
             if _request_key(self) != _record_key(record):
                 return False
@@ -228,7 +233,10 @@ def report(covariance: FloatArray, scale: OrderScale) -> tuple[FloatArray, Float
 
 
 def convention_covariance(
-    influence: Influence, cluster: ClusterCodes | None = None
+    influence: Influence,
+    cluster: ClusterCodes | None = None,
+    *,
+    order: OrderScale | None = None,
 ) -> Covariance:
     """The covariance of the point by the convention, in the solver's coordinates.
 
@@ -247,8 +255,8 @@ def convention_covariance(
         the reported-scale provider of the certificate forms as well.
     """
     if cluster is None:
-        return robust_covariance(influence)
-    return one_way_covariance(influence, cluster)
+        return robust_covariance(influence, order=order)
+    return one_way_covariance(influence, cluster, order=order)
 
 
 def record(
@@ -271,7 +279,11 @@ def record(
         The covariance in both coordinate systems with its factor, counts, rank and
         diagnostics.
     """
-    reported, errors = report(covariance.covariance, scale)
+    if covariance.exact is None:
+        reported, errors = report(covariance.covariance, scale)
+    else:
+        reported = covariance.exact.reported(scale)
+        errors = covariance.exact.standard_errors(scale)
     return CovarianceRecord(
         kind=covariance.kind,
         cluster=cluster,
@@ -375,6 +387,9 @@ def hc_default(
         # (``gate_covariance``); the request's covariance and errors are missing.
         reported = found.covariance
         errors = np.full(reported.shape[0], np.nan)
+    elif found.exact is not None:
+        reported = found.exact.reported(scale)
+        errors = found.exact.standard_errors(scale)
     else:
         reported, errors = report(found.covariance, scale)
     convention = Covariance(
@@ -385,7 +400,7 @@ def hc_default(
         clusters=None,
         estimate=found.estimate,
         reference=found.reference.kind,
-    )
+    ).with_exact(found.exact)
     return convention, hc_record(found, reported, errors, bread)
 
 
@@ -410,18 +425,23 @@ def compute(
         diagnostics.
     """
     name = None if cluster is None else cluster.name
-    return record(convention_covariance(influence, cluster), scale, name)
+    return record(convention_covariance(influence, cluster, order=scale), scale, name)
 
 
 def influences(influence: Influence, scale: OrderScale) -> FloatArray:
     """The coefficient influences ``A s_i`` on the reported scale, one row per unit.
 
-    The bread map is applied once by :func:`~powermean.inference.influence.
-    influence_values` and the order scale once by its ``influences``: raw scores are
+    The bread is applied once by the influence record and the order scale once
+    by its ``influences``: raw scores are
     never reported as influences, and a negative order reverses the rows' sign.
     """
-    mapped = influence_values(influence.contributions, influence.influence_map)
-    return scale.influences(mapped)
+    mapped = influence.row_values()
+    source = (
+        (influence.contributions, influence.influence_map)
+        if influence._direct_rows is None
+        else None
+    )
+    return reported_influences(mapped, scale, source)
 
 
 # ------------------------------------------------------------------ cluster dimensions
@@ -618,16 +638,9 @@ def _named(spec: object) -> Request:
 def _with_keywords(found: Request, ssc: object, bread: object) -> Request:
     """The request with the explicit ``ssc`` and ``bread`` of its call, if given.
 
-    A named HC method takes any value of their domains (contract, Section 6(e)); a
-    robust or cluster request also takes any convention, with observed bread.
+    Every ordinary covariance request, ``"robust"``, one-way or multiway ``"cluster"``
+    and a named HC method, accepts any validated ``ssc`` and ``bread`` value.
     """
-    if found.method is None:
-        if given(bread) and explicit_bread(bread) != "observed":
-            raise SpecificationError(
-                "specification.unimplemented",
-                {"feature": f"bread={bread!r}"},
-            )
-        return replace(found, ssc=explicit_ssc(ssc) if given(ssc) else found.ssc)
     if given(ssc):
         found = replace(found, ssc=explicit_ssc(ssc))
     if given(bread):
@@ -670,8 +683,7 @@ def request(
         is not one of a cluster request (``specification.unknown_option``), a form or
         a ``"psd"`` treatment outside its domain (``specification.invalid_value``),
         ``"psd"`` outside a signed multiway request (``specification.conflicting``),
-        the key ``"adjustment"`` or the expected bread of a robust or cluster
-        covariance, which arrive at a later milestone
+        the key ``"adjustment"``, which arrives at a later milestone
         (``specification.unimplemented``), or an explicit convention or bread outside
         its domain (``specification.invalid_value``).
     """

@@ -255,22 +255,52 @@ def evaluate_rows(
     positive = z > 0
     log_z = np.zeros_like(z)
     log_z[positive] = np.log(z[positive])
-    log_m = q
+    return _log_variance_rows(log_z, q, log_z - q, positive, variance)
+
+
+def original_log_rows(
+    log_z: FloatArray, q: FloatArray, difference: FloatArray,
+    variance: PowerVariance | NB2Variance,
+) -> RowEvaluation:
+    """Evaluate positive stored outcomes using their accurately computed log gaps."""
+    if variance == PowerVariance(1.0) or variance == NB2Variance(0.0):
+        return _poisson_log_rows(log_z, q, difference=difference)
+    return _log_variance_rows(
+        log_z, q, difference, np.ones(q.shape, dtype=bool), variance, precise=True,
+    )
+
+
+def _log_variance_rows(
+    log_z: FloatArray, log_m: FloatArray, d: FloatArray, positive: np.ndarray,
+    variance: PowerVariance | NB2Variance, *, precise: bool = False,
+) -> RowEvaluation:
+    """Evaluate the score and curvatures on the supplied transformed log gaps."""
     log_zw = log_z.copy()
     log_zw[~positive] = -np.inf
     components = _log_components(log_m, log_zw, variance)
     log_b, log_a, log_u, sign_u, log_v, sign_v = components
     fisher = _exp(log_b)
-    difference = log_z - q
-    score = np.zeros_like(z)
-    d = difference
     small = positive & (np.abs(d) <= 0.5)
-    nonzero = small & (difference != 0)
+    direct = None
+    if precise:
+        # Where the working scale is normal, retain the ratio in the
+        # expm1 and use the same scale for the first two derivatives.
+        direct = small & (fisher >= np.finfo(float).tiny)
+        if direct.all():
+            with np.errstate(under="ignore"):
+                score = fisher * np.expm1(d)
+            return _row_evaluation(score, fisher + np.exp(log_u)*score, fisher, log_m)
+    score = np.zeros_like(d)
+    nonzero = small & (d != 0)
+    if direct is not None:
+        nonzero &= ~direct
+        with np.errstate(under="ignore"):
+            score[direct] = fisher[direct] * np.expm1(d[direct])
     # expm1(d)/omega at omega = 1: (log(z) - q) * exprel(d), accurate near the root.
     dd = d[nonzero]
     relative = np.expm1(dd) / dd
-    score[nonzero] = np.sign(difference[nonzero]) * _exp(
-        log_b[nonzero] + np.log(np.abs(difference[nonzero])) + np.log(relative)
+    score[nonzero] = np.sign(dd) * _exp(
+        log_b[nonzero] + np.log(np.abs(dd)) + np.log(relative)
     )
     above = positive & ~small & (d > 0)
     below = positive & ~small & (d < 0)
@@ -279,19 +309,33 @@ def evaluate_rows(
         score[below] = -_exp(log_b[below] + np.log(-np.expm1(d[below])))
         score[~positive] = -_exp(log_b[~positive])
     curvature = _signed_sum(log_a + log_u, sign_u, log_b + log_v, sign_v)
+    if direct is not None:
+        share = np.broadcast_to(np.exp(log_u), d.shape)
+        curvature[direct] = fisher[direct] + share[direct]*score[direct]
     return _row_evaluation(score, curvature, fisher, log_m)
 
 
-def _poisson_log_rows(log_z: FloatArray, q: FloatArray) -> RowEvaluation:
+def _poisson_log_rows(
+    log_z: FloatArray, q: FloatArray, *, difference: FloatArray | None = None
+) -> RowEvaluation:
     """Evaluate the PPML row branches on finite indices and checked log outcomes.
 
     For a large difference, the score magnitude is exp(max(log z, q) +
     log(-expm1(-abs(d)))). Close to the root, retain the original
     exp(q + log(abs(d)) + log(expm1(d) / d)) evaluation order.
+    If the caller supplies an accurate gap, multiply by the same normal mean
+    used by the Hessian to avoid another logarithmic round trip.
     """
     mean = _exp(q)
-    d = log_z - q
+    d = log_z - q if difference is None else difference
     magnitude = np.abs(d)
+    direct = None
+    if difference is not None:
+        direct = (mean >= np.finfo(float).tiny) & (magnitude <= 0.5)
+        if direct.all():
+            with np.errstate(under="ignore"):
+                score = mean * np.expm1(d)
+            return _row_evaluation(score, mean, mean, q)
     close = (magnitude <= 0.5) & (d != 0)
     with np.errstate(under="ignore", divide="ignore"):
         scale = np.where(close, q + np.log(magnitude), np.maximum(log_z, q))
@@ -299,6 +343,8 @@ def _poisson_log_rows(log_z: FloatArray, q: FloatArray) -> RowEvaluation:
         tail /= np.where(close, d, -1.0)
         np.log(tail, out=tail)
         score = np.copysign(_exp(scale + tail), d)
+        if direct is not None:
+            score[direct] = mean[direct] * np.expm1(d[direct])
     score[d == 0] = 0.0
     zero = np.isneginf(log_z)
     score[zero] = -mean[zero]
@@ -449,11 +495,15 @@ def _exp_tail(q: FloatArray) -> FloatArray:
     rounds up to ``2^-1074``, and one below ``2^-1075``, half the smallest subnormal,
     rounds to zero, a genuine final underflow.
     """
+    return 0.5 * q * q * _exp_tail_factor(q)
+
+
+def _exp_tail_factor(q: FloatArray) -> FloatArray:
+    """The factor multiplying q squared over two in the exponential tail."""
     nested = np.ones_like(q)
     for k in range(EXP_TAIL_TERMS, 2, -1):
         nested = 1.0 - q / k * nested
-    tail: FloatArray = 0.5 * q * q * nested
-    return tail
+    return nested
 
 
 def _nb2_pieces(

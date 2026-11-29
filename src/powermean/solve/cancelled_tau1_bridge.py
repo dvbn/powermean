@@ -48,6 +48,7 @@ from powermean.solve.profiled_trigger import Admission, Trigger
 from powermean.systems.admitted import CapturedFit
 
 if TYPE_CHECKING:
+    from powermean.solve.cancelled_certificate import CertifiedCancelledPoint
     from powermean.solve.newton_absorbed import IndexCandidate
     from powermean.solve.newton_profiled import ProfiledCandidate
 
@@ -79,6 +80,7 @@ class _Tau1Context:
     start: FloatArray | None = None
     history: list[CancelledCertificate] = field(default_factory=list)
     candidate: IndexCandidate | ProfiledCandidate | None = None
+    last_certified: CertifiedCancelledPoint | None = None
 
 
 def _build_effect_columns(

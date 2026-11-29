@@ -17,7 +17,7 @@ import numpy as np
 
 from powermean.errors import SpecificationError
 from powermean.fe.absorb_numeric import checked_product
-from powermean.fe.certificate_basis import SupportCheck
+from powermean.fe.certificate_basis import CertificateBasis, SupportCheck
 from powermean.model.order_scale import OrderScale
 from powermean.model.rows import evaluate_rows
 from powermean.model.variance import FloatArray, NB2Variance, PowerVariance
@@ -107,6 +107,25 @@ class RetainedRowsSnapshot:
         if self._influence_discarded:
             return self
         return replace(self, _influence_discarded=True)
+
+    def _expected_curvature(self) -> FloatArray:
+        """Compute the raw Fisher weights at these retained rows and index."""
+        if self._influence_discarded:
+            raise SpecificationError(
+                "specification.influence_discarded",
+                {"request": "expected_information"},
+            )
+        if self.variance is None:
+            return owned_array(self._weights)
+        evaluated = evaluate_rows(self._response, self._q, variance=self.variance)
+        expected = checked_product(
+            self._weights, evaluated.fisher_curvature, "expected curvature"
+        )
+        if not np.isfinite(expected).all() or (expected < 0).any():
+            raise FloatingPointError(
+                "the expected curvature is negative or not representable"
+            )
+        return owned_array(expected)
 
 
 def snapshot_rows(
@@ -281,30 +300,21 @@ class ExpectedInformationInputs:
 
     def expected_curvature(self) -> FloatArray:
         """Compute raw expected (Fisher) curvature ``a * c_expected`` on demand."""
-        if self.rows._influence_discarded:
-            raise SpecificationError(
-                "specification.influence_discarded",
-                {"request": "expected_information"},
-            )
-        w = self.rows._weights
-        if self.rows.variance is None:
-            return owned_array(w)
-        eval_res = evaluate_rows(
-            self.rows._response, self.rows._q, variance=self.rows.variance
-        )
-        expected = checked_product(w, eval_res.fisher_curvature, "expected curvature")
-        if not np.isfinite(expected).all() or (expected < 0).any():
-            raise FloatingPointError(
-                "the expected curvature is negative or not representable"
-            )
-        return owned_array(expected)
+        return self.rows._expected_curvature()
 
     def expected_hessian(self) -> SparseMatrix:
         """Assemble the expected joint Hessian ``M' diag(C_expected) M`` on demand."""
-        exp_c = self.expected_curvature()
-        return _owned_sparse_matrix(
-            assemble_hessian(self._design, exp_c, self.basis.basis)
-        )
+        _, _, matrix = self._assembly()
+        return _owned_sparse_matrix(matrix)
+
+    def _assembly(
+        self, *, curvature: FloatArray | None = None
+    ) -> tuple[CertificateBasis, FloatArray, SparseMatrix]:
+        """Produce the basis, staged curvature and canonical CSC for one calculation."""
+        if curvature is None:
+            curvature = self.expected_curvature()
+        basis = self.basis.basis
+        return basis, curvature, assemble_hessian(self._design, curvature, basis)
 
 
 def reconstruct_expected_information(

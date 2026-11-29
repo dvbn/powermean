@@ -143,11 +143,18 @@ from powermean.data.inference_requests import (
     Multiway,
     PairAdjustment,
 )
+from powermean.data.raw import Column
 from powermean.data.request_values import OMITTED, Omitted, choice, given
 from powermean.data.retained import OrderSample
 from powermean.errors import CovarianceWarning, SpecificationError
 from powermean.fe.admission_records import AdmissionWork
-from powermean.inference.absorbed_constant import ConstantRow, constant_influence
+from powermean.fe.groups import Block, Grouping
+from powermean.inference.absorbed_constant import (
+    ConstantRow,
+    _expected_slope_map_and_constant,
+    _expected_within_rows,
+    constant_influence,
+)
 from powermean.inference.absorbed_details import InferenceDetails, typed_details
 from powermean.inference.absorbed_linear import (
     exact_coordinates,
@@ -162,10 +169,21 @@ from powermean.inference.absorbed_rank import (
     absorbed_count,
     exact_absorbed,
 )
-from powermean.inference.bread import BREADS, Bread, same_point_influence
-from powermean.inference.contributions import Influence, statistical_count
+from powermean.inference.bread import (
+    BREADS,
+    Bread,
+    bread_influence,
+    same_point_influence,
+)
+from powermean.inference.contributions import (
+    Influence,
+    mapped_rows,
+    statistical_count,
+)
 from powermean.inference.convention import ClusterCodes, Covariance, _active_codes
-from powermean.inference.influence import influence_values, moment_influence_map
+from powermean.inference.covariance_range import ScoreMap
+from powermean.inference.dense_action import needs_orthogonal_action, orthogonal_rows
+from powermean.inference.influence import moment_influence_map
 from powermean.inference.multiway import (
     MultiwayCovariance,
     multiway_covariance,
@@ -197,7 +215,10 @@ from powermean.inference.vcov import CovarianceWarning as PortWarning
 from powermean.inference.wz_covariance import retained_covariance_record
 from powermean.inference.wz_operator import PairCovariance
 from powermean.model.order_scale import OrderScale
+from powermean.model.rows import _immutable
 from powermean.model.variance import FloatArray
+from powermean.results.absorbed_geometry_records import _OperationalBasisSnapshot
+from powermean.results.absorbed_owned import _GeometryData
 from powermean.results.absorbed_retained import RetainedAbsorbedEnvelope
 from powermean.results.absorbed_scale_cache import RetainedInitialScaleCache
 from powermean.results.cancelled_inference import retained_cancelled_inference
@@ -207,7 +228,7 @@ from powermean.results.owned import _optional, owned_array
 from powermean.results.retained import CovarianceRecord, RetainedFit
 from powermean.results.saturated import saturated_certificate
 from powermean.solve.absorbed_certificate_scale import CovarianceRequest
-from powermean.systems.joint import SamplingUnits
+from powermean.systems.joint import JointEvaluation, SamplingUnits
 
 IntegerArray = NDArray[np.integer[Any]]
 MeatKind = Literal["robust", "cluster"]
@@ -220,8 +241,11 @@ class FrameRecord:
 
     Attributes
     ----------
-    sequence : {"modern", "legacy"}
-        The native sequence applied.
+    sequence : {"modern", "legacy", "fixest"}
+        The signed-covariance adjustment sequence applied: ``"modern"`` (``reghdfe``
+        full-matrix plus slope-block clipping), ``"legacy"`` (``ppmlhdfe`` full-frame
+        clipping, with private reporting constant on absorbed fits), or ``"fixest"``
+        (``1e-12`` eigenvalue floor on the reported matrix).
     convention : str
         The label of the convention in force that selected it.
     scales : array
@@ -288,6 +312,8 @@ class Reporting:
     constant: ConstantBuilder | None = None
     notes: bool = True
     reference: str = "ppmlhdfe"
+    ordinary: bool = False
+    score_map: ScoreMap | None = None
 
 
 @dataclass(frozen=True)
@@ -706,8 +732,10 @@ def _cache_matches(
     return initial if _applied_cache_matches(request, applied, det) else None
 
 
-def _influence_rows(envelope: RetainedAbsorbedEnvelope, bread: Bread) -> FloatArray:
-    """The slope influence of every final row under ``bread`` (after the guard)."""
+def _influence_rows(
+    envelope: RetainedAbsorbedEnvelope, bread: Bread, *, legacy_constant: bool
+) -> tuple[FloatArray, ConstantBuilder | None]:
+    """The slope rows and, for legacy CGM, a same-point constant builder."""
     if bread == "observed" or _linear_absorbed(envelope):
         # The linear equation has one curvature: both breads are the same matrix.
         found = envelope.observed_influence
@@ -715,20 +743,89 @@ def _influence_rows(envelope: RetainedAbsorbedEnvelope, bread: Bread) -> FloatAr
             raise ValueError(
                 "observed influence rows were not formed for this candidate"
             )
-        return found
-    inputs = envelope.expected_inputs()
-    if inputs is None:
-        raise ValueError(
-            "expected-information inputs were not formed for this candidate"
+        return found, _constant_builder(envelope) if legacy_constant else None
+    compact = RetainedAbsorbedEnvelope._certificate_data(envelope)
+    point = envelope.selected_point
+    inputs = None
+    if (
+        compact is not None
+        and type(compact.basis) is _OperationalBasisSnapshot
+        and type(compact.geometry) is _GeometryData
+        and compact.rows is not None
+        and point is not None
+    ):
+        envelope.require_influence("expected_information")
+        design, row_snapshot = compact.geometry.design, compact.rows
+        snapshot, inner = compact.basis.grouping, point.inner
+        curvature = row_snapshot._expected_curvature()
+        scores = row_snapshot._b
+    else:
+        inputs = envelope.expected_inputs()
+        if inputs is None:
+            raise ValueError(
+                "expected-information inputs were not formed for this candidate"
+            )
+        design, scores = inputs._design, inputs.rows._b
+        snapshot, inner = inputs.basis._grouping, inputs.point.inner
+        curvature = inputs.expected_curvature()
+    try:
+        # Absorption needs positions and integer codes. Reconstruct those
+        # without replaying the retained exact basis or expanding row labels.
+        grouping = Grouping(
+            tuple(
+                Block(
+                    block.name,
+                    block._codes,
+                    block._counts,
+                    Column(np.arange(block.n_levels)),
+                )
+                for block in snapshot.blocks
+            ),
+            snapshot._positions,
         )
-    computed = same_point_influence(
-        inputs.design,
-        inputs.basis.basis,
-        inputs.rows.b,
-        inputs.expected_hessian(),
-        bread="expected",
+        within = _expected_within_rows(
+            design,
+            grouping,
+            scores,
+            curvature,
+            inner,
+            legacy_constant=legacy_constant,
+        )
+    except (ValueError, MemoryError):
+        within = None
+    if within is not None:
+        rows, constant = within
+        if constant is None:
+            return rows, None
+        ready = constant
+        return rows, lambda _: ready
+
+    if inputs is None:
+        inputs = envelope.expected_inputs()
+        assert inputs is not None
+    basis, _, hessian = inputs._assembly(curvature=curvature)
+    if not legacy_constant:
+        computed = same_point_influence(
+            design, basis, scores, hessian, bread="expected"
+        )
+        return computed.influence, None
+
+    columns, constant = _expected_slope_map_and_constant(
+        design, basis, scores, hessian, curvature
     )
-    return computed.influence
+    del inputs
+
+    if constant is not None:
+        # Keep only the influence rows and the constant's record during clustering.
+        del hessian, curvature
+        rows = bread_influence(design, basis, scores, columns)
+        ready = constant
+        return rows, lambda _: ready
+
+    def build(_bread: Bread) -> ConstantRow:
+        return constant_influence(design, basis, scores, hessian, curvature)
+
+    return bread_influence(design, basis, scores, columns), build
 
 
 # ------------------------------------------------------------ no-FE extraction
@@ -861,7 +958,10 @@ def _nofe_cache_matches(
     return default
 
 
-def _nofe_influence_rows(retained: RetainedFit, bread: Bread) -> FloatArray:
+def _nofe_influence_rows(
+    retained: RetainedFit,
+    bread: Bread,
+) -> tuple[FloatArray, ScoreMap | None]:
     """The active influence rows of a certified no-FE fit under ``bread``."""
     influence = retained.influence
     certificate = retained.certificate
@@ -870,10 +970,22 @@ def _nofe_influence_rows(retained: RetainedFit, bread: Bread) -> FloatArray:
     evaluation = certificate.evaluation
     if not np.array_equal(influence.jacobian, -evaluation.bread):
         raise ValueError("the retained influence jacobian is not -evaluation.bread")
-    if bread == "observed":
-        return influence_values(influence.contributions, influence.influence_map)
-    expected_map = moment_influence_map(-evaluation.information)
-    return influence_values(evaluation.contributions, expected_map)
+    if bread == "observed" or type(evaluation) is not JointEvaluation:
+        source = (
+            (influence.contributions, influence.influence_map)
+            if influence._direct_rows is None
+            else None
+        )
+        return influence.covariance_rows(), source
+    jacobian = evaluation.expected_jacobian
+    expected_map = moment_influence_map(jacobian)
+    if needs_orthogonal_action(jacobian, expected_map):
+        active_design = retained.sample.design.matrix[evaluation.units.identifiers]
+        direct = orthogonal_rows(active_design, evaluation, expected=True)
+        if direct is not None:
+            return _immutable(direct), None
+    source = (evaluation.contributions, expected_map)
+    return mapped_rows(*source), source
 
 
 # --------------------------------------------------------------------- service
@@ -887,8 +999,12 @@ def _checked(
         raise TypeError("envelope must be a RetainedAbsorbedEnvelope or RetainedFit")
     if type(request) is not InferenceRequest:
         raise TypeError("request must be an InferenceRequest")
-    if envelope.selected_point is None or (
-        envelope.certificate is None and not _linear_absorbed(envelope)
+    if envelope.selected_point is None:
+        raise ValueError("no selected point was certified for this candidate")
+    if (
+        RetainedAbsorbedEnvelope._certificate_data(envelope) is None
+        and envelope.certificate is None
+        and not _linear_absorbed(envelope)
     ):
         raise ValueError("no selected point was certified for this candidate")
     if envelope.empty:
@@ -958,12 +1074,23 @@ def _counts(
             dimension = n_slopes + fixest_rank(blocks, every)
             absorbed = fixest_count(blocks, clusters, every)
     else:
-        certificate = envelope.certificate
-        assert certificate is not None
-        geometry = certificate.geometry
-        if geometry is None:
-            raise ValueError("the certificate retains no geometry for this candidate")
-        n_slopes, dimension = geometry.n_slopes, geometry.dimension
+        compact = RetainedAbsorbedEnvelope._certificate_data(envelope)
+        if (
+            compact is not None
+            and type(compact.basis) is _OperationalBasisSnapshot
+            and type(compact.geometry) is _GeometryData
+        ):
+            n_slopes = int(compact.geometry.design.shape[1])
+            dimension = n_slopes + int(compact.basis.selected.size)
+        else:
+            certificate = envelope.certificate
+            assert certificate is not None
+            geometry = certificate.geometry
+            if geometry is None:
+                raise ValueError(
+                    "the certificate retains no geometry for this candidate"
+                )
+            n_slopes, dimension = geometry.n_slopes, geometry.dimension
         absorbed = exact_absorbed(
             absorbed_count(blocks, [c for _, c in codes]),
             lambda: blocks,
@@ -990,9 +1117,8 @@ def psd_note(
 ) -> dict[str, object]:
     """The fields of the note ``covariance.psd_adjusted``: the rule that was applied.
 
-    ``reference`` names the Stata command of the route for the default rule
-    (``reghdfe`` for fixed-effect log-OLS, ``ppmlhdfe`` otherwise); the ``"fixest"``
-    rule names fixest.
+    The modern sequence follows reghdfe's slope-block replacement. The legacy
+    clip uses the route's reference command. The fixest sequence names fixest.
     """
     if adjustment.sequence == "fixest":
         return {
@@ -1003,7 +1129,7 @@ def psd_note(
     return {
         "count": adjustment.count,
         "repair": "negative eigenvalue(s) were set to zero",
-        "reference": reference,
+        "reference": "reghdfe" if adjustment.sequence == "modern" else reference,
     }
 
 
@@ -1024,7 +1150,14 @@ def _warn(identifier: str, fields: dict[str, object]) -> None:
 
 
 def _raw_multiway_estimate(
-    rows: FloatArray, codes: tuple[tuple[str, IntegerArray], ...], form: Multiway
+    rows: FloatArray,
+    codes: tuple[tuple[str, IntegerArray], ...],
+    form: Multiway,
+    *,
+    ordinary: bool,
+    applied: AppliedConvention,
+    order: OrderScale | None = None,
+    score_map: ScoreMap | None = None,
 ) -> tuple[CovarianceEstimate, list[warnings.WarningMessage]]:
     """The port's raw estimate, with its diagnostic warnings held for routing.
 
@@ -1042,7 +1175,15 @@ def _raw_multiway_estimate(
     """
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", PortWarning)
-        estimate = multiway_estimate(rows, codes, form=form)
+        estimate = multiway_estimate(
+            rows,
+            codes,
+            form=form,
+            ordinary=ordinary,
+            applied=applied,
+            order=order,
+            score_map=score_map,
+        )
     held: list[warnings.WarningMessage] = []
     for item in caught:
         if isinstance(item.message, PortWarning):
@@ -1240,29 +1381,52 @@ def _computed_inference(
     """
     request, applied = common[0], common[1]
     order, intercept = reporting.order, reporting.intercept
+    ordinary, score_map = reporting.ordinary, reporting.score_map
     covariance: ConventionCovariance | None = None
     multiway: MultiwayCovariance | None = None
+    exact = None
     held: list[warnings.WarningMessage] = []
     if request.multiway_path:
-        estimate, held = _raw_multiway_estimate(rows, codes, request.form)
+        estimate, held = _raw_multiway_estimate(
+            rows,
+            codes,
+            request.form,
+            ordinary=ordinary,
+            applied=applied,
+            order=order,
+            score_map=score_map,
+        )
         multiway = multiway_covariance(
             estimate, applied, form=request.form, dimensions=[n for n, _ in codes]
         )
         theta_covariance = multiway.covariance
+        exact = multiway.exact
     else:
         estimate = primitive_estimate(
             rows,
             weights,
             frequency=frequency,
             cluster=codes[0] if codes else None,
+            ordinary=ordinary,
+            order=order,
+            score_map=score_map,
         )
-        covariance = scaled_covariance(estimate, applied)
+        covariance = scaled_covariance(estimate, applied, ordinary=ordinary)
         theta_covariance = covariance.covariance
-    errors = direct_errors(theta_covariance, order)
+        exact = covariance.exact
+    errors = (
+        direct_errors(theta_covariance, order)
+        if exact is None
+        else exact.standard_errors(order)
+    )
     reported: FloatArray | None = None
     error: str | None = None
     try:
-        reported = order.covariance(theta_covariance)
+        reported = (
+            order.covariance(theta_covariance)
+            if exact is None
+            else exact.reported(order)
+        )
     except FloatingPointError as exc:
         error = str(exc)
     psd = _resolved_psd(request, applied)
@@ -1334,7 +1498,8 @@ def retained_nofe_inference(
         raise SpecificationError(
             "specification.influence_discarded", {"request": request.label}
         )
-    rows = _nofe_influence_rows(retained, request.bread)
+    rows, score_map = _nofe_influence_rows(retained, request.bread)
+    rep = _nofe_reporting(retained.sample, active)
     return _computed_inference(
         common,
         tail,
@@ -1343,7 +1508,18 @@ def retained_nofe_inference(
         evaluation.weights,
         frequency=frequency,
         codes=codes,
-        reporting=_nofe_reporting(retained.sample, active),
+        reporting=Reporting(
+            rep.order,
+            rep.intercept,
+            rep.columns,
+            rep.fingerprint,
+            rep.active,
+            rep.constant,
+            rep.notes,
+            rep.reference,
+            ordinary=True,
+            score_map=score_map,
+        ),
     )
 
 
@@ -1362,11 +1538,11 @@ def candidate_nofe_inference(
         The sample of the fit, whose rows the request's dimensions are bound to.
     influence : Influence
         The influence record of a certificate's fresh evaluation at the candidate
-        (the observed bread), joint or linear.
+        under ``request.bread``, joint or linear.
     request : InferenceRequest
-        A robust or cluster request with the observed bread, its dimensions bound to
-        the sample's final rows; its convention is its explicit ``ssc``, else the
-        default ``"stata"``: nothing is inherited at the fit.
+        A robust or cluster request with observed or expected bread, its dimensions
+        bound to the sample's final rows; its convention is its explicit ``ssc``, else
+        the default ``"stata"``: nothing is inherited at the fit.
     notes : bool, default True
         Whether decision D4's notes are issued; ``False`` for the reported scale of a
         solve, which assesses many candidates (module docstring).
@@ -1381,8 +1557,8 @@ def candidate_nofe_inference(
     Raises
     ------
     TypeError, ValueError
-        Another type; the expected bread; an influence record of other rows or
-        weights than the sample's; the refusals of the composition.
+        Another type; an influence record of other rows or weights than the sample's;
+        the refusals of the composition.
     SpecificationError
         The refusals of the convention (``specification.no_residual_dof``,
         ``specification.invalid_value``).
@@ -1394,21 +1570,38 @@ def candidate_nofe_inference(
         raise TypeError("influence must be an Influence record")
     if type(request) is not InferenceRequest:
         raise TypeError("request must be an InferenceRequest")
-    if request.bread != "observed" or influence.frequency != frequency_of(sample):
-        raise ValueError("the influence record is not the observed one of the sample")
+    if influence.frequency != frequency_of(sample):
+        raise ValueError("the influence record is not that of the sample")
     applied, codes, count, frequency = _nofe_counts(
         sample, influence.units, influence.weights, request, request.inherited
     )
     active = influence.units.identifiers
+    score_map = (
+        (influence.contributions, influence.influence_map)
+        if influence._direct_rows is None
+        else None
+    )
+    rep = _nofe_reporting(sample, active, notes=notes)
     return _computed_inference(
         (request, applied, None, request.bread),
         (count, int(active.size), sample.count),
         influence.gamma,
-        influence_values(influence.contributions, influence.influence_map),
+        influence.covariance_rows(),
         influence.weights,
         frequency=frequency,
         codes=codes,
-        reporting=_nofe_reporting(sample, active, notes=notes),
+        reporting=Reporting(
+            rep.order,
+            rep.intercept,
+            rep.columns,
+            rep.fingerprint,
+            rep.active,
+            rep.constant,
+            rep.notes,
+            rep.reference,
+            ordinary=True,
+            score_map=score_map,
+        ),
     )
 
 
@@ -1431,14 +1624,13 @@ def nofe_convention(
 
 
 def _constant_builder(envelope: RetainedAbsorbedEnvelope) -> ConstantBuilder | None:
-    """The builder of the private constant row of an absorbed fit, or ``None``.
+    """Build the absorbed constant for observed or linear-equation bread.
 
-    Reads the retained geometry under the requested bread (the certificate's observed
-    ``H``, or the expected information assembled on the same basis) and the staged
-    weights (the expected curvature of the retained rows: true weights times the IRLS
-    working weight); ``None`` where the envelope retains no geometry.
+    The observed case uses the retained observed ``H`` and the staged expected
+    curvature (true weights times the IRLS working weight) for the constant's
+    functional. A nonlinear expected request shares its assembly in
+    :func:`_influence_rows`.
     """
-    certificate = envelope.certificate
     if _linear_absorbed(envelope):
         # Fixed-effect log-OLS by absorption: the same row from the within
         # regression (both breads are the same matrix).
@@ -1448,18 +1640,40 @@ def _constant_builder(envelope: RetainedAbsorbedEnvelope) -> ConstantBuilder | N
             return None
         matrix, weights = design.matrix, envelope.sample.weight_values
         return lambda _bread: within_constant(matrix, weights, scores, rows)
+    compact = RetainedAbsorbedEnvelope._certificate_data(envelope)
+    if (
+        compact is not None
+        and type(compact.basis) is _OperationalBasisSnapshot
+        and type(compact.geometry) is _GeometryData
+        and compact.rows is not None
+        and not compact.rows._influence_discarded
+        and envelope.selected_point is not None
+    ):
+        envelope.require_influence("expected_information")
+        numbered, numerical, observed = compact.basis, compact.geometry, compact.rows
+
+        def build_from_retained(_bread: Bread) -> ConstantRow:
+            return constant_influence(
+                numerical.design,
+                numbered.numerical_basis(),
+                observed.b,
+                numerical.hessian.matrix,
+                observed._expected_curvature(),
+            )
+
+        return build_from_retained
+    certificate = envelope.certificate
     inputs = envelope.expected_inputs()
     if certificate is None or certificate.geometry is None or inputs is None:
         return None
     geometry = certificate.geometry
 
-    def build(bread: Bread) -> ConstantRow:
-        hessian = geometry.hessian if bread == "observed" else inputs.expected_hessian()
+    def build(_bread: Bread) -> ConstantRow:
         return constant_influence(
             inputs.design,
             inputs.basis.basis,
             inputs.rows.b,
-            hessian,
+            geometry.hessian,
             inputs.expected_curvature(),
         )
 
@@ -1612,7 +1826,13 @@ def retained_inference(
     order = envelope.order
     if order is None:
         raise ValueError("no order scale was retained for this candidate")
-    rows = _influence_rows(envelope, request.bread)
+    rows, constant = _influence_rows(
+        envelope,
+        request.bread,
+        legacy_constant=(
+            applied.sequence == "legacy" and _resolved_psd(request, applied) == "cgm"
+        ),
+    )
     weights = envelope.sample.weight_values
     design = envelope.sample.design
     if design is None:
@@ -1626,7 +1846,7 @@ def retained_inference(
         owned_array(design.unscaled()[active]),
         envelope.sample.fingerprint,
         active,
-        _constant_builder(envelope),
+        constant,
         reference=_psd_reference(envelope),
     )
     return _computed_inference(

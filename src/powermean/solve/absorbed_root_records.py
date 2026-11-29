@@ -27,8 +27,7 @@ candidate is never a certified solution.
   shared kernel) and the gates of its retained point's certificate;
 - :class:`AbsorbedRootInitializer`: the caller's start, or the nearest convex fit of
   the same sample by the REQUESTED organization's unchanged convex solver, with that
-  solver's candidate and its own audit (its history, certificate and inner checks,
-  which actually ran);
+  solver's candidate and admitted native convergence history (R41);
 - :class:`AbsorbedRootCandidate`: the whole solve.
 
 The organization requested at the fit (``"index"`` or ``"profiled"``) is recorded as
@@ -40,7 +39,7 @@ Neither is labelled as the other.  Arrays are owned read-only copies.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
@@ -57,17 +56,18 @@ if TYPE_CHECKING:
     from powermean.model.order import IndexArray
     from powermean.model.variance import FloatArray, PowerVariance
     from powermean.solve.absorbed_certificate import (
-        CandidateAudit,
         FEGate,
         FEPointCertificate,
         Level,
     )
     from powermean.solve.absorbed_certificate_factor import FactorRecord
+    from powermean.solve.absorbed_certificate_history import CandidateHistory
     from powermean.solve.cancelled_records import (
         MeritMetric,
         RootAttemptRecord,
         RootOptions,
     )
+    from powermean.solve.compact_matrix import CompactMatrix
     from powermean.solve.m1_options import AbsorbedOptions
     from powermean.solve.newton_absorbed import IndexCandidate
     from powermean.solve.newton_profiled import ProfiledCandidate
@@ -147,6 +147,68 @@ class RootPoint:
 # ------------------------------------------------------------------- the metric
 
 
+def _immutable_fortran(values: FloatArray) -> FloatArray:
+    """An independent read-only Fortran-contiguous copy of ``values``."""
+    found = np.array(values, dtype=np.float64, order="F", copy=True)
+    found.flags.writeable = False
+    return found
+
+
+def _transferred_fortran(values: FloatArray) -> FloatArray:
+    """``values`` itself, read-only, when it is an owned float64 Fortran buffer.
+
+    For a buffer the private merit producer has just formed and hands over
+    (``BlockMerit.transfer``): taking it avoids a second r x r factor beside the
+    first while the merit attaches. Any other array
+    is copied as an externally supplied one.
+    """
+    if (
+        values.dtype == np.float64
+        and values.flags.f_contiguous
+        and values.flags.owndata
+    ):
+        values.flags.writeable = False
+        return values
+    return _immutable_fortran(values)
+
+
+@dataclass(frozen=True, eq=False)
+class BlockMerit:
+    """Immutable reduced components of an analytically block-eliminated merit."""
+
+    block: tuple[int, int]
+    remaining: IndexArray
+    block_diagonal: FloatArray
+    left_shape: tuple[int, int]
+    left_indptr: IndexArray
+    left_indices: IndexArray
+    left_data: FloatArray
+    dense_lower: FloatArray | None = None
+    reduced_perm_r: IndexArray | None = None
+    reduced_diagonal: FloatArray | None = None
+    # Take ``dense_lower`` without a copy: only for the private producer's own
+    # freshly formed factor buffer, which it no longer uses (_block_merit_factor).
+    transfer: InitVar[bool] = False
+
+    def __post_init__(self, transfer: bool) -> None:
+        """Own the reduced factor arrays as read-only copies (or a transfer)."""
+        for name in ("remaining", "left_indptr", "left_indices"):
+            found = np.asarray(getattr(self, name), dtype=np.intp)
+            object.__setattr__(self, name, frozen_index(found))
+        object.__setattr__(self, "block_diagonal", immutable_array(self.block_diagonal))
+        object.__setattr__(self, "left_data", immutable_array(self.left_data))
+        if self.dense_lower is not None:
+            owned = _transferred_fortran if transfer else _immutable_fortran
+            object.__setattr__(self, "dense_lower", owned(self.dense_lower))
+        if self.reduced_perm_r is not None:
+            perm = np.asarray(self.reduced_perm_r, dtype=np.intp)
+            object.__setattr__(self, "reduced_perm_r", frozen_index(perm))
+        if self.reduced_diagonal is not None:
+            object.__setattr__(
+                self, "reduced_diagonal", immutable_array(self.reduced_diagonal)
+            )
+
+
 @dataclass(frozen=True, eq=False)
 class MeritFactor:
     """The fixed merit metric of one root solve, formed once at its start.
@@ -154,23 +216,25 @@ class MeritFactor:
     ``metric`` is the requested metric: ``"gamma"``, the observed bread of the Gamma
     equation of the same rows at the start, ``B' diag(a c_Gamma) B``; or ``"gram"``,
     ``B'B`` on the rows of positive weight.  ``matrix`` is that raw ``M`` (owned
-    canonical CSC), ``scale`` its equilibration ``s``, ``symmetric`` the scaled
-    symmetric ``Aplus`` factorized, ``record`` the factor attempt (kind ``"merit"``),
-    and ``l_indptr``, ``l_indices``, ``l_data`` the unit lower factor ``L`` as SciPy
-    returned it, with ``diagonal`` ``d = diag(U) > 0`` and ``perm_r == perm_c``.
-    Then ``||D^-1/2 L^-1 Pr (S/s)||^2 = S' M_sym^-1 S``; no other metric replaces it.
+    canonical CSC or partitioned storage), ``scale`` its equilibration ``s``,
+    ``symmetric`` the scaled symmetric ``Aplus`` factorized, ``record`` the factor
+    attempt (kind ``"merit"``), and ``l_indptr``, ``l_indices``, ``l_data`` the unit
+    lower factor ``L`` as SciPy returned it (or ``block_merit`` when reduced), with
+    ``diagonal`` ``d > 0`` and ``perm_r == perm_c``.
+    Then ``||u||^2 = S' M_sym^-1 S``; no other metric replaces it.
     """
 
     metric: MeritMetric
-    matrix: SparseMatrix
+    matrix: SparseMatrix | CompactMatrix
     scale: FloatArray
-    symmetric: SparseMatrix
+    symmetric: SparseMatrix | CompactMatrix
     record: FactorRecord
     l_indptr: IndexArray
     l_indices: IndexArray
     l_data: FloatArray
     diagonal: FloatArray
     perm_r: IndexArray
+    block_merit: BlockMerit | None = None
 
     def __post_init__(self) -> None:
         """Own the factor arrays, the index arrays as ``intp``."""
@@ -264,6 +328,12 @@ class RootStageSummary:
         object.__setattr__(self, "errors", MappingProxyType(dict(self.errors)))
 
 
+# A stage before the target of the path with the light check only (R43): the
+# status of an accepted one, and the key of the explanation in its summary.
+LIGHT_ACCEPTED = "converged, not certified (light check, R43)"
+LIGHT_KEY = "light"
+
+
 @dataclass(frozen=True, eq=False)
 class AbsorbedRootStage:
     """One variance stage of the root solve: its attempts and its certified point."""
@@ -292,17 +362,19 @@ class AbsorbedRootInitializer:
     variance : PowerVariance or None
         The convex working variance of the initializer fit; ``None`` for a caller's
         start.
+    converged : bool
+        Whether the automatic convex start passed its native convergence test and
+        completed its final work. A caller's start has no convergence verdict.
     certified : bool
-        Whether the convex fit's own audit accepted its selected point; a caller's
-        start is never certified.
+        Always false: R41 reserves certification for the selected root result.
     status, reason : str or None
-        The convex fit's status (``"verified"``, ``"verified_secondary"`` or its
-        operative reason) and its operative reason; ``None`` for a caller's start.
+        ``"converged"`` or the operative refusal, and the native history reason;
+        ``None`` for a caller's start.
     candidate : IndexCandidate or ProfiledCandidate or None
         The requested organization's convex candidate on the SAME sample.
-    audit : CandidateAudit or None
-        Its audit: the admitted history and the certificate of its selected point,
-        with the inner checks and work that actually ran.
+    history : CandidateHistory or None
+        Its admitted native history, with the actual subsolve controls and work.
+        No initializer certificate is formed.
     point : RootPoint or None
         The start of the root solve in the full joint coordinates: the caller's
         slopes with zero nuisance coordinates, or the convex point's slopes with the
@@ -310,19 +382,24 @@ class AbsorbedRootInitializer:
         ``None`` where the convex fit holds no point with representable effects (no
         root stage then opens).
     gap : float or None
-        ``max |q_start - q_convex|`` of that start against the convex certificate's
+        ``max |q_start - q_convex|`` of that start against the native start's
         authoritative index: recorded, not a gate; ``None`` for a caller's start.
     """
 
     kind: RootInitializerKind
     variance: PowerVariance | None
-    certified: bool
+    converged: bool
     status: str | None
     reason: str | None
     candidate: IndexCandidate | ProfiledCandidate | None
-    audit: CandidateAudit | None
+    history: CandidateHistory | None
     point: RootPoint | None
     gap: float | None
+
+    @property
+    def certified(self) -> bool:
+        """R41: an initializer carries convergence evidence, never a certificate."""
+        return False
 
     @property
     def iterations(self) -> int:
@@ -387,6 +464,15 @@ class AbsorbedRootCandidate:
         The counted work of the root solve.
     timing : Timing
         The time of the whole solve, the initializer's included.
+    route : str
+        Which root iteration ran (R76): the absorbed iteration with its steps by
+        kind and its work, or the factored root stage with the reason of its
+        fallback; empty where no root stage opened.
+    path_end : str
+        How the absorbed iteration's path in the power ended
+        (:data:`~powermean.solve.root_kernel.PathEnd`); empty for the factored root
+        stage, which keeps the order direct then continuation, and where no root
+        stage opened.
     """
 
     sample: FESample
@@ -408,6 +494,8 @@ class AbsorbedRootCandidate:
     native: NativeReason | None
     work: AbsorbedRootWork
     timing: Timing
+    route: str = ""
+    path_end: str = ""
 
     @property
     def organization(self) -> str:

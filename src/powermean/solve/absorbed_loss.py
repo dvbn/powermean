@@ -118,8 +118,8 @@ from powermean.solve.absorbed_direction import (
     complete_direction,
     reconstruct,
 )
-from powermean.solve.absorbed_rhs import FORCING_INITIAL, next_forcing
 from powermean.solve.absorbed_start import LocalInitializer
+from powermean.solve.accepted_forcing import AcceptedForcing
 from powermean.solve.line_search import AbsoluteSum, line_search
 from powermean.solve.newton_convex import InnerLimitError, LinearLoss, Solver
 from powermean.solve.newton_trace import AcceptedState, NativeReason, Tally
@@ -536,8 +536,7 @@ class IndexEvaluator:
             context.problem.z, context.problem.weights, context.problem.variance
         )
         self.score: float | None = None
-        self.issued: tuple[float, float] | None = None
-        self.issued_origin: Bundle | None = None
+        self._forcing = AcceptedForcing()
         self.steps = 0
         self.initializer: PointProfile | LocalInitializer | None = None
         self.opening: IndexPoint | None = None
@@ -560,7 +559,7 @@ class IndexEvaluator:
     @property
     def forcing(self) -> float:
         """The most recently issued forcing factor, or ``1e-3`` before any issue."""
-        return FORCING_INITIAL if self.issued is None else self.issued[1]
+        return self._forcing.value
 
     def provider_loss(self, carried: LinearLoss, sandwich: Sandwich) -> IndexLinearLoss:
         """The provider's linear loss of the attempt, on its carried linear loss."""
@@ -672,14 +671,7 @@ class IndexEvaluator:
         is read again.  ``FloatingPointError`` when the selected factor is not
         representable; nothing is committed then.
         """
-        origin = self._accepted()
-        if self.issued_origin is not origin:
-            score = float(np.max(np.abs(rows.gradient)))
-            eta = FORCING_INITIAL
-            if self.issued is not None:
-                eta = next_forcing(self.issued, score)
-            self.issued, self.issued_origin = (score, eta), origin
-        return self.forcing
+        return self._forcing.issue(self._accepted(), rows.gradient)
 
     def completed(self, solver: Solver) -> NativeReason | None:
         """``d_q`` and its two scalars; ``non_descent_direction`` for an ascent."""

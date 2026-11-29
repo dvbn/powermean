@@ -64,6 +64,7 @@ from powermean.solve.absorbed_certificate_point import (
     WorkStep,
 )
 from powermean.solve.absorbed_pair_layout import native_pair_inputs, native_pair_layout
+from powermean.solve.absorbed_slope_products import ordered_slope_values
 from powermean.solve.compact_assembly import (
     CompactEntries,
     JointLayout,
@@ -249,7 +250,13 @@ def _slope_values(
     curvature: FloatArray,
     k: int,
 ) -> Iterator[FloatArray]:
-    """The original checked slope products/reductions, one column at a time."""
+    """The checked sequential Hessian columns, with a fused native producer."""
+    if (
+        original_values()
+        and (found := ordered_slope_values(design, curvature, k)) is not None
+    ):
+        yield from immutable_array(found)
+        return
     for column in range(k):
         inner = checked_product(curvature, design[:, column], "curvature product")
         sums = _total(checked_product(design, inner[:, None], "Hessian term"))
@@ -631,6 +638,33 @@ class Assembly:
     hessian: SparseMatrix | CompactMatrix
 
 
+def compact_hessian(
+    design: FloatArray,
+    curvature: FloatArray,
+    basis: CertificateBasis,
+    *,
+    compensated: bool = False,
+    layout: JointLayout | None = None,
+) -> SparseMatrix | CompactMatrix:
+    """``H = B' diag(C) B`` in partitioned storage when an elimination block exists."""
+    k = int(design.shape[1])
+    if layout is not None and (
+        layout.basis.grouping is not basis.grouping or layout.n_slopes != k
+    ):
+        raise ValueError("the joint layout belongs to another basis or slope count")
+    block = kept_block(basis, k) if layout is None else layout.block
+    if block is None:
+        return hessian(design, curvature, basis, compensated=compensated)
+    entries = CompactEntries(k + basis.n_kept, block)
+    _slope_entries(design, curvature, entries)
+    _mixed_entries(design, curvature, basis, entries, compensated=compensated)
+    if layout is None:
+        _pair_entries(curvature, basis, k, entries)
+    else:
+        layout.add_pairs(curvature, entries)
+    return entries.finish()
+
+
 def assembled(
     point: AdmittedPoint,
     rows: FreshRows,
@@ -650,17 +684,7 @@ def assembled(
     )
     owned = immutable_array(matrix) if numeric is None else matrix.view()
     s = moment(owned, rows.b, basis)
-    block = kept_block(basis, owned.shape[1])
-    if block is None:
-        h: SparseMatrix | CompactMatrix = hessian(
-            owned, rows.curvature, basis, compensated=compensated
-        )
-    else:
-        entries = CompactEntries(owned.shape[1] + basis.n_kept, block)
-        _slope_entries(owned, rows.curvature, entries)
-        _mixed_entries(owned, rows.curvature, basis, entries, compensated=compensated)
-        _pair_entries(rows.curvature, basis, owned.shape[1], entries)
-        h = entries.finish()
+    h = compact_hessian(owned, rows.curvature, basis, compensated=compensated)
     return Assembly(owned, s, h)
 
 
@@ -922,6 +946,7 @@ _VALUE_PRODUCERS = tuple(
         "_slope_entries",
         "_mixed_entries",
         "_slope_values",
+        "ordered_slope_values",
         "_mixed_values",
         "_total",
         "checked_product",

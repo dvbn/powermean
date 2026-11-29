@@ -327,7 +327,7 @@ class Inference:
         custom record; ``OMITTED`` where the request gives none, so that the default or
         inherited convention is not taken for an explicit one.
     bread : {"observed", "expected"}, default "observed"
-        The bread of a named HC request.
+        The bread of the covariance request: ``"observed"`` or ``"expected"``.
     clusters : ClusterRequest, optional
         The typed cluster request of the expanded menu (contract, Section 6(d); file
         04, Section 2): its dimensions in order, repetitions kept, its multiway form
@@ -344,19 +344,19 @@ class Inference:
         No cluster variable, or an empty one, with ``"cluster"``, or both a variable
         and a typed request; a typed request beside another covariance, of another
         type or with the pair adjustment of a fit with fixed effects; no method with
-        ``"hc"``; a method, an explicit convention or the expected bread beside the
-        cluster variable of the first milestone; a method or the expected bread beside
-        the robust covariance or a typed cluster request.
+        ``"hc"``; a method beside ``"robust"`` or ``"cluster"``; an explicit
+        convention beside the bare cluster variable of the first milestone.
 
     Notes
     -----
-    The robust covariance without an explicit convention and the cluster variable of
-    the first milestone keep the ``"stata"`` convention and the normal reference,
-    constants written by :meth:`to_dict` and required by :meth:`from_dict`.  A named HC
-    request records its method, its bread and its explicit convention only, a typed
-    cluster request its typed record and its explicit convention only, and a robust
-    request with an explicit convention that convention only; the convention in force
-    and its reference are resolved with the counts of the fit.
+    The robust covariance without an explicit convention and with observed bread, and
+    the cluster variable of the first milestone with observed bread, keep the
+    ``"stata"`` convention and the normal reference, constants written by
+    :meth:`to_dict` and required by :meth:`from_dict`.  A named HC request records its
+    method, its bread and its explicit convention only; a typed cluster request or
+    an expected-bread request records its typed settings, explicit convention and
+    non-default bread without the constants of the first milestone; the convention in
+    force and its reference are resolved with the counts of the fit.
     """
 
     covariance: Covariance = "robust"
@@ -393,13 +393,8 @@ class Inference:
             raise ValueError("a typed cluster request belongs to a cluster covariance")
         if covariance == "hc":
             self._check_method()
-        elif self.clusters is not None or (covariance == "robust" and given(self.ssc)):
+        else:
             self._check_convention()
-        elif self.method is not None or given(self.ssc) or self.bread != "observed":
-            raise ValueError(
-                "the robust and cluster covariances take no method, explicit "
-                "convention or expected bread"
-            )
 
     def _check_cluster(self) -> None:
         """One cluster variable of the first milestone, or one typed cluster request."""
@@ -424,14 +419,16 @@ class Inference:
         object.__setattr__(self, "bread", explicit_bread(self.bread))
 
     def _check_convention(self) -> None:
-        """The explicit convention of a typed cluster or robust request; no method."""
-        if self.method is not None or self.bread != "observed":
+        """The explicit convention and bread of a robust or cluster request."""
+        if self.method is not None:
+            raise ValueError(f"a {self.covariance} covariance takes no method")
+        if self.covariance == "cluster" and self.clusters is None and given(self.ssc):
             raise ValueError(
-                f"a {self.covariance} covariance takes no method and the observed "
-                "bread only"
+                "an explicit convention on a cluster covariance requires ClusterRequest"
             )
         if given(self.ssc):
             object.__setattr__(self, "ssc", explicit_ssc(self.ssc))
+        object.__setattr__(self, "bread", explicit_bread(self.bread))
 
     @property
     def dimensions(self) -> tuple[str, ...]:
@@ -448,18 +445,26 @@ class Inference:
             record["ssc"] = self.ssc
         return record
 
+    def _with_options(self, record: dict[str, object]) -> dict[str, object]:
+        """``record`` with explicit ``ssc`` and non-default ``bread``."""
+        self._with_ssc(record)
+        if self.bread != "observed":
+            record["bread"] = self.bread
+        return record
+
     def to_dict(self) -> dict[str, object]:
-        """The type, the covariance and its cluster, convention and reference.
+        """The type, the covariance and its cluster, convention, bread and reference.
 
         A named HC request writes its method, its bread and its explicit convention
         where one was given (a preset name, or the mapping of a custom record), and no
         convention in force: the round trip keeps the presence of the convention.  A
-        typed cluster request writes its record under ``"clusters"`` and its explicit
-        convention in the same way, and a robust request with an explicit convention
-        that convention alone, without the constants of the first milestone.
+        typed cluster request writes its record under ``"clusters"``, its explicit
+        convention and any non-default bread; a robust or cluster request with an
+        explicit convention or expected bread writes those settings without the
+        constants of the first milestone.
         """
         if self.clusters is not None:
-            return self._with_ssc(
+            return self._with_options(
                 {
                     "type": "Inference",
                     "covariance": self.covariance,
@@ -467,10 +472,19 @@ class Inference:
                     "clusters": self.clusters.to_dict(),
                 }
             )
-        if self.covariance == "robust" and given(self.ssc):
-            return self._with_ssc(
+        if self.covariance == "robust" and (
+            given(self.ssc) or self.bread != "observed"
+        ):
+            return self._with_options(
                 {"type": "Inference", "covariance": self.covariance, "cluster": None}
             )
+        if self.covariance == "cluster" and self.bread != "observed":
+            return {
+                "type": "Inference",
+                "covariance": self.covariance,
+                "cluster": self.cluster,
+                "bread": self.bread,
+            }
         if self.covariance != "hc":
             return {
                 "type": "Inference",
@@ -497,14 +511,19 @@ class Inference:
         (``specification.unimplemented``) for a robust covariance or a cluster variable
         of the first milestone whose convention is not ``"stata"`` or whose reference
         distribution is not normal, which a record of the first milestone does not
-        hold.  A named HC request, a typed cluster request and a robust request with
-        an explicit ``"ssc"`` hold no such constants.
+        hold.  A named HC request, a typed cluster request, and a robust or cluster
+        request with an explicit ``"ssc"`` or ``"bread"`` hold no such constants.
         """
         data: dict[str, Any] = dict(record)
         if data.pop("type", None) != "Inference":
             raise ValueError("not an Inference record")
-        explicit_robust = data.get("covariance") == "robust" and "ssc" in data
-        if data.get("covariance") == "hc" or "clusters" in data or explicit_robust:
+        typed = (
+            data.get("covariance") == "hc"
+            or "clusters" in data
+            or "ssc" in data
+            or "bread" in data
+        )
+        if typed:
             ssc = data.pop("ssc", OMITTED)
             if isinstance(ssc, Mapping):
                 ssc = ConventionValues.from_dict(ssc)

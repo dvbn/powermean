@@ -45,6 +45,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import cast
 
 import numpy as np
 
@@ -56,8 +57,12 @@ from powermean.model.variance import FloatArray, score_unit
 from powermean.solve.absorbed_certificate_block import (
     Block,
     BlockFactor,
+    _Csc,
+    _product,
     block_factorized,
+    distinct_bytes,
     elimination_block,
+    factor_bytes,
 )
 from powermean.solve.absorbed_certificate_factor import (
     Calls,
@@ -68,11 +73,13 @@ from powermean.solve.absorbed_certificate_factor import (
     factor_step,
     failed_factor,
     inverse_norm,
+    sparse,
     stored_lower,
 )
 from powermean.solve.absorbed_certificate_geometry import FEGeometry, moment
 from powermean.solve.absorbed_certificate_point import WorkStep
-from powermean.solve.absorbed_root_records import MeritFactor, ScoreMetric
+from powermean.solve.absorbed_dense_factor import DenseCholesky, RemainderRangeError
+from powermean.solve.absorbed_root_records import BlockMerit, MeritFactor, ScoreMetric
 from powermean.solve.compact_matrix import CompactMatrix
 from powermean.solve.quantities import (
     euclidean_norm,
@@ -133,8 +140,16 @@ def row_permutation(perm_r: IndexArray, values: FloatArray) -> FloatArray:
 def conditioning(
     factor: SuperLU, norm: float, size: int, rcond_min: float, calls: Calls
 ) -> tuple[float, float, str]:
-    """``k``, ``rcond = (1/k)/||A||_1`` and the failure reason (empty when passed)."""
-    estimate = inverse_norm(factor, calls, size)
+    """``k``, ``rcond = (1/k)/||A||_1`` and the failure reason (empty when passed).
+
+    A solve of the estimate that is not representable (``FloatingPointError`` of the
+    factor's actions, for example its dense remainder) is an estimate that is not
+    finite: the same failure, never an exception out of the certificate.
+    """
+    try:
+        estimate = inverse_norm(factor, calls, size)
+    except FloatingPointError:
+        estimate = math.inf
     if not (math.isfinite(estimate) and estimate > 0):
         return (
             estimate,
@@ -152,19 +167,41 @@ def whitened_score(
     scaled: FloatArray,
     calls: Calls,
     block: Block | None = None,
+    *,
+    live: int = 0,
+    allowance: int | None = None,
 ) -> tuple[FactorRecord, float]:
     """The curvature factor of ``matrix`` and ``||L^-1 Pr scaled / sqrt(d)||``.
 
     The score is NaN unless the factor holds ``perm_r == perm_c``, finite ``L`` and
-    ``U`` data and every ``d > 0``.
+    ``U`` data and every ``d > 0``. A factored score beyond the doubles is not
+    finite on every route: the sparse triangular solve carries an overflow into
+    the whitened vector, and a dense reduced whitening that refuses its
+    out-of-range RHS gives ``inf``, not an exception, for the caller's existing
+    refusal or fixed-merit score. A NaN RHS therefore also scores ``inf`` on the
+    dense route where the sparse route gives NaN, and a finite RHS that overflows
+    inside the triangular solve can give NaN dense and ``inf`` sparse; callers
+    test finiteness only, so the outcome is the same either way.
     """
-    record, factor = block_factorized(matrix, "curvature", block)
+    record, factor = block_factorized(
+        matrix,
+        "curvature",
+        block,
+        allowance=allowance,
+        live=live,
+        certificate_workspace=True,
+    )
     if isinstance(factor, BlockFactor):
         reason = factor.curvature_reason()
         if reason:
             return failed_factor(record, reason), math.nan
         with np.errstate(all="ignore"):
-            return record, euclidean_norm(factor.whitened(scaled, calls))
+            try:
+                whitened = factor.whitened(scaled, calls)
+            except RemainderRangeError:
+                # The counted whitening was begun; its reduced RHS overflowed.
+                return record, math.inf
+            return record, euclidean_norm(whitened)
     perm_r, perm_c, d = record.perm_r, record.perm_c, record.diagonal
     if factor is None or perm_r is None or perm_c is None or d is None:
         return record, math.nan
@@ -187,6 +224,54 @@ def whitened_score(
     return failed_factor(record, reason), math.nan
 
 
+@dataclass(frozen=True, eq=False)
+class _DiagonalLower:
+    """The lower factor ``D^1/2`` of a merit eliminated in full (no remainder)."""
+
+    root: FloatArray
+
+    def whiten(self, rhs: FloatArray) -> FloatArray:
+        """``D^-1/2 rhs``: the triangular solve with this diagonal factor."""
+        found: FloatArray = rhs / self.root
+        return found
+
+
+def _block_merit_whitened(
+    merit: MeritFactor, bm: BlockMerit, values: FloatArray, calls: Calls
+) -> FloatArray:
+    """Whiten ``values`` through an analytically block-eliminated merit factor.
+
+    Each call performs one counted triangular action, as the full-factor
+    whitening did: the reduced factor's solve, or, with every coordinate
+    eliminated, the solve with the diagonal lower factor ``D^1/2`` itself.
+    """
+    start, stop = bm.block
+    r = int(bm.remaining.size)
+    with np.errstate(all="ignore"):
+        scaled = values / merit.scale
+        if r == 0:
+            diagonal = _DiagonalLower(np.sqrt(bm.block_diagonal))
+            return calls.whitening(diagonal, scaled[start:stop])
+        first: FloatArray = scaled[start:stop] / np.sqrt(bm.block_diagonal)
+        left = cast(
+            "_Csc",
+            sparse.csc_array(
+                (bm.left_data, bm.left_indices, bm.left_indptr), shape=bm.left_shape
+            ),
+        )
+        residual = scaled[bm.remaining] - _product(left, scaled[start:stop])
+        if bm.dense_lower is not None:
+            second = calls.whitening(DenseCholesky(bm.dense_lower), residual)
+        else:
+            assert bm.reduced_perm_r is not None
+            assert bm.reduced_diagonal is not None
+            lower = stored_lower(merit.l_indptr, merit.l_indices, merit.l_data, r)
+            permuted = row_permutation(bm.reduced_perm_r, residual)
+            second = calls.triangular(lower, permuted) / np.sqrt(bm.reduced_diagonal)
+        found: FloatArray = np.concatenate((first, second))
+    return found
+
+
 def merit_whitened(merit: MeritFactor, values: FloatArray, calls: Calls) -> FloatArray:
     """``u = D^-1/2 L^-1 Pr (values/s)`` by the fixed merit factor, counted.
 
@@ -197,10 +282,13 @@ def merit_whitened(merit: MeritFactor, values: FloatArray, calls: Calls) -> Floa
     size = merit.dimension
     if values.shape != (size,):
         raise ValueError("the merit metric belongs to another joint dimension")
-    lower = stored_lower(merit.l_indptr, merit.l_indices, merit.l_data, size)
-    with np.errstate(all="ignore"):
-        permuted = row_permutation(merit.perm_r, values / merit.scale)
-        found: FloatArray = calls.triangular(lower, permuted) / np.sqrt(merit.diagonal)
+    if merit.block_merit is not None:
+        found = _block_merit_whitened(merit, merit.block_merit, values, calls)
+    else:
+        lower = stored_lower(merit.l_indptr, merit.l_indices, merit.l_data, size)
+        with np.errstate(all="ignore"):
+            permuted = row_permutation(merit.perm_r, values / merit.scale)
+            found = calls.triangular(lower, permuted) / np.sqrt(merit.diagonal)
     if not np.isfinite(found).all():
         raise FloatingPointError("the whitened merit residual is not representable")
     return found
@@ -215,11 +303,16 @@ def merit_score(moment_: FloatArray, merit: MeritFactor, calls: Calls) -> float:
 
 
 def curvature_score(
-    geometry: FEGeometry, calls: Calls, block: Block | None = None
+    geometry: FEGeometry,
+    calls: Calls,
+    block: Block | None = None,
+    *,
+    live: int = 0,
 ) -> tuple[FactorRecord, float]:
     """The curvature factor and the scaled score of ``S/s`` (NaN unless formed).
 
     A support rank loss refuses before a scaling refusal: it names the cause.
+    ``live`` counts the bytes of sibling owners in the factor's ledger.
     """
     matrix, scale = geometry.curvature, geometry.scale
     if not geometry.support.full:
@@ -228,7 +321,7 @@ def curvature_score(
         return factor_record("curvature", "refused", geometry.refusal), math.nan
     with np.errstate(all="ignore"):
         scaled = geometry.moment / scale
-    return whitened_score(matrix, scaled, calls, block)
+    return whitened_score(matrix, scaled, calls, block, live=live)
 
 
 # ----------------------------------------------------------------- correction
@@ -281,12 +374,84 @@ def _corrected(
     return immutable_array(delta), change, index, _residual(geometry, change)
 
 
+def merit_bytes(merit: MeritFactor, exclude: list[np.ndarray] | None = None) -> int:
+    """Bytes a fixed merit factor keeps alive beyond ``exclude``, for ledgers."""
+    arrays: list[np.ndarray] = [
+        merit.scale,
+        merit.l_indptr,
+        merit.l_indices,
+        merit.l_data,
+        merit.diagonal,
+        merit.perm_r,
+    ]
+    for matrix in (merit.matrix, merit.symmetric):
+        if isinstance(matrix, CompactMatrix):
+            arrays += matrix.buffers()
+        else:
+            arrays += [matrix.data, matrix.indices, matrix.indptr]
+    for value in (merit.record.perm_r, merit.record.perm_c, merit.record.diagonal):
+        if value is not None:
+            arrays.append(value)
+    bm = merit.block_merit
+    if bm is not None:
+        arrays += [
+            bm.remaining,
+            bm.block_diagonal,
+            bm.left_indptr,
+            bm.left_indices,
+            bm.left_data,
+        ]
+        for value in (bm.dense_lower, bm.reduced_perm_r, bm.reduced_diagonal):
+            if value is not None:
+                arrays.append(value)
+    return distinct_bytes(arrays, [] if exclude is None else exclude)
+
+
+def _buffers(geometry: FEGeometry) -> list[np.ndarray]:
+    """The geometry's own matrix buffers, already counted by its ledgers."""
+    found: list[np.ndarray] = []
+    for matrix in (geometry.hessian, geometry.ordinary, geometry.curvature):
+        if isinstance(matrix, CompactMatrix):
+            found += matrix.buffers()
+        elif matrix is not None:
+            found += [matrix.data, matrix.indices, matrix.indptr]
+    return found
+
+
+def _curvature_bytes(geometry: FEGeometry) -> int:
+    """Bytes of the scored curvature partitions, live through the ordinary factor.
+
+    The geometry keeps them (root history admission binds them), so the ordinary
+    ledger debits them; buffers shared with the ordinary matrix are not counted.
+    """
+    curvature, ordinary = geometry.curvature, geometry.ordinary
+    if isinstance(curvature, CompactMatrix):
+        return curvature.working_bytes()
+    if curvature is None:
+        return 0
+    arrays = (curvature.data, curvature.indices, curvature.indptr)
+    shared = (
+        ()
+        if ordinary is None or isinstance(ordinary, CompactMatrix)
+        else (
+            ordinary.data,
+            ordinary.indices,
+            ordinary.indptr,
+        )
+    )
+    return sum(
+        int(a.nbytes) for a in arrays if not any(np.shares_memory(a, b) for b in shared)
+    )
+
+
 def _ordinary(
     geometry: FEGeometry,
     rcond_min: float,
     calls: Calls,
     block: Block | None = None,
     prepared: tuple[FactorRecord, SuperLU] | None = None,
+    *,
+    live: int = 0,
 ) -> tuple[FactorRecord, tuple[float, float, str], Correction, FloatArray | None]:
     """The ordinary factor, its conditioning and, only when conditioned, ``delta``."""
     nothing: Correction = (None, None, math.nan, None)
@@ -294,7 +459,14 @@ def _ordinary(
         record = factor_record("ordinary", "refused", geometry.refusal)
         return record, (math.nan, math.nan, geometry.refusal), nothing, None
     record, factor = (
-        block_factorized(geometry.ordinary, "ordinary", block)
+        block_factorized(
+            geometry.ordinary,
+            "ordinary",
+            block,
+            allowance=None,
+            live=_curvature_bytes(geometry) + live,
+            certificate_workspace=True,
+        )
         if prepared is None
         else prepared
     )
@@ -303,9 +475,19 @@ def _ordinary(
     size, k, scale = geometry.dimension, geometry.n_slopes, geometry.scale
     measured = conditioning(factor, geometry.norm, size, rcond_min, calls)
     if measured[2]:
-        return record, measured, nothing, None
+        # The estimator's solves may already have moved the backend.
+        return _current(record, factor), measured, nothing, None
     found = _corrected(geometry, factor, scale, calls)
-    return record, measured, found, slope_map(factor, scale, k, calls) if k else None
+    mapped = slope_map(factor, scale, k, calls) if k else None
+    # A fallback during these solves belongs in the record.
+    return _current(record, factor), measured, found, mapped
+
+
+def _current(record: FactorRecord, factor: SuperLU) -> FactorRecord:
+    """``record`` with a block factor's fallback backend, once one occurred."""
+    if isinstance(factor, BlockFactor):
+        return factor.current_record(record)
+    return record
 
 
 def _unit(geometry: FEGeometry) -> float:
@@ -340,7 +522,10 @@ def sparse_measures(
     """
     calls, errors = Calls(), {}
     block = elimination_block(geometry)
-    curvature, score = curvature_score(geometry, calls, block)
+    # A reused final ordinary factor stays live through the curvature factor. A
+    # selected root's fixed merit is debited by the root's live_siblings scope.
+    reused = 0 if ordinary is None else factor_bytes(*ordinary, _buffers(geometry))
+    curvature, score = curvature_score(geometry, calls, block, live=reused)
     definite = curvature.status == "factored" and math.isfinite(score)
     metric: ScoreMetric = "current_symmetric_hessian"
     if not definite:

@@ -8,7 +8,7 @@ import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import numpy as np
 
@@ -92,7 +92,9 @@ from powermean.solve.cancelled_certificate import (
     saturated_geometry,
 )
 from powermean.solve.cancelled_existence import Existence, recession
-from powermean.solve.cancelled_operator import cancelled_problem, coordinate_map
+from powermean.solve.cancelled_gamma_support import GammaSupport
+from powermean.solve.cancelled_loss import GammaAttemptControls
+from powermean.solve.cancelled_operator import cancelled_problem, coordinate_geometry
 from powermean.solve.cancelled_records import (
     CancelledCertificate,
     CoverageKind,
@@ -104,12 +106,15 @@ from powermean.solve.cancelled_records import (
     RouteKind,
     Tau1SolveResult,
     reserve_certificate,
+    resolve_absorbed_options,
     resolve_root_options,
     route_for_variance,
 )
+from powermean.solve.cancelled_reliability import relative_se_uncertainty
 from powermean.solve.cancelled_root import solve_cancelled_root
 from powermean.solve.cancelled_tau1 import Tau1ExecutionBounds, solve_cancelled_tau1
 from powermean.solve.factorization import Factor
+from powermean.solve.mixed_absorbed import absorbed_start
 from powermean.solve.newton_retry import Attempts
 from powermean.solve.newton_trace import Timing
 from powermean.solve.options import SolverOptions
@@ -208,6 +213,7 @@ class _ScaleCapture:
     held: list[warnings.WarningMessage] = field(default_factory=list)
     share_short_group: bool = False
     short_group_scale: tuple[FloatStorage, Factor, FloatArray] | None = None
+    certificate_absorb_sweeps: int = 0
 
     def reset(self) -> None:
         """Clear previous inference state before a new certification attempt."""
@@ -373,6 +379,18 @@ def _report(
     provider: _ScaleCapture,
     final: CertifiedCancelledPoint,
 ) -> RetainedCancelledEnvelope:
+    if result.accepted and result.continuation_used:
+        uncertainty = relative_se_uncertainty(final, result.history)
+        if uncertainty is not None and uncertainty > 1e-4:
+            warnings.warn(
+                NumericalWarning(
+                    "numerical.recovered_se_precision",
+                    {"relative_uncertainty": uncertainty},
+                    status=result.status,
+                    certificate=result.certificate,
+                ),
+                stacklevel=3,
+            )
     if result.status == "verified_secondary" and policy.report_secondary:
         tols = {
             "tol_secondary": result.options.tol_secondary,
@@ -412,12 +430,11 @@ def _execute_tau2_route(
     provider: _ScaleCapture,
     work: WorkLog,
     start: FloatArray | None,
+    gamma: GammaAttemptControls | None,
 ) -> _RouteExecution:
     geom = capture.admission.geometry
-    operator = coordinate_map(
-        geom.design,
-        geom.basis_matrix,
-        geom.reduction_matrix,
+    operator = coordinate_geometry(
+        geom,
         identity_atol=controls.identity_atol,
         bounds=controls.attempt,
     )
@@ -446,7 +463,9 @@ def _execute_tau2_route(
     def assess(point: FloatArray) -> Assessment:
         return fresh(point).certificate.assessment()
 
-    attempts = run_cancelled_attempts(problem, initial, options, assess=assess)
+    attempts = run_cancelled_attempts(
+        problem, initial, options, assess=assess, gamma=gamma
+    )
     selected = attempts.attempts[attempts.retained]
     final = fresh(selected.state.coefficients)
     status = final.certificate.status(selected.reason)
@@ -486,8 +505,23 @@ def _execute_route(
 ) -> _RouteExecution:
     route, root_sel = route_for_variance(target_variance)
     if route == "convex_tau2":
+        geometry = capture.admission.geometry
         return _execute_tau2_route(
-            capture, controls, options, provider=provider, work=work, start=policy.start
+            capture,
+            controls,
+            options,
+            provider=provider,
+            work=work,
+            start=policy.start,
+            gamma=(
+                GammaAttemptControls(
+                    resolve_absorbed_options(policy.absorbed_options),
+                    work,
+                    GammaSupport(geometry, capture.z, controls.attempt, work),
+                )
+                if geometry.design.structure.block_sizes
+                else None
+            ),
         )
     if route == "absorbed_tau1":
         reduced_origin = (
@@ -498,6 +532,7 @@ def _execute_route(
                 diagnostic=controls.diagnostic,
                 mode=controls.collinear,
                 work=work,
+                light_screens=controls.sample_analysis != "exact",
             )
             if reduced_tau1 and tau1_coordinator is _TAU1_COORDINATOR
             else None
@@ -516,6 +551,7 @@ def _execute_route(
                     diagnostic=controls.diagnostic,
                     mode=controls.collinear,
                     work=work,
+                    light_screens=controls.sample_analysis != "exact",
                 ),
                 reduced_origin,
             ),
@@ -533,7 +569,10 @@ def _execute_route(
         )
     ro = resolve_root_options(policy.root_options)
     rb = RootExecutionBounds(
-        controls.certificate, controls.attempt, controls.identity_atol
+        controls.certificate,
+        controls.attempt,
+        controls.identity_atol,
+        absorbed=policy.absorbed_options,
     )
     rr = solve_cancelled_root(
         capture,
@@ -558,6 +597,67 @@ def _execute_route(
         rr.stages,
         root_options=rr.root_options,
     )
+
+
+def _execute_absorbed_first(
+    capture: CapturedFit,
+    target_variance: CancelledFamily,
+    controls: CancelledFitControls,
+    options: SolverOptions,
+    *,
+    policy: CancelledFitPolicy,
+    **route: Any,
+) -> _RouteExecution:
+    """Mixed fits: the route from the point solved with every block absorbed.
+
+    The route's own iteration and certificate decide. The absorbed solve's outer
+    steps and evaluations are charged to the route's budget (R42). Where no start
+    is found, the budget left is empty, the speculative route fails by allocation
+    or arithmetic, or it does not certify, the attempt and its attempt-only outputs
+    are released and the route of the base runs unchanged, outside that handler.
+    """
+    kind, _ = route_for_variance(target_variance)
+    found = (
+        absorbed_start(
+            capture,
+            target_variance,
+            gamma_only=kind == "convex_tau2",
+            max_iter=options.max_iter,
+            max_evaluations=options.max_evaluations,
+        )
+        if policy.start is None and kind != "absorbed_tau1"
+        else None
+    )
+    if found is not None:
+        left = (
+            options.max_iter - found.work.outer,
+            options.max_evaluations - found.work.evaluations,
+        )
+        ex: _RouteExecution | None = None
+        if min(left) >= 1:
+            started = replace(policy, start=found.theta)
+            charged = replace(options, max_iter=left[0], max_evaluations=left[1])
+            try:
+                ex = _execute_route(
+                    capture, target_variance, controls, charged, policy=started, **route
+                )
+            except _OPTIONAL_FAILURES:
+                ex = None
+        if ex is not None and ex.status in ("verified", "verified_secondary"):
+            return ex
+        del ex, found
+        provider = route["provider"]
+        provider.reset()
+        provider.wz_shared = None
+        provider.held.clear()
+    return _execute_route(
+        capture, target_variance, controls, options, policy=policy, **route
+    )
+
+
+# Failures of the speculative route from an absorbed start that the base route,
+# rerun from its own start, decides afresh.
+_OPTIONAL_FAILURES = (MemoryError, ArithmeticError, ValueError, np.linalg.LinAlgError)
 
 
 @dataclass(frozen=True, eq=False)
@@ -693,6 +793,13 @@ def fit_cancelled_private(
         gate_applied = _convention_unless_saturated(geometry, gate)
     reserve_certificate(geometry, controls.certificate)
     reserve_inference(geometry, controls.inference)
+    absorbed = (
+        resolve_absorbed_options(policy.absorbed_options)
+        if geometry.structure.block_sizes
+        and gate.adjustment != "wz"
+        and policy.short_group is None
+        else None
+    )
     provider = _ScaleCapture(
         order,
         gate,
@@ -701,8 +808,13 @@ def fit_cancelled_private(
         wz=policy.wz,
         capture=capture,
         share_short_group=policy.short_group is not None,
+        certificate_absorb_sweeps=(
+            absorbed.absorb_max_sweeps
+            if absorbed is not None and absorbed.absorb_acceleration
+            else 0
+        ),
     )
-    ex = _execute_route(
+    ex = _execute_absorbed_first(
         capture,
         target_variance,
         controls,

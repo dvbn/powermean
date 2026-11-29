@@ -20,6 +20,7 @@ import pandas as pd
 
 from powermean.data.request_values import invalid
 from powermean.effects.targets import (
+    CovarianceProjection,
     IntervalKind,
     ReportingContext,
     TargetEstimate,
@@ -32,6 +33,7 @@ from powermean.model.variance import FloatArray
 from powermean.results.effect_design import replayed_target
 from powermean.results.effect_reporting import (
     InfluenceProvider,
+    TargetInfluenceProvider,
     context_metadata,
     target_label,
 )
@@ -71,6 +73,7 @@ class ContrastResult:
     level: float
     ci: IntervalKind
     _influence_provider: InfluenceProvider | None = field(default=None, repr=False)
+    _target_influence: TargetInfluenceProvider | None = field(default=None, repr=False)
 
     @property
     def estimate(self) -> float:
@@ -177,6 +180,8 @@ class ContrastResult:
 
     def influence(self) -> pd.Series[float]:
         """Full target gradient times genuinely retained coefficient contributions."""
+        if self._target_influence is not None:
+            return self._target_influence(self.gradient).rename("regressor configuration contrast")
         if self._influence_provider is None:
             raise SpecificationError(
                 "specification.influence_discarded", {"request": "target influence"}
@@ -203,6 +208,8 @@ def contrast_result(
     level: float = 0.95,
     ci: IntervalKind = "transform",
     influence_provider: InfluenceProvider | None = None,
+    projection: CovarianceProjection | None = None,
+    target_influence: TargetInfluenceProvider | None = None,
 ) -> ContrastResult:
     """Replay two explicit rows and evaluate through the shared effects engine."""
     if ci not in ("transform", "delta"):
@@ -211,7 +218,7 @@ def contrast_result(
     end = _raw_row(after, design.variables)
     rows = pd.DataFrame([dict(start), dict(end)], columns=list(design.variables))
     target = replayed_target(context, design, rows, replay=replay_contrast_design)
-    numeric = evaluate(context, target, level=level, ci=ci)
+    numeric = evaluate(context, target, level=level, ci=ci, projection=projection)
     return ContrastResult(
-        context, numeric, start, end, design.columns, level, ci, influence_provider
+        context, numeric, start, end, design.columns, level, ci, influence_provider, target_influence,
     )

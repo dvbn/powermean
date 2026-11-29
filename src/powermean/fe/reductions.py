@@ -6,19 +6,17 @@ checks they call, ``_integer``, ``_codes`` and ``_values``, and the ``immutable_
 of ``_numeric.py`` that closes them (decision D66: a bounded numerical reduction copied
 from S6 keeps its arithmetic and is verified bit for bit on the same machine;
 ``tools/verify_ports_groups.py``; ``PROVENANCE.md``, Section 20).  Names, checks,
-messages, error states and arithmetic are those of the source. Vectors and matrix
-columns use ``np.bincount``, which adds each group's values in their original row
-order from positive zero. Nonfinite sums replay ``np.add.at``. Log sums still use
-the group maximum and sum the shifted exponentials in row order.
+messages, error states and arithmetic are those of the source. Vectors and the
+matrix fallback use ``np.bincount``. The optional matrix adapter visits rows once.
+Both start each sum at positive zero and add each group's values in original row
+order. Nonfinite sums replay ``np.add.at``. Log sums still use the group maximum
+and sum the shifted exponentials in row order.
 
-Two adaptations, documented here and in ``PROVENANCE.md``, and checked by the tool.
+Two adaptations, documented here and checked by the parity tests.
 
-- No native or automatic dispatch.  The source resolves ``backend="auto"`` to a compiled
-  kernel when one is importable and to NumPy otherwise; this foundation is NumPy only,
-  so the keyword and the resolution are removed and each function is the source's NumPy
-  branch, which is what ``backend="python"`` selects in the source.  A compiled kernel,
-  if one is measured to be needed, arrives behind an explicit adapter that records
-  which implementation ran (``design/11``, Section 5, rules 10 and 16).
+- The public reduction is backend-independent. The native matrix adapter consumes
+  the checked arrays already used by the NumPy route. The fallback remains
+  available when the extension is absent or the layout is unsuitable.
 - Storage.  :func:`immutable_array` keeps its copy in bytes of its own
   (:func:`powermean.model.rows._immutable`), as :mod:`powermean.inference.numeric`
   already does for the same source function, so that the write flag of the result
@@ -39,6 +37,7 @@ code is dropped.  Refusals are the built-in exceptions of the source.
 
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -98,12 +97,18 @@ def immutable_array(value: ArrayLike) -> FloatArray:
     ):
         # The NumPy stub omits the immutable buffer owner of frombuffer views.
         owner: object = value.base
+        while type(owner) is np.ndarray:
+            owner = owner.base
         if type(owner) is bytes and len(owner) == value.nbytes:
-            view: FloatArray = np.frombuffer(owner, dtype=np.float64).reshape(
-                value.shape
-            )
-            view.flags.writeable = False
-            return view
+            try:
+                view: FloatArray = np.frombuffer(owner, dtype=np.float64).reshape(
+                    value.shape
+                )
+            except MemoryError:
+                pass
+            else:
+                view.flags.writeable = False
+                return view
     if np.iscomplexobj(value):
         raise ValueError("value must be real-valued")
     return _immutable(np.asarray(value, dtype=np.float64))
@@ -182,10 +187,25 @@ def group_sum(values: ArrayLike, codes: ArrayLike, count: int) -> FloatArray:
 
 
 _BINCOUNT = np.bincount
+_MIN_NATIVE_MATRIX_ELEMENTS = 4096
+_MAX_ARRAY_BYTES = np.iinfo(np.intp).max
+
+
+@cache
+def _native_group_sum_rows() -> _NativeRows | None:
+    """Find the optional unchecked matrix kernel once."""
+    try:
+        from powermean._native.iols._kernel_cpp import (  # type: ignore[import-not-found]  # noqa: PLC0415
+            _group_sum_rows,
+        )
+    except ImportError:
+        return None
+    kernel: _NativeRows = _group_sum_rows
+    return kernel
 
 
 def _sum_rows(a: FloatArray, c: IntArray, count: int) -> FloatArray:
-    """The row-order sums after input preparation; a matrix one column at a time.
+    """The row-order sums after input preparation.
 
     For each column, ``np.bincount`` adds the rows of every group in their order to a
     positive zero, the additions of ``np.add.at``, so the sums are the same doubles.
@@ -205,8 +225,22 @@ def _sum_rows(a: FloatArray, c: IntArray, count: int) -> FloatArray:
 
 
 def _column_sums(a: FloatArray, c: IntArray, count: int) -> FloatArray:
-    """Per column, the row-order sums of every group by ``np.bincount``, unchecked."""
-    out = np.empty((count, a.shape[1]))
+    """Sum the columns of an already checked matrix in original row order."""
+    columns = a.shape[1]
+    if (
+        a.size >= _MIN_NATIVE_MATRIX_ELEMENTS
+        and columns > 1
+        and count <= _MAX_ARRAY_BYTES // (a.itemsize * columns)
+        and np.bincount is _BINCOUNT
+        and a.flags.c_contiguous
+        and a.flags.aligned
+        and c.flags.c_contiguous
+        and c.flags.aligned
+    ):
+        native = _native_group_sum_rows()
+        if native is not None:
+            return native(a, c, count)
+    out = np.empty((count, columns))
     with np.errstate(over="ignore", invalid="ignore"):
         for j in range(a.shape[1]):
             out[:, j] = np.bincount(c, weights=a[:, j], minlength=count)

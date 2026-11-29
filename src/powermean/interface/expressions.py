@@ -108,7 +108,7 @@ def evaluate_expression(expression: str, data: pd.DataFrame, argument: str) -> D
     spec = getattr(matrix, "model_spec", None)
     if not isinstance(spec, formulaic.ModelSpec):
         raise _invalid(argument, expression)
-    design = _design(spec, matrix, working, data.index)
+    design = _design(spec, matrix, working, data)
     if len(design.columns) != 1:
         raise _invalid(argument, expression)
     return design

@@ -8,8 +8,8 @@ the continuation fallback) and 7; ``DESIGN.md``, Sections 3.4 (a selected local 
 certified as a regular root, not as unique), 6.2 and 6.3; the human approval of 31
 October 2026 of the nearest-convex start (PPML below 1, Gamma above 2, on the same
 sample and formulation; the cancelled and mixed Gamma start unchanged; caller starts
-kept).  The convex Newton solver, its start, options and certificate are unchanged and
-never see a variance outside ``[1, 2]``.
+kept). Direct convex fits keep their solver, start, options and certificate. A root
+initializer runs the same convex solver with native convergence and retry=0 (R41).
 
 The steps of :func:`solve_joint_root`, in order:
 
@@ -17,10 +17,10 @@ The steps of :func:`solve_joint_root`, in order:
    certified, and no continuation leaves from it.  Otherwise the nearest convex member
    of the family is fitted on the same system (the same rows, scaled design, offset
    and weights; no row dropped, added or reselected) by the unchanged convex Newton
-   solver from its unchanged automatic start, and concluded by the unchanged convex
-   certificate with the fit's own reported-scale provider.  An automatic start without
+   solver from its unchanged automatic start, with native convergence and no start
+   certificate or assessment-driven retry (R41). An automatic start without
    a finite value ends the fit there, as on the convex route.
-2. The merit metric.  From a caller's start or a certified initializer, the lower
+2. The merit metric. From a caller's start or a converged initializer, the lower
    Cholesky factor of the fixed metric at that start: ``"gamma"`` (the default), the
    observed bread of the Gamma equation of the same system, ``X' diag(a z/m) X``; or
    ``"gram"``, the Gram matrix ``X'X`` of the active scaled design, as the cancelled
@@ -38,7 +38,7 @@ The steps of :func:`solve_joint_root`, in order:
    equation, with the status that the accepted rules
    (:func:`powermean.solve.status.compose_status`) give that certificate and the
    native reason of the retained attempt. Where no root stage opened (the automatic
-   initializer was not certified, or the metric could not be factorized) the
+   initializer was not converged, or the metric could not be factorized) the
    initializer's point is certified on the target equation for diagnosis without the
    reported scale, since no selected root exists whose standard errors could enter
    the coefficient gate.  The status is then the initializer's own; for a metric
@@ -57,14 +57,20 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
+from typing import Literal
 
 import numpy as np
 
 from powermean.fe._cancel_storage import FloatStorage
 from powermean.fe.admission_records import WorkLog
-from powermean.model.rows import RowEvaluation, _immutable, evaluate_rows
+from powermean.model.rows import (
+    RowEvaluation,
+    _immutable,
+    evaluate_criterion,
+    evaluate_rows,
+)
 from powermean.model.variance import (
     CancelledFamily,
     FloatArray,
@@ -81,12 +87,15 @@ from powermean.solve.cancelled_certificate import whitened_score
 from powermean.solve.cancelled_records import MeritMetric, RootOptions
 from powermean.solve.certificate import (
     Certificate,
-    CertificateAssessor,
     assessment,
     certify,
     outside_convex,
 )
-from powermean.solve.factorization import factorize, symmetric_cholesky
+from powermean.solve.factorization import (
+    SingularJacobianError,
+    factorize,
+    symmetric_cholesky,
+)
 from powermean.solve.joint_root_records import (
     InitializerKind,
     JointRootCandidate,
@@ -96,22 +105,27 @@ from powermean.solve.joint_root_records import (
     StageSummary,
 )
 from powermean.solve.newton_convex import solve as newton_solve
-from powermean.solve.newton_trace import NativeReason, Timing
+from powermean.solve.newton_trace import NativeReason, NewtonCandidate, Timing
 from powermean.solve.no_point import StartFailure
-from powermean.solve.options import SolverOptions
+from powermean.solve.options import SolverOptions, root_initializer_options
 from powermean.solve.reported import ReportedScaleProvider
 from powermean.solve.root_kernel import (
+    PathEnd,
     RootBudget,
     RootKernel,
     RootRun,
     StageOutcome,
     Whitened,
-    run_continuation,
-    run_root_stage,
+    run_path,
 )
 from powermean.solve.starts import Start, automatic_start
-from powermean.solve.status import Conclusion, Status, compose_status, conclude
-from powermean.systems.joint import JointSystem, _weighted_moment, _weighted_product
+from powermean.solve.status import NATIVE_STATUS, Conclusion, Status, compose_status
+from powermean.systems.joint import (
+    JointSystem,
+    _weighted_criterion,
+    _weighted_moment,
+    _weighted_product,
+)
 
 # The nearest convex members of the power family (file 02, Section 6).
 PPML = PowerVariance(1.0)
@@ -155,6 +169,8 @@ class JointPoint:
     theta: FloatArray
     score: FloatArray
     rows: RowEvaluation
+    index: FloatArray
+    criterion: float
 
 
 def equations_of(
@@ -171,15 +187,32 @@ def equations_of(
         q = system._index(coefficients)
         rows = evaluate_rows(system.active_z, q, variance=variance)
         score = _weighted_moment(
-            system.active_design, system.active_weights, rows.score
+            system.active_design,
+            system.active_weights,
+            rows.score,
+            compensated=outside_convex(variance),
         )
-        return JointPoint(_immutable(coefficients), score, rows)
+        terms = evaluate_criterion(system.active_z, q, variance=variance)
+        value = _weighted_criterion(system.active_weights, terms)
+        return JointPoint(_immutable(coefficients), score, rows, q, value)
 
     return equations
 
 
-def _bread(system: JointSystem, rows: RowEvaluation) -> FloatArray:
-    """The observed bread ``C = X' diag(a c) X`` of the rows, as the system forms it."""
+def _bread(
+    system: JointSystem, rows: RowEvaluation, *, expected: bool = False
+) -> FloatArray:
+    """The observed bread ``C = X' diag(a c) X`` of the rows, as the system forms it.
+
+    With ``expected``, the expected curvature ``F = X' diag(a w) X``.
+    """
+    if expected:
+        return _weighted_product(
+            system.active_design,
+            system.active_weights,
+            rows.fisher_curvature,
+            "expected curvature",
+        )
     return _weighted_product(
         system.active_design,
         system.active_weights,
@@ -189,17 +222,47 @@ def _bread(system: JointSystem, rows: RowEvaluation) -> FloatArray:
 
 
 def direction_of(
-    system: JointSystem, rcond_min: float, work: WorkLog
+    system: JointSystem, rcond_min: float, work: WorkLog, *, newton_only: bool = False
 ) -> Callable[[JointPoint], FloatArray]:
-    """The root-Newton step ``C delta = S`` by the equilibrated LU of the actual ``C``.
+    """The step of the single damped Newton (R48): ``C delta = S`` or ``F delta = S``.
 
-    ``SingularJacobianError`` (an exact zero row or column, a singular factor or
-    ``rcond <= rcond_min``) and ``FloatingPointError`` reach the attempt, which stops
-    with ``factorization_failure`` or ``numerical_breakdown``.
+    The observed bread ``C`` where its symmetric part has a Cholesky factor;
+    otherwise the expected curvature ``F = X' diag(a w) X``, positive definite on a
+    full-rank design, except with ``newton_only`` (the stages of the path in the
+    power), where a ``C`` without a Cholesky factor fails the stage.  The step is
+    solved by the equilibrated LU of the chosen matrix
+    (:func:`~powermean.solve.factorization.factorize`), with its conditioning test.
+    ``SingularJacobianError`` (an ``F`` without a Cholesky factor, an exact zero
+    row or column, a singular factor or ``rcond <= rcond_min``) and
+    ``FloatingPointError`` reach the attempt, which stops with
+    ``factorization_failure`` or ``numerical_breakdown``.
     """
 
-    def direction(state: JointPoint) -> FloatArray:
+    def chosen(state: JointPoint) -> FloatArray:
         matrix = work.run("root_bread", lambda: _bread(system, state.rows))
+        try:
+            work.run("root_cholesky", lambda: symmetric_cholesky(matrix))
+        except np.linalg.LinAlgError as error:
+            if newton_only:
+                raise SingularJacobianError(
+                    "the Newton step of a path stage met an observed curvature "
+                    f"that is not positive definite: {error}"
+                ) from error
+        else:
+            return matrix
+        expected = work.run(
+            "root_expected", lambda: _bread(system, state.rows, expected=True)
+        )
+        try:
+            work.run("root_cholesky", lambda: symmetric_cholesky(expected))
+        except np.linalg.LinAlgError as error:
+            raise SingularJacobianError(
+                f"the expected curvature is not positive definite: {error}"
+            ) from error
+        return expected
+
+    def direction(state: JointPoint) -> FloatArray:
+        matrix = chosen(state)
         factor = work.run("root_lu", lambda: factorize(matrix, rcond_min))
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             delta = work.run("root_direction_solve", lambda: factor.solve(state.score))
@@ -351,6 +414,27 @@ def _check(
         raise ValueError("start must have one value per column of the design")
 
 
+def initializer_convergence(
+    candidate: NewtonCandidate,
+) -> tuple[bool, Status | Literal["converged"]]:
+    """The same native stop and finite point required of an ordinary root start."""
+    reason = candidate.attempts[candidate.retained].reason
+    if reason == "native_stop":
+        state = candidate.state
+        if (
+            state.raw_prediction is not None
+            and state.loss is not None
+            and state.gradient is not None
+            and np.isfinite(candidate.coefficients).all()
+            and np.isfinite(state.raw_prediction).all()
+            and np.isfinite(state.loss)
+            and np.isfinite(state.gradient).all()
+        ):
+            return True, "converged"
+        return False, "nonfinite"
+    return False, NATIVE_STATUS[reason]
+
+
 def _initializer(
     fit: _Fit, start: Start | None, intercept: int | None
 ) -> JointRootInitializer | StartFailure:
@@ -369,21 +453,21 @@ def _initializer(
         with np.errstate(over="ignore"):
             mean = float(np.mean(convex.active_z))
         return StartFailure(message=str(error), mean=mean, intercept=intercept)
-    assess = CertificateAssessor(reported=fit.reported, frequency=fit.frequency)
-    candidate = newton_solve(convex, opening, fit.options, assess=assess)
-    concluded = conclude(
-        convex, candidate, reported=fit.reported, frequency=fit.frequency
+    candidate = newton_solve(
+        convex, opening, root_initializer_options(fit.options),
+        assess=None, _native_opening=True,
     )
-    certificate = concluded.certificate
+    converged, status = initializer_convergence(candidate)
+    reason = candidate.attempts[candidate.retained].reason
     return JointRootInitializer(
         kind,
         variance,
-        certificate.accepted,
-        concluded.status,
-        concluded.reason,
-        FloatStorage.store(certificate.gamma),
+        converged,
+        status,
+        reason,
+        FloatStorage.store(candidate.coefficients),
         candidate,
-        certificate,
+        None,
     )
 
 
@@ -392,11 +476,11 @@ def _merit(
 ) -> tuple[FloatArray | None, NativeReason]:
     """The fixed merit factor at the start, or ``None`` with the reason of its absence.
 
-    An uncertified automatic initializer runs no root solve: its own native reason.
+    An unconverged automatic initializer runs no root solve: its own native reason.
     A metric that is not positive definite is a ``factorization_failure``; one whose
     matrix cannot be formed in range a ``numerical_breakdown``.
     """
-    if initializer.kind != "user_start" and not initializer.certified:
+    if initializer.kind != "user_start" and not initializer.converged:
         if initializer.reason is None:
             raise ValueError("an automatic initializer keeps its native reason")
         return None, initializer.reason
@@ -427,7 +511,7 @@ def joint_root_status(
 
     With a root stage (including a zero-step exact root), the accepted composition of
     the target certificate and the
-    native reason.  Without, the uncertified initializer's own status; else, where the
+    native reason. Without, the unconverged initializer's own status; else, where the
     merit metric could not be formed at the start, ``nonfinite`` if the target
     equation is not representable there and ``singular_system`` otherwise, as the
     cancelled solver reports a merit metric that does not factorize.
@@ -435,8 +519,8 @@ def joint_root_status(
     if candidate.stages:
         return compose_status(certificate, candidate.reason)
     initializer = candidate.initializer
-    if initializer.kind != "user_start" and not initializer.certified:
-        if initializer.status is None:
+    if initializer.kind != "user_start" and not initializer.converged:
+        if initializer.status is None or initializer.status == "converged":
             raise ValueError("an automatic initializer keeps its status")
         return initializer.status
     if "evaluation" in certificate.strict:
@@ -534,8 +618,8 @@ def _stage(outcome: StageOutcome[Certificate]) -> JointRootStage:
 
 def _root(
     fit: _Fit, initializer: JointRootInitializer, merit: FloatArray
-) -> tuple[tuple[StageOutcome[Certificate], ...], int, bool, Certificate]:
-    """The stages, the target stage's index, continuation and the target certificate."""
+) -> tuple[tuple[StageOutcome[Certificate], ...], int, PathEnd, Certificate]:
+    """The stages, the target stage's index, how the path ended, its certificate."""
     target = fit.system.variance
     if not isinstance(target, PowerVariance):
         raise TypeError(NOT_ROOT)
@@ -553,6 +637,8 @@ def _root(
     def unit(variance: CancelledFamily) -> float:
         return score_unit(system.active_z, system.active_weights, variance)
 
+    start = initializer.point
+    opening = equations_of(system)(start, target).index
     kernel = RootKernel(
         equations_of(system),
         direction_of(system, options.rcond_min, work),
@@ -563,19 +649,63 @@ def _root(
         work,
         unit,
         certified_stop=True,
+        criterion=_criterion,
+        runaway=runaway_stop(system.active_z, system.active_weights, target, opening),
     )
     iterations = RootBudget(max(0, options.max_iter - initializer.iterations))
-    run = RootRun(kernel, iterations, certifier, initializer.certified)
-    direct = run_root_stage(run, target, initializer.point)
+    run = RootRun(kernel, iterations, certifier, initializer.converged)
     _, origin = nearest_convex(target)
-    stages, final, used = run_continuation(
-        run, target, initializer.point, direct, origin=origin.tau
+    # D1 (R41, R67): the path in the power is the outer algorithm; the direct stage
+    # at the target runs only where the path ends before it.
+    newton = direction_of(system, options.rcond_min, work, newton_only=True)
+    corrector = replace(run, kernel=replace(kernel, direction=newton))
+    stages, final, ended = run_path(
+        run, target, initializer.point, origin=origin.tau, corrector=corrector
     )
-    certificate = final.certified
-    if used and stages[-1].variance != target:
-        certificate = certifier.certify(target, certificate.gamma)
     index = next(position for position, stage in enumerate(stages) if stage is final)
-    return stages, index, used, certificate
+    return stages, index, ended, final.certified
+
+
+def _criterion(state: JointPoint) -> float:
+    """``L = sum a l`` of the state, the measure of progress (R48)."""
+    return state.criterion
+
+
+# The runaway stop above tau = 2 with zero outcomes (R48 study, Question 3): the
+# criterion is unbounded below there, and a fit ends once some zero row's index is
+# more than this many units below its value at the start of the root solve.
+RUNAWAY_DROP = 12.0
+
+
+def runaway_stop(
+    z: FloatArray,
+    weights: FloatArray,
+    variance: PowerVariance,
+    opening: FloatArray,
+) -> Callable[[JointPoint], str] | None:
+    """The runaway stop of the rows of zero outcome above ``tau = 2``, or ``None``.
+
+    ``opening`` is the index of the active rows at the start of the root solve (the
+    Gamma fit, or a caller's start).  Below ``tau = 1`` and without zero outcomes
+    on rows of positive weight there is no stop.
+    """
+    zero = (z == 0) & (weights > 0)
+    if not (variance.tau > 2.0 and zero.any()):
+        return None
+    start = np.array(opening[zero], dtype=np.float64)
+
+    def stop(state: JointPoint) -> str:
+        with np.errstate(all="ignore"):
+            drop = float(np.min(state.index[zero] - start))
+        if not drop < -RUNAWAY_DROP:
+            return ""
+        return (
+            f"runaway stop: the index of a zero-outcome row fell {-drop:.3g} below "
+            f"its value at the start (limit {RUNAWAY_DROP:g}); the criterion is "
+            "unbounded below on this sample"
+        )
+
+    return stop
 
 
 def solve_joint_root(
@@ -635,7 +765,8 @@ def solve_joint_root(
     merit, absence = _merit(fit, initializer)
     if merit is None:
         return _without_root(fit, initializer, start, absence)
-    stages, index, used, certificate = _root(fit, initializer, merit)
+    stages, index, ended, certificate = _root(fit, initializer, merit)
+    used = len(stages) > 1
     final = stages[index]
     reason = final.attempts[final.retained].native
     candidate = JointRootCandidate(
@@ -652,5 +783,6 @@ def solve_joint_root(
         reason=reason,
         work=fit.work.snapshot(),
         timing=fit.timing(),
+        path_end=ended,
     )
     return _root_conclusion(candidate, certificate, stages)

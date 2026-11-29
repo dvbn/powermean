@@ -44,8 +44,8 @@ Adaptation of ``moments/mean.py`` of pyiols (source S6 of ``design/06_reuse_map.
 ``MeanScore``: its methods, the fields of its ``ScoreEvaluation`` and the order of its
 products ``X' r``, ``X' (X * c[:, None])`` and ``X * r[:, None]`` are kept.  S6
 divides by the number of rows and has no weights and no criterion; here the weight is
-inside the row term, so at unit weights ``S / n``, ``-C / n`` and ``-H / n`` are the
-S6 values bit for bit for identical rows (``tools/verify_ports_joint.py``).  The rows
+inside the row term. For exterior powers, the moment sums the same row products
+accurately when terms of opposite sign cancel across rows. The rows
 are those of :mod:`powermean.model.rows`, and ``evaluate`` returns the record of
 ``DESIGN.md``, Section 5.3, not the rows alone (``PROVENANCE.md``, Section 5).
 """
@@ -53,7 +53,10 @@ are those of :mod:`powermean.model.rows`, and ``evaluate`` returns the record of
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass, field
+from functools import cache
 from typing import Protocol, runtime_checkable
 
 import numpy as np
@@ -72,6 +75,7 @@ from powermean.model.variance import (
     PowerVariance,
     _finite_array,
     _finite_result,
+    outside_convex,
 )
 
 IndexArray = NDArray[np.intp]
@@ -137,12 +141,81 @@ def _negative(matrix: FloatArray) -> FloatArray:
 
 
 def _weighted_moment(
-    design: FloatArray, weights: FloatArray, residual: FloatArray
+    design: FloatArray,
+    weights: FloatArray,
+    residual: FloatArray,
+    *,
+    compensated: bool = False,
 ) -> FloatArray:
-    """``S = X'(a r)``; S6 forms ``X' r``, and the weight multiplies ``r`` first."""
+    """``S = X'(a r)``; the weight multiplies ``r`` before projection."""
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        value: FloatArray = design.T @ (weights * residual)
+        weighted = weights * residual
+        if compensated:
+            value = _signed_moment(design, weighted)
+        else:
+            value = design.T @ weighted
     return _immutable(_finite_result(value, "moment"))
+
+
+@cache
+def _native_product_limbs() -> Callable[[FloatArray, FloatArray], NDArray[np.int64]] | None:
+    """Use the compiled projection when the optional extension provides it."""
+    try:
+        from powermean._native.iols._kernel_cpp import _signed_product_limbs
+    except ImportError:
+        return None
+    return _signed_product_limbs
+
+
+def _signed_moment(design: FloatArray, weighted: FloatArray) -> FloatArray:
+    """Round each accurately summed score once on the Newton and check paths."""
+    product_limbs = _native_product_limbs()
+    if (product_limbs is not None and len(weighted) <= 1 << 31
+            and design.flags.c_contiguous and design.flags.aligned
+            and weighted.flags.c_contiguous and weighted.flags.aligned):
+        try:
+            columns = product_limbs(design, weighted)
+        except ValueError as error:
+            raise FloatingPointError(str(error)) from error
+        return np.array([
+            _round_score(sum(int(limbs[i]) << (32*int(i)) for i in np.flatnonzero(limbs)), 1074)
+            for limbs in columns
+        ])
+    return np.array([_sum_products(column * weighted) for column in design.T])
+
+
+def _sum_products(products: FloatArray) -> float:
+    """Sum the column's rounded products exactly, reusing its buffer as scratch."""
+    # frexp writes x = f * 2**e, with 53 bits in f and e >= -1073. Split
+    # f into signed integer digits of 26 and 27 bits. Within a block every
+    # partial bin sum fits in 53 bits even with all signs equal. Across
+    # exponents and blocks Python integers preserve cancellation and range.
+    block_rows = 1 << 20
+    total = 0
+    for start in range(0, len(products), block_rows):
+        part = products[start : start + block_rows]
+        exponent = np.empty(part.size, dtype=np.intp)
+        np.frexp(part, out=(part, exponent))
+        if not np.isfinite(part).all():
+            raise FloatingPointError("moment has a nonfinite row product")
+        exponent += 1073
+        part *= 2.0**26
+        head = np.trunc(part)
+        part -= head
+        part *= 2.0**27
+        high = np.bincount(exponent, weights=head)
+        low = np.bincount(exponent, weights=part)
+        for i in np.flatnonzero((high != 0) | (low != 0)):
+            digit = (int(high[i]) << 27) + int(low[i])
+            total += digit << int(i)
+    return _round_score(total, 1073 + 53)
+
+
+def _round_score(total: int, denominator_shift: int) -> float:
+    try:
+        return total / (1 << denominator_shift)
+    except OverflowError as error:
+        raise FloatingPointError("moment is not representable in float64") from error
 
 
 def _weighted_product(
@@ -297,6 +370,8 @@ class JointSystem:
     active_offset: FloatArray = field(repr=False)
     active_weights: FloatArray = field(repr=False)
     active_exposure: FloatArray | None = field(repr=False)
+    _at_point: tuple[FloatArray, RowEvaluation | str] | None = field(repr=False)
+    component_score: float = field(repr=False)
 
     def __init__(
         self,
@@ -340,6 +415,29 @@ class JointSystem:
         units = SamplingUnits(_positions(active), _positions(~active), int(active.size))
         object.__setattr__(self, "variance", variance)
         object.__setattr__(self, "units", units)
+        object.__setattr__(self, "_at_point", None)
+        object.__setattr__(self, "component_score", 0.)
+
+    def at_point(
+        self, coefficients: FloatArray, rows: RowEvaluation | str, *, component_score: float = 0.,
+    ) -> JointSystem:
+        """Use the represented rows or their evaluation error at this point."""
+        if not isinstance(rows, str) and rows.score.shape != self.active_z.shape:
+            raise ValueError("point rows must match the active equation")
+        point = copy(self)
+        object.__setattr__(point, "_at_point", (_immutable(self._coefficients(coefficients)), rows))
+        object.__setattr__(point, "component_score", component_score)
+        return point
+
+    def _point_rows(self, coefficients: FloatArray) -> RowEvaluation | None:
+        if self._at_point is None:
+            return None
+        expected, rows = self._at_point
+        if not np.array_equal(coefficients, expected):
+            raise ValueError("coefficients must name the represented point")
+        if isinstance(rows, str):
+            raise FloatingPointError(rows)
+        return rows
 
     @property
     def dimension(self) -> int:
@@ -355,12 +453,18 @@ class JointSystem:
 
     def _index(self, coefficients: FloatArray) -> FloatArray:
         """``q = X gamma + o`` on the active rows, as S6 forms it."""
+        rows = self._point_rows(coefficients)
+        if rows is not None:
+            return rows.log_mean
         with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             q: FloatArray = self.active_design @ coefficients + self.active_offset
         return _finite_result(q, "index")
 
     def _rows(self, coefficients: FloatArray) -> RowEvaluation:
         """The rows of :func:`powermean.model.rows.evaluate_rows` at the index."""
+        rows = self._point_rows(coefficients)
+        if rows is not None:
+            return rows
         if self.active_exposure is not None:
             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 linear = self.active_design @ coefficients
@@ -379,7 +483,12 @@ class JointSystem:
 
     def _moment(self, rows: RowEvaluation) -> FloatArray:
         """``S`` from the score residuals of the rows."""
-        return _weighted_moment(self.active_design, self.active_weights, rows.score)
+        return _weighted_moment(
+            self.active_design,
+            self.active_weights,
+            rows.score,
+            compensated=outside_convex(self.variance),
+        )
 
     def _bread(self, rows: RowEvaluation) -> FloatArray:
         """``C`` from the curvature weights of the rows."""

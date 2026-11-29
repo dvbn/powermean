@@ -142,7 +142,7 @@ stage path.
 
 The [root record](../../src/powermean/solve/cancelled_records.py), shared by
 cancellation and the selected-root routes, has `root_armijo=1e-4`,
-`root_max_backtracks=60`, `root_max_iter=200`, `merit_metric="gamma"`,
+`root_max_backtracks=60`, `root_max_iter=10000`, `merit_metric="gamma"`,
 `continuation="fallback"` and `continuation_step=0.5`.
 These specify a root procedure, not permission to change the estimator after
 failure. This table does not claim broad scientific validation of every
@@ -217,7 +217,9 @@ cancellation, `cancel` must name that pair block. The returned
 
 Joint and cancelled calls accept robust, named HC (`"HC0"` to `"HC5"` and
 `"HC4m"`) and one-way or multiway cluster requests, subject to the method's
-requirements. Cancelled calls use observed bread. A named HC request on a
+requirements. Cancelled calls use observed bread. On a cancelled call,
+`"robust"` is the observation-level covariance of a joint call, with the same
+counts and factor; the default is the cluster on the cancelled block. A named HC request on a
 cancelled call is evaluated once at the accepted point, with or without
 `bias_correction`.
 

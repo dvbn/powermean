@@ -98,9 +98,10 @@ bytes, equal counts or an equal fingerprint therefore authenticate nothing, and
   stage carries no reported scale and no acceptance (an exact root may take zero
   steps in an actual stage); the initializer is the
   caller's start where one was requested, else the nearest convex fit of the rule,
-  whose certificate reproduces the fresh evaluation of the convex equation of THIS
-  sample (the same rows, design, offset and weights) at its point with the fit's
-  controls, and whose candidate, status and reason are that certificate's; the root
+  whose native candidate, convergence, controls and point bind to this sample. R41
+  keeps no initializer certificate: its fresh averaged gradient is checked with the
+  actual native provider and unchanged unit-scaled tolerance, without inference;
+  the root
   solve opened at the initializer's point; and its merit factor is the one that the
   requested metric gives afresh at that point.  The certificate's curvature gate is
   the equation's own: required for a convex variance, waived outside ``[1, 2]``.
@@ -110,9 +111,10 @@ accepted rules give a status from the gates alone where they do (``verified``,
 ``verified_secondary``, ``nonfinite``, ``singular_system``); a finite, regular point
 that fails the score, the index or the coefficient gate has no status without the
 native reason of its solve, and the handoff refuses it rather than invent one (file
-02, Section 7).  Native solver success is not certification: only the certificate's
-level makes a point certified.  Failed candidates keep their last state and their
-diagnostics; their inference is withheld by the result.  A bare linear candidate
+02, Section 7). Native solver success is not certification. A positive-only ordinary
+solve can also verify its point with a row check when only the SE-relative stopping
+gate failed, in which case inference is missing. Failed candidates keep their last
+state and diagnostics; their inference is withheld by the result. A bare linear candidate
 handed over without its conclusion keeps no certificate and no status, as at task
 M0.21, and the result reports its point without inference.
 
@@ -133,6 +135,7 @@ from __future__ import annotations
 
 import functools
 import math
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
@@ -148,12 +151,18 @@ from powermean.formula.frame import Design
 from powermean.inference.convention import reported_covariance
 from powermean.inference.hc import LinearSolve, linear_request, solve_request
 from powermean.inference.provider import direct_standard_errors
+from powermean.model.log_affine import LogDisplacement
 from powermean.model.matrix import MomentJacobianRankError
 from powermean.model.order import IndexArray
 from powermean.model.order_scale import OrderScale
+from powermean.model.represented_point import RepresentedPoint, represented_system
 from powermean.model.variance import FloatArray, NB2Variance, PowerVariance
 from powermean.results.binding import check_sample, refuse
-from powermean.results.ordinary_support import gamma_problem, replay_separation
+from powermean.results.ordinary_support import (
+    gamma_problem,
+    replay_light,
+    replay_separation,
+)
 from powermean.results.owned import (
     owned_array,
     owned_candidate,
@@ -170,12 +179,14 @@ from powermean.results.point import (
     joint_provider,
     linear_certified_point,
     linear_point,
+    linear_provider,
     power_point,
 )
 from powermean.results.retained import (
     AnyCandidate,
     AnyCertificate,
     FitStatus,
+    LinearDisplacementOrigin,
     RetainedFit,
 )
 from powermean.results.retained_gamma import RetainedGammaResult, snapshot_gamma_result
@@ -205,6 +216,7 @@ from powermean.solve.iols.options import (
     options_to_kernel_control,
 )
 from powermean.solve.joint_root import (
+    initializer_convergence,
     joint_root_status,
     merit_factor,
     nearest_convex,
@@ -218,17 +230,34 @@ from powermean.solve.joint_root_records import (
     StageSummary,
 )
 from powermean.solve.linear import LinearCandidate
+from powermean.solve.linear import solve as solve_linear
 from powermean.solve.linear_certificate import LinearCertificate
 from powermean.solve.linear_evaluation import LinearEvaluation, LinearProblem
-from powermean.solve.linear_status import LinearConclusion, linear_status
-from powermean.solve.newton_trace import NativeReason, NewtonCandidate
+from powermean.solve.linear_status import (
+    LinearConclusion,
+    conclude_linear,
+    linear_status,
+)
+from powermean.solve.newton_convex import native_start_gradient
+from powermean.solve.newton_trace import NativeReason, NewtonAttempt, NewtonCandidate
 from powermean.solve.no_point import StartFailure
-from powermean.solve.options import SolverOptions, resolve_options
+from powermean.solve.options import (
+    SolverOptions,
+    resolve_options,
+    root_initializer_options,
+)
 from powermean.solve.reported import ReportedScale
+from powermean.solve.root_kernel import (
+    RUNAWAY_PREFIX,
+    PathStage,
+    path_max_stages,
+    replay_path,
+)
 from powermean.solve.starts import automatic_start
 from powermean.solve.status import Conclusion, Status, compose_status
 from powermean.solve.support import SupportResult
 from powermean.solve.support_gamma import GammaResult
+from powermean.solve.support_light import LightScreen
 from powermean.systems.joint import JointEvaluation, JointSystem
 
 # The arrays of an evaluation that the fresh evaluation must reproduce exactly.
@@ -317,6 +346,11 @@ class Handoff:
     linear_solve: LinearSolve | None = None
     support: tuple[SupportResult, ...] = ()
     recession: GammaResult | None = None
+    # R60, R61, R68: the light screens that removed the separated rows of a sample
+    # without fixed effects at sample_analysis="light" (no exact evidence).
+    light: tuple[LightScreen, ...] = ()
+    # R61, R80: the pre-solve analysis that ran ("light", "light_flagged", "exact").
+    sample_analysis: str | None = None
 
 
 # ----------------------------------------------------------------- the refusals
@@ -362,6 +396,12 @@ def _check_types(handoff: Handoff) -> None:
         type(step) is not SupportResult for step in handoff.support
     ):
         raise TypeError("support must be a tuple of SupportResult records")
+    if type(handoff.light) is not tuple or any(
+        type(screen) is not LightScreen for screen in handoff.light
+    ):
+        raise TypeError("light must be a tuple of LightScreen records")
+    if handoff.light and (handoff.support or handoff.recession is not None):
+        raise _refuse("light screens and exact evidence are exclusive")
     _check_routes(handoff)
 
 
@@ -385,7 +425,9 @@ def _check_routes(handoff: Handoff) -> None:
         raise _refuse("the linear route takes the candidate of the linear path")
 
 
-def system_of(estimator: Estimator, sample: OrderSample) -> JointSystem:
+def system_of(
+    estimator: Estimator, sample: OrderSample, *, precise: RepresentedPoint | None = None,
+) -> JointSystem:
     """The joint system of the retained problem: the equation that was solved.
 
     The transformed response and offset, the scaled design, the working variance of
@@ -399,7 +441,7 @@ def system_of(estimator: Estimator, sample: OrderSample) -> JointSystem:
         and variance.tau == 1.0
         else None
     )
-    return JointSystem(
+    system = JointSystem(
         sample.problem.response,
         sample.design.matrix,
         variance=variance,
@@ -407,9 +449,47 @@ def system_of(estimator: Estimator, sample: OrderSample) -> JointSystem:
         weights=sample.data.weight_values,
         exposure=exposure,
     )
+    return represented_system(system, sample, precise)
 
 
-def linear_problem_of(sample: OrderSample) -> LinearProblem:
+def offset_equation(sample: OrderSample, has_offset: bool) -> OrderSample:
+    """Form one log response from the original offset or exposure on retained rows."""
+    data = sample.data
+    if data.exposure is not None:
+        from powermean.model.log_affine import log_ratio
+
+        target = log_ratio(data.y, data.exposure)
+    elif has_offset and sample.problem.offset.any():
+        from powermean.model.log_affine import original_residual
+
+        target = original_residual(data.y, sample.problem.offset)
+    else:
+        return sample
+    equation = replace(
+        sample.problem, response=owned_array(target), offset=owned_array(np.zeros_like(target))
+    )
+    return replace(sample, problem=equation)
+
+
+def linear_equation(sample: OrderSample, has_offset: bool) -> tuple[OrderSample, LogDisplacement | None]:
+    """Remove an exactly affine offset before solving if subtraction loses the response."""
+    offset = sample.data.offset
+    if has_offset and len(offset):
+        spread = float(np.max(np.abs(offset)))
+        response = max(float(np.max(np.abs(sample.problem.response))), np.finfo(float).eps)
+        if spread * np.sqrt(np.finfo(float).eps) > response:
+            chart = LogDisplacement(
+                sample.data.y, offset, sample.data.design, np.zeros_like(sample.design.scale),
+                sample.design.scale, remove_offset=True,
+            )
+            if chart.exact_origin is not None:
+                working = displacement_sample(sample, chart)
+                if chart.origin_scope == "offset" or np.max(np.abs(working.problem.response)) < spread:
+                    return working, chart
+    return offset_equation(sample, has_offset), None
+
+
+def linear_problem_of(sample: OrderSample, chart: LogDisplacement | None = None) -> LinearProblem:
     """The original linear equation of the retained problem (``omega = 0``).
 
     The log response, the scaled design, the raw offset and the raw weights, as the
@@ -420,10 +500,11 @@ def linear_problem_of(sample: OrderSample) -> LinearProblem:
         sample.design.matrix,
         offset=sample.problem.offset,
         weights=sample.data.weight_values,
+        _chart=chart,
     )
 
 
-def linear_solve_of(sample: OrderSample) -> LinearSolve:
+def linear_solve_of(sample: OrderSample, chart: LogDisplacement | None = None) -> LinearSolve:
     """The accepted least-squares solve of the retained problem, captured with it.
 
     The log response, the scaled design, the raw offset and the raw weights that the
@@ -441,6 +522,7 @@ def linear_solve_of(sample: OrderSample) -> LinearSolve:
             offset=sample.problem.offset,
             weights=sample.data.weight_values,
             frequency=frequency_of(sample),
+            _chart=chart,
         )
     )
 
@@ -487,6 +569,15 @@ def _check_linear_solve(
     bit for bit.  Nothing is solved here.
     """
     request = solved.request
+    left, right = request._chart, problem._chart
+    if (left is None) != (right is None) or (
+        left is not None and right is not None and (
+            left.exact_origin != right.exact_origin or left.origin_scope != right.origin_scope
+            or not all(_same_array(getattr(left,k),getattr(right,k)) for k in
+                       ("outcome","offset","exposure","design","anchor","scale"))
+        )
+    ):
+        raise _refuse("the captured log displacement is not that of the original rows")
     if request.frequency != frequency_of(sample) or not all(
         _same_array(getattr(request, name), getattr(problem, name))
         for name in ("response", "design", "offset", "weights")
@@ -617,7 +708,7 @@ def _check_controls(handoff: Handoff, certificate: AnyCertificate) -> None:
 
 
 def _check_certificate(
-    handoff: Handoff, sample: OrderSample, certificate: Certificate
+    handoff: Handoff, sample: OrderSample, certificate: Certificate, system: JointSystem,
 ) -> None:
     """The certificate is this equation's, at this point, on these rows and basis."""
     if certificate.gamma.shape != (sample.data.nparams,):
@@ -627,7 +718,6 @@ def _check_certificate(
         handoff.estimator.variance
     ):
         raise _refuse("the certificate's curvature gate is not its equation's")
-    system = system_of(handoff.estimator, sample)
     if outside_convex(system.variance):
         if not _is_root(handoff):
             raise _refuse("a selected root requires its actual root conclusion")
@@ -892,44 +982,56 @@ def _check_fresh_certificate(
         raise _refuse("the root certificate quantities/gates are not fresh")
 
 
-def _check_convex_certificate(
-    handoff: Handoff,
-    convex: JointSystem,
-    certificate: Certificate,
-    estimate: RootConditionEstimate | None,
-) -> None:
-    """The initializer's certificate is the convex equation's of THIS sample.
-
-    The fresh evaluation of the same rows, design, offset and weights under the convex
-    variance reproduces the certificate's evaluation exactly, with the fit's
-    controls, frequency flag and coordinate basis, and its curvature gate required.
-    """
-    _check_controls(handoff, certificate)
-    if not certificate.require_positive_definite:
-        raise _refuse("the initializer's certificate waives the convex curvature gate")
-    fresh = _fresh_root_certificate(handoff, convex, certificate, None)
-    _check_fresh_certificate(certificate, fresh, "another equation or sample", estimate)
+def _checked_newton_attempt(
+    candidate: NewtonCandidate, *, initializer: bool
+) -> NewtonAttempt:
+    """Bind the caller's purpose and attempt bounds before reading its state."""
+    if (
+        type(candidate) is not NewtonCandidate
+        or candidate.native_opening is not initializer
+    ):
+        role = "initializer" if initializer else "result"
+        raise _refuse(f"the Newton candidate purpose is not {role} work")
+    attempts, retained = candidate.attempts, candidate.retained
+    if (
+        type(attempts) is not tuple
+        or not 1 <= len(attempts) <= 2
+        or type(retained) is not int
+        or not 0 <= retained < len(attempts)
+    ):
+        raise _refuse("the Newton candidate retains one of its actual attempts")
+    if initializer and (len(attempts) != 1 or retained != 0):
+        raise _refuse("the initializer retains one actual Newton attempt")
+    attempt = attempts[retained]
+    if type(attempt) is not NewtonAttempt:
+        raise _refuse("the retained Newton attempt has another type")
+    return attempt
 
 
 def _check_convex_initializer(
     handoff: Handoff, convex: JointSystem, candidate: JointRootCandidate
 ) -> None:
-    """The nearest convex initializer: its candidate, certificate, status and point."""
+    """The nearest convex initializer: native history, controls and same point."""
     initializer = candidate.initializer
     newton, certificate = initializer.newton, initializer.certificate
-    if newton is None or certificate is None:
+    if type(newton) is not NewtonCandidate or certificate is not None:
         raise _refuse("the nearest convex initializer keeps its candidate")
-    reason = newton.attempts[newton.retained].reason
+    attempt = _checked_newton_attempt(newton, initializer=True)
+    reason = attempt.reason
+    converged, status = initializer_convergence(newton)
     bound = (
-        _same_array(newton.coefficients, certificate.gamma)
-        and _same_array(certificate.gamma, initializer.point)
-        and newton.options == candidate.options
+        _same_array(newton.coefficients, initializer.point)
+        and newton.options == root_initializer_options(candidate.options)
+        and newton.provider == newton.options.newton_provider
+        and _same_array(attempt.start, newton.start.coefficients)
+        and newton.assessments == 0
+        and newton.initial_assessment is None
         and newton.start.source == "automatic"
         and candidate.start.source == "automatic"
         and _same_array(candidate.start.coefficients, newton.start.coefficients)
         and initializer.reason == reason
-        and initializer.status == compose_status(certificate, reason)
-        and initializer.certified == certificate.accepted
+        and initializer.status == status
+        and initializer.converged == converged
     )
     if not bound:
         raise _refuse("the initializer's record is not that of its convex fit")
@@ -944,11 +1046,15 @@ def _check_convex_initializer(
         or opening.mean != newton.start.mean
     ):
         raise _refuse("the initializer did not use this sample's automatic start")
-    _check_convex_certificate(
-        handoff, convex, certificate, candidate._condition_estimates.get("initializer")
-    )
-    if candidate.stages and not certificate.accepted:
-        raise _refuse("an uncertified automatic initializer cannot open root stages")
+    if converged:
+        try:
+            gradient_bound = native_start_gradient(convex, newton)
+        except (FloatingPointError, ValueError):
+            gradient_bound = False
+        if not gradient_bound:
+            raise _refuse("the initializer does not pass its native gradient check")
+    if candidate.stages and not converged:
+        raise _refuse("an unconverged automatic initializer cannot open root stages")
 
 
 def _check_user_initializer(candidate: JointRootCandidate) -> None:
@@ -957,7 +1063,7 @@ def _check_user_initializer(candidate: JointRootCandidate) -> None:
     if (
         initializer.kind != "user_start"
         or initializer.variance is not None
-        or initializer.certified
+        or initializer.converged
         or initializer.newton is not None
         or initializer.certificate is not None
         or initializer.status is not None
@@ -975,7 +1081,7 @@ def _check_merit(system: JointSystem, candidate: JointRootCandidate) -> None:
         if (factor is None) != (not candidate.stages):
             raise _refuse("a root stage opens with its merit factor, and only then")
         initializer = candidate.initializer
-        if initializer.kind != "user_start" and not initializer.certified:
+        if initializer.kind != "user_start" and not initializer.converged:
             if candidate.reason != initializer.reason:
                 raise _refuse("the failed initializer's native reason was not retained")
             return
@@ -1057,14 +1163,17 @@ def _check_continuation(
 ) -> None:
     """The recorded continuation follows the actual certified-point schedule."""
     stages = candidate.stages
+    if candidate.path_end:
+        _check_path(handoff, candidate, certificate)
+        return
     if len(stages) <= 1:
         return
     if (
-        not candidate.initializer.certified
+        not candidate.initializer.converged
         or candidate.initializer.kind == "user_start"
         or candidate.root_options.continuation != "fallback"
     ):
-        raise _refuse("continuation requires its certified automatic initializer")
+        raise _refuse("continuation requires its converged automatic initializer")
     variance = handoff.estimator.variance
     assert isinstance(variance, PowerVariance)
     _, origin = nearest_convex(variance)
@@ -1100,6 +1209,78 @@ def _check_continuation(
         previous = retained.point
 
 
+def _check_path(
+    handoff: Handoff, candidate: JointRootCandidate, certificate: Certificate
+) -> None:
+    """The recorded stages are those of the path in the power (``run_path``).
+
+    Their variances and order replay the path on the recorded acceptances, each
+    stage opens at its replayed point, and every stage before the target carries
+    its fresh certificate and status.
+    """
+    stages = candidate.stages
+    if candidate.path_end != "direct" and (
+        not candidate.initializer.converged
+        or candidate.initializer.kind == "user_start"
+        or candidate.root_options.continuation != "fallback"
+    ):
+        raise _refuse("continuation requires its converged automatic initializer")
+    variance = handoff.estimator.variance
+    assert isinstance(variance, PowerVariance)
+    _, origin = nearest_convex(variance)
+    options, root_options = candidate.options, candidate.root_options
+    initializer = candidate.initializer
+    recorded = tuple(
+        PathStage(
+            stage.variance,
+            stage.summary.level is not None,
+            any(
+                a.native == "numerical_breakdown"
+                and a.message.startswith(RUNAWAY_PREFIX)
+                for a in stage.attempts
+            ),
+        )
+        for stage in stages
+    )
+    openings = replay_path(
+        variance,
+        recorded,
+        step=root_options.continuation_step,
+        origin=origin.tau,
+        max_stages=path_max_stages(
+            max(0, options.max_evaluations - initializer.evaluations),
+            max(0, options.max_iter - initializer.iterations),
+        ),
+        refine=root_options.root_max_iter >= 3,
+        end=candidate.path_end,
+    )
+    if openings is None:
+        raise _refuse("the root stages are not the path in the power")
+    system = system_of(handoff.estimator, handoff.sample)
+    for index, (stage, opened) in enumerate(zip(stages, openings, strict=True)):
+        source = (
+            initializer.point
+            if opened is None
+            else stages[opened].attempts[stages[opened].retained].point
+        )
+        if not _same_array(stage.attempts[0].opening, source):
+            raise _refuse("a path stage did not open at its replayed point")
+        if index + 1 == len(stages):
+            continue
+        retained = stage.attempts[stage.retained]
+        fresh = _fresh_root_certificate(
+            handoff,
+            same_system(system, stage.variance),
+            certificate,
+            candidate.merit_cholesky,
+            point=retained.point,
+        )
+        if not _replayed_summary(
+            fresh, stage.summary, candidate._condition_estimates.get(stage.summary)
+        ) or (compose_status(fresh, retained.native) != stage.status):
+            raise _refuse("a path stage's certificate/status is not fresh")
+
+
 def _check_root_stages(
     handoff: Handoff, candidate: JointRootCandidate, certificate: Certificate
 ) -> None:
@@ -1112,8 +1293,11 @@ def _check_root_stages(
     if type(target) is not int or not 0 <= target < len(stages):
         raise _refuse("the root target stage is not an actual stage")
     variance = handoff.estimator.variance
-    if stages[0].variance != variance or stages[target].variance != variance:
+    first = stages[target if candidate.path_end else 0]
+    if first.variance != variance or stages[target].variance != variance:
         raise _refuse("the root target stage is not the requested equation")
+    if candidate.path_end and target != len(stages) - 1:
+        raise _refuse("the path's target stage is not its last stage")
     if target != max(i for i, stage in enumerate(stages) if stage.variance == variance):
         raise _refuse("the root target stage is not the last actual target stage")
     if candidate.continuation_used != (len(stages) > 1):
@@ -1152,6 +1336,8 @@ def _check_stage_work(stage: JointRootStage) -> None:
 def _check_conclusion(handoff: Handoff, conclusion: Conclusion) -> None:
     """The conclusion is its certificate's and its candidate's, with the settings."""
     candidate, certificate = conclusion.candidate, conclusion.certificate
+    if isinstance(candidate, NewtonCandidate):
+        _checked_newton_attempt(candidate, initializer=False)
     if candidate.coefficients.tobytes() != certificate.gamma.tobytes():
         raise _refuse("the certificate is not that of the retained candidate")
     if isinstance(candidate, JointRootCandidate):
@@ -1175,14 +1361,18 @@ def _check_conclusion(handoff: Handoff, conclusion: Conclusion) -> None:
             or candidate.iols_options.backend_explicit != iols_opts.backend_explicit
         ):
             raise _refuse("the solver ran with other settings than the resolved ones")
-    elif not isinstance(
-        candidate, NewtonCandidate
-    ) or candidate.options != resolve_options(handoff.computation.options):
+    elif type(candidate) is not NewtonCandidate or candidate.options != resolve_options(
+        handoff.computation.options
+    ):
         raise _refuse("the solver ran with other settings than the resolved ones")
     if isinstance(candidate, IolsCandidate):
         _check_iols_candidate(handoff, candidate)
     elif candidate.start.coefficients.shape != certificate.gamma.shape:
         raise _refuse("the start of the solve has another number of coefficients")
+    elif candidate.state.represented_point is not None and (
+        not np.array_equal(candidate.state.represented_point.rounded(), certificate.gamma)
+    ):
+        raise _refuse("the represented coefficients are not those of the retained attempt")
 
 
 def _requested_start(handoff: Handoff, sample: OrderSample) -> FloatArray | None:
@@ -1317,7 +1507,7 @@ def supplied_status(certificate: Certificate) -> Status | None:
     return None
 
 
-def _check_linear(sample: OrderSample, linear: LinearCandidate) -> None:
+def _check_linear(sample: OrderSample, linear: LinearCandidate, chart: LogDisplacement | None) -> None:
     """The candidate solved the retained problem, and its residuals are its own.
 
     Where every row has a positive weight, the rows of positive weight are read in
@@ -1340,12 +1530,14 @@ def _check_linear(sample: OrderSample, linear: LinearCandidate) -> None:
         if linear.residuals is not None:
             raise _refuse("residuals without coefficients on the linear candidate")
         return
-    response = _active_rows(sample.problem.response, active, every)
-    offset = _active_rows(sample.problem.offset, active, every)
-    design = _active_rows(sample.design.matrix, active, every)
-    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        target: FloatArray = response - offset
-        residuals: FloatArray = target - design @ linear.coefficients
+    if chart is None:
+        response = _active_rows(sample.problem.response, active, every)
+        offset = _active_rows(sample.problem.offset, active, every)
+        design = _active_rows(sample.design.matrix, active, every)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            residuals = (response - offset) - design @ linear.coefficients
+    else:
+        residuals = _active_rows(chart.residual(linear.coefficients), active, every)
     if linear.residuals is None or not np.array_equal(residuals, linear.residuals):
         raise _refuse(
             "the residuals of the linear candidate are not those of the point"
@@ -1493,6 +1685,9 @@ class _Bound:
     status: FitStatus | None
     failure: StartFailure | IolsScaleFailure | None
     point: Point
+    chart: LogDisplacement | None = None
+    chart_solve: LinearSolve | None = None
+    origin: LinearDisplacementOrigin | None = None
 
 
 def _bind_power(handoff: Handoff, sample: OrderSample, power: _Power) -> _Bound:
@@ -1501,8 +1696,9 @@ def _bind_power(handoff: Handoff, sample: OrderSample, power: _Power) -> _Bound:
     if certificate is None:
         point = Point(None, None, None, None)
     else:
-        _check_certificate(handoff, sample, certificate)
-        system = system_of(handoff.estimator, sample)
+        precise = power.candidate.state.represented_point if isinstance(power.candidate, NewtonCandidate) else None
+        system = system_of(handoff.estimator, sample, precise=precise)
+        _check_certificate(handoff, sample, certificate, system)
         try:
             point = power_point(sample, handoff.inference, certificate, system)
         except MomentJacobianRankError:
@@ -1524,7 +1720,7 @@ def _bind_power(handoff: Handoff, sample: OrderSample, power: _Power) -> _Bound:
     )
 
 
-def _bind_linear(handoff: Handoff, sample: OrderSample) -> _Bound:
+def _bind_linear(handoff: Handoff, sample: OrderSample, chart: LogDisplacement | None = None) -> _Bound:
     """The point of the linear route, bare or with its fresh conclusion.
 
     The linear equation of the sample is formed once, where a check first needs it,
@@ -1532,8 +1728,8 @@ def _bind_linear(handoff: Handoff, sample: OrderSample) -> _Bound:
     """
     assert handoff.linear is not None  # the route check above requires it
     linear = owned_linear(handoff.linear)
-    _check_linear(sample, linear)
-    equation = functools.cache(lambda: linear_problem_of(sample))
+    _check_linear(sample, linear, chart)
+    equation = functools.cache(lambda: linear_problem_of(sample, chart))
     if handoff.linear_solve is not None:
         _check_linear_solve(sample, linear, handoff.linear_solve, equation())
     conclusion = handoff.linear_conclusion
@@ -1546,11 +1742,154 @@ def _bind_linear(handoff: Handoff, sample: OrderSample) -> _Bound:
     if certificate is None:
         point = Point(None, None, None, None)
     else:
+        if chart is None:
+            if _needs_rank_resolution(certificate):
+                refined = _displaced_linear(handoff, sample, certificate, precision=True)
+                if refined is not None:
+                    return refined
+            if _needs_displacement(sample, certificate):
+                displaced = _displaced_linear(handoff, sample, certificate)
+                assert displaced is not None
+                return displaced
         point = linear_certified_point(
-            sample, handoff.inference, certificate, handoff.linear_solve
+            sample,
+            handoff.inference,
+            certificate,
+            handoff.linear_solve,
         )
         _check_reported_scale(certificate, point)
-    return _Bound(certificate, None, linear, None, conclusion.status, None, point)
+    bound = _Bound(certificate, None, linear, None, conclusion.status, None, point)
+    return bound
+
+
+def _needs_rank_resolution(certificate: LinearCertificate) -> bool:
+    """Identify a partial covariance rank with widely separated residual scales."""
+    reported, evaluation = certificate.reported, certificate.evaluation
+    allowed = ((), ("coefficient",))
+    if certificate.saturated or reported is None or evaluation is None:
+        return False
+    if not certificate.accepted and (
+        certificate.strict not in allowed or certificate.secondary not in allowed
+    ):
+        return False
+    rank = reported.covariance_rank
+    if rank is None or not 0 < rank < certificate.gamma.size:
+        return False
+    residual = np.abs(evaluation.residual)
+    largest = float(np.max(residual))
+    return largest > 0.0 and float(np.min(residual)) <= np.sqrt(np.finfo(float).eps) * largest
+
+
+def _needs_displacement(sample: OrderSample, certificate: LinearCertificate) -> bool:
+    """Check whether a coefficient's spacing can dominate its requested SE gate."""
+    if certificate.coefficients is None or certificate.saturated:
+        return False
+    allowed = ((), ("coefficient",))
+    if certificate.strict not in allowed or certificate.secondary not in allowed:
+        return False
+    errors = certificate.coefficients.standard_errors
+    if not (np.isfinite(errors) & (errors >= 0)).all():
+        return False
+    beta = sample.order_scale.coefficients(certificate.gamma)
+    if not certificate.strict:
+        with np.errstate(over="ignore", under="ignore"):
+            spacing = np.abs(np.spacing(beta))
+            gate = certificate.controls.coef_tol * errors
+        if not np.any(spacing > gate):
+            return False
+    o, y = sample.data.offset, sample.data.y
+    fixed_offset = bool(np.all(o == o[0]))
+    # A constant column fits a constant outcome exactly at a common offset.
+    # The residual variance is mathematically zero regardless of the log's rounding.
+    if fixed_offset and np.all(y == y[0]) and not certificate.strict:
+        x = sample.data.design
+        if np.any((x[0] != 0) & np.all(x == x[0], axis=0)):
+            return False
+    return True
+
+
+def displacement_sample(sample: OrderSample, chart: LogDisplacement) -> OrderSample:
+    """Retain the original rows and express their equation relative to the anchor."""
+    target = chart.residual(np.zeros_like(chart.anchor))
+    problem = replace(
+        sample.problem, response=owned_array(target), offset=owned_array(np.zeros_like(target))
+    )
+    return replace(sample, problem=problem)
+
+
+def _displaced_linear(
+    handoff: Handoff, sample: OrderSample, certificate: LinearCertificate,
+    *, precision: bool = False,
+) -> _Bound | None:
+    """Solve for the displacement, and certify the result on the original log equation."""
+    data = sample.data
+    if precision:
+        with np.errstate(over="ignore", under="ignore"):
+            restored = sample.design.matrix * sample.design.scale
+        if not np.array_equal(restored, data.design):
+            return None
+    offset = data.offset if data.exposure is None else np.zeros_like(data.y)
+    chart = LogDisplacement(
+        data.y, offset, data.design, certificate.gamma, sample.design.scale,
+        check_exact=not precision, exposure=data.exposure,
+        precision_weights=data.weight_values if precision else None,
+    )
+    if precision and chart.normal is None:
+        return None
+    working = displacement_sample(sample, chart)
+    # Iterative refinement of least squares. A large initial intercept can pollute
+    # the initial slope estimates. Move the anchor to the nearest scaled point
+    # before solving for its small remainder from the original observations.
+    if chart.exact_origin is None:
+        first = solve_linear(
+            working.problem.response, working.design.matrix, weights=data.weight_values
+        )
+        if first.coefficients is not None:
+            anchor = chart.anchor + first.coefficients
+            if np.isfinite(anchor).all() and not np.array_equal(anchor, chart.anchor):
+                chart = LogDisplacement(
+                    data.y, offset, data.design, anchor, sample.design.scale, exposure=data.exposure,
+                )
+                working = displacement_sample(sample, chart)
+    solved = linear_solve_of(working, chart)
+    from powermean.inference.vcov import CovarianceWarning as PrimitiveCovarianceWarning
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", message=r"^Covariance diagnostics:", category=PrimitiveCovarianceWarning
+        )
+        conclusion = conclude_linear(
+            linear_problem_of(working, chart),
+            solved.candidate,
+            resolve_options(handoff.computation.options),
+            reported=linear_provider(working, handoff.inference, solved),
+            frequency=frequency_of(sample),
+        )
+    if precision and (
+        conclusion.certificate is None or not conclusion.certificate.accepted
+        or (certificate.level == "strict" and conclusion.certificate.level != "strict")
+    ):
+        return None
+    displaced = replace(
+        handoff, linear=solved.candidate, linear_solve=solved, linear_conclusion=conclusion
+    )
+    bound = _bind_linear(displaced, working, chart)
+    check = certificate.coefficients
+    assert check is not None  # _needs_displacement requires the assessed covariance
+    origin = LinearDisplacementOrigin(
+        tuple(certificate.gamma.tolist()), certificate.strict, certificate.secondary,
+        tuple(check.corrections.tolist()), tuple(check.standard_errors.tolist()),
+    )
+    return replace(bound, chart=chart, chart_solve=solved, origin=origin)
+
+
+def _bind_light(handoff: Handoff, sample: OrderSample) -> None:
+    """The rows the light screens removed are the rows the sample lacks (R60)."""
+    prepared = handoff.prepared
+    initial = prepared.for_order(sample.omega, positive_only=sample.positive_only)
+    replay = replay_light(initial, prepared.base, handoff.light)
+    if not np.array_equal(replay.codes, sample.codes):
+        raise _refuse("the screened rows do not match the sample")
 
 
 def _ordinary_refusal(
@@ -1578,6 +1917,9 @@ def _ordinary_refusal(
             "no_finite_root" if result.witness is not None else "recession_unresolved"
         )
         return status, snapshot_gamma_result(result), None
+    if handoff.light:
+        _bind_light(handoff, sample)
+        return None, None, None
     if not handoff.support:
         if sample.separation is not None:
             raise _refuse("separated rows need checked support evidence")
@@ -1644,6 +1986,7 @@ def bind(handoff: Handoff) -> RetainedFit:
     check_sample(handoff.estimator, prepared, sample, frame)
     power = _power_records(handoff, sample)
     refusal, sample_failure, exhausted = _ordinary_refusal(handoff, sample)
+    offset_resolved = False
     if refusal is not None:
         if power is not None:
             raise _refuse("a refused sample cannot carry a candidate")
@@ -1655,7 +1998,11 @@ def bind(handoff: Handoff) -> RetainedFit:
     else:
         if handoff.linear is None:
             raise _refuse("an admitted sample needs an ordinary solve")
-        bound = _bind_linear(handoff, sample)
+        working, chart = linear_equation(sample, prepared.columns.offset is not None)
+        offset_resolved = working is not sample
+        bound = _bind_linear(handoff, working, chart)
+        if chart is not None:
+            bound = replace(bound, chart=chart)
     point = bound.point
     return RetainedFit(
         estimator=handoff.estimator,
@@ -1679,7 +2026,11 @@ def bind(handoff: Handoff) -> RetainedFit:
         failure=bound.failure,
         requested_start=_requested_start(handoff, sample),
         offset_design=_check_offset_design(handoff, sample),
-        linear_solve=handoff.linear_solve if handoff.keep_influence else None,
+        linear_solve=(bound.chart_solve or handoff.linear_solve) if handoff.keep_influence else None,
+        linear_chart=bound.chart,
+        linear_origin=bound.origin,
+        linear_offset_resolved=offset_resolved,
         sample_failure=sample_failure,
         exhausted=exhausted,
+        sample_analysis=handoff.sample_analysis,
     )

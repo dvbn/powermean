@@ -32,8 +32,10 @@ from powermean.fe._cancel_storage import (
     finite_vector,
 )
 from powermean.fe.cancel import (
+    PAIR_TILE_SIZE,
     CancelStructure,
     center_sorted,
+    pair_position_tiles,
     pair_positions,
     segment_sum,
     to_original,
@@ -80,6 +82,10 @@ class CsrArray(Protocol):
 
     def toarray(self) -> FloatArray:
         """Dense array copy."""
+        ...
+
+    def __getitem__(self, key: tuple[slice, IndexArray], /) -> CsrArray:
+        """Slice columns of the CSR matrix."""
         ...
 
     def __matmul__(self, other: FloatArray, /) -> FloatArray:
@@ -256,6 +262,18 @@ class CancelledState(BuilderRecord):
                 self.k * (image - means[structure.sorted_codes])
             )
 
+    def jac_symmetric_vec(self, values: ArrayLike) -> FloatArray:
+        """Apply (H + H') / 2 with one pair of row-design products."""
+        structure = self.design.structure
+        codes = structure.sorted_codes
+        with np.errstate(over="raise", invalid="raise"):
+            image = self._image(values)
+            k, pi = self.k, self.pi
+            weighted = k * image
+            direct = weighted - pi * segment_sum(structure, weighted)[codes]
+            adjoint = k * (image - segment_sum(structure, pi * image)[codes])
+            return self.design.rmatvec_sorted(0.5 * direct + 0.5 * adjoint)
+
     def group_score_dot(self, values: ArrayLike) -> FloatArray:
         """psi_g' v for each cancelled group, in code order."""
         with np.errstate(over="raise", invalid="raise"):
@@ -383,6 +401,57 @@ def _retained_block(
             out[row : row + rows, col : col + cols] = cells.reshape(rows, cols)
 
 
+def _add_retained_jacobian_tiles(
+    design: CenteredDesign, k: FloatArray, pi: FloatArray | None, out: FloatArray
+) -> None:
+    structure = design.structure
+    counts = structure.counts
+    codes = structure.sorted_codes
+    mean_k = segment_sum(structure, k) / counts
+    mean_pi = None if pi is None else segment_sum(structure, pi) / counts
+    blocks = tuple(
+        zip(
+            structure.retained_sorted_codes,
+            (start - design.n_slopes for start in design.block_starts),
+            structure.block_sizes,
+            strict=True,
+        )
+    )
+    out.fill(0.0)
+    flat, stride = _flat_cells(out)
+    for left, right in pair_position_tiles(structure):
+        group = codes[left]
+        k_mean = mean_k[group]
+        weight = (k_mean - k[left] - k[right]) / counts[group]
+        if pi is not None and mean_pi is not None:
+            weight -= (pi[left] - mean_pi[group]) * (k[right] - k_mean)
+        weight += np.where(left == right, k[left], 0.0)
+        for row_codes, row, _ in blocks:
+            i = (row + row_codes[left]) * stride
+            for col_codes, col, _ in blocks:
+                # One-dimensional indices take NumPy's buffered ufunc.at loop;
+                # each cell still adds its pairs in pair order, as bincount does.
+                np.add.at(flat, i + (col + col_codes[right]), weight)
+
+
+def _flat_cells(out: FloatArray) -> tuple[FloatArray, int]:
+    """A one-dimensional view of the cells of ``out`` and its row stride, in cells.
+
+    ``out`` is a block of a C-ordered matrix (unit column stride); the view spans
+    its first to its last cell, so cell ``(a, b)`` is entry ``a * stride + b``.
+    """
+    itemsize = out.itemsize
+    if out.ndim != 2 or out.strides[1] != itemsize or out.strides[0] % itemsize:
+        raise ValueError("the retained block must have a unit column stride")
+    stride = out.strides[0] // itemsize
+    rows, cols = out.shape
+    span = (rows - 1) * stride + cols if rows and cols else 0
+    flat: FloatArray = np.lib.stride_tricks.as_strided(
+        out, shape=(span,), strides=(itemsize,), writeable=True
+    )
+    return flat, stride
+
+
 def _slope_blocks(
     design: CenteredDesign, k: FloatArray, pi: FloatArray | None, out: FloatArray
 ) -> None:
@@ -419,7 +488,10 @@ def _slope_blocks(
 
 
 def _assembly_applies(
-    design: CenteredDesign, k: FloatArray, pi: FloatArray | None, basis: FloatArray
+    design: CenteredDesign,
+    k: FloatArray,
+    pi: FloatArray | None,
+    basis: FloatArray | None,
 ) -> Literal["pairs", "grouped"] | None:
     """Which row assembly may replace the column products for these inputs, if any.
 
@@ -454,7 +526,7 @@ def _assembly_applies(
             return None
         route = "grouped"
     span = float(structure.n_rows + p) * p
-    t = float(np.max(np.abs(basis), initial=1.0))
+    t = 1.0 if basis is None else float(np.max(np.abs(basis), initial=1.0))
     x = float(np.max(np.abs(design.centered_slopes), initial=1.0))
     weight = float(np.max(np.abs(k), initial=0.0))
     share = 0.0 if pi is None else float(np.max(np.abs(pi), initial=0.0))
@@ -466,7 +538,7 @@ def assembled_jacobian(
     design: CenteredDesign,
     k: FloatArray,
     pi: FloatArray | None,
-    basis: FloatArray,
+    basis: FloatArray | None,
     columns: IndexArray | None = None,
 ) -> FloatArray | None:
     """``T'B'[diag(k) - pi sum_g(k .)]B T`` assembled from the rows, or None.
@@ -478,7 +550,7 @@ def assembled_jacobian(
     k, pi : ndarray, ndarray or None
         Sorted row weights of the negative Jacobian; ``pi=None`` omits the group
         term, which leaves the symmetric ``B'diag(k)B``.
-    basis : ndarray
+    basis : ndarray or None
         The p-by-d coordinate map ``T``.
     columns : ndarray, optional
         The columns that ``basis`` selects, from its owner, which built it from
@@ -502,16 +574,22 @@ def assembled_jacobian(
     n-by-K arrays and a few vectors with one entry per pair of rows of a group
     (at most ``p**2``); no row-by-level or row-by-coordinate array is formed.
     """
+    if basis is None and columns is None:
+        return None
     route = _assembly_applies(design, k, pi, basis)
     if route is None:
         return None
     slopes, p = design.n_slopes, design.n_columns
     row_mod = importlib.import_module("powermean.systems._cancel_rows")
-    block = (
-        _retained_block
-        if route == "pairs"
-        else getattr(row_mod, "_grouped_block", _retained_block)
-    )
+    if route == "pairs":
+        counts = design.structure.counts
+        block = (
+            _add_retained_jacobian_tiles
+            if float(np.dot(counts, counts.astype(np.float64))) > PAIR_TILE_SIZE
+            else _retained_block
+        )
+    else:
+        block = getattr(row_mod, "_grouped_block", _retained_block)
     try:
         with np.errstate(over="raise", invalid="raise"):
             full = np.empty((p, p), dtype=np.float64)
@@ -520,6 +598,7 @@ def assembled_jacobian(
                 block(design, k, pi, full[slopes:, slopes:])
             if columns is not None:
                 return finite_product(full[np.ix_(columns, columns)])
+            assert basis is not None
             return finite_product(basis.T @ (full @ basis))
     except FloatingPointError:
         return None

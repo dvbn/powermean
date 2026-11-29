@@ -104,25 +104,29 @@ import math
 import sys
 import time
 import warnings
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import Literal, NamedTuple, Protocol, cast
 
 import numpy as np
+from scipy.linalg import qr
 
 from powermean import messages
 from powermean._vendor import _scipy, vendor_linear_loss, vendor_newton
 from powermean._vendor._typing import BaseLoss
+from powermean.data.design import _has_full_column_rank
 from powermean.errors import SpecificationError
 from powermean.fe._cancel_storage import finite_vector
 from powermean.model.rows import _immutable
 from powermean.model.variance import (
     FloatArray,
+    NB2Variance,
     PowerVariance,
     cancelled_score_unit,
     score_unit,
 )
 from powermean.solve.assessment import AssessmentLog, Assessor, certificate_controls
-from powermean.solve.cancelled_loss import CancelledLinearLoss
+from powermean.solve.cancelled_loss import CancelledLinearLoss, GammaAttemptControls
 from powermean.solve.cancelled_operator import CancelledProblem, ImplicitNewtonProblem
 from powermean.solve.factorization import (
     SingularJacobianError,
@@ -296,6 +300,43 @@ def unit_tolerance(tolerance: float, point: PointLoss, problem: NewtonProblem) -
     return tolerance * score_unit(problem.z, problem.weights, point.variance)
 
 
+def native_start_gradient(system: JointSystem, candidate: NewtonCandidate) -> bool:
+    """Rebind a native start's averaged gradient, without inference or a factor.
+
+    This is a value check of an untrusted ordinary root handoff. It uses the same
+    carried loss, provider and unit-scaled native tolerance as the actual solve.
+    The actual candidate's evaluation budget is not charged by this replay.
+    """
+    options = candidate.options
+    provider = resolve_provider(options.newton_provider)
+    point = PointLoss(
+        offset=system.active_offset,
+        variance=system.variance,
+        curvature=options.curvature,
+        budget=Budget(1),
+        exposure=system.active_exposure,
+    )
+    problem = NewtonProblem(
+        system.active_design, system.active_z, system.active_weights
+    )
+    linear = provider.linear_loss(base_loss=point, fit_intercept=False)
+    gradient = linear.gradient(
+        coef=candidate.coefficients,
+        X=problem.design,
+        y=problem.z,
+        sample_weight=problem.weights,
+        l2_reg_strength=0.0,
+        n_threads=1,
+    )
+    tolerance = min(
+        unit_tolerance(options.gradient_tol, point, problem), sys.float_info.max
+    )
+    return bool(
+        np.isfinite(gradient).all()
+        and np.max(np.abs(gradient), initial=0.0) <= tolerance
+    )
+
+
 def absolute_sum(gradient: FloatArray) -> float:
     """``sum |g|`` by SciPy's norm of order one, as in the source's line search.
 
@@ -428,6 +469,12 @@ def _test(
     return index.full_gradient()
 
 
+def _opening_converged(solver: Solver, problem: NewtonProblem) -> bool:
+    """Read the provider's opening test after its direction has been prepared."""
+    _test(solver, problem, None)
+    return bool(solver.converged)
+
+
 def _iterate(
     solver: Solver,
     problem: NewtonProblem,
@@ -436,6 +483,8 @@ def _iterate(
     *,
     hooks: Hooks | None = None,
     index: IndexEvaluation | None = None,
+    refine: Callable[[Solver, bool], None] | None = None,
+    native_opening: bool = False,
 ) -> NativeReason:
     """The loop of ``NewtonSolver.solve``, with :func:`line_search` and no fallback.
 
@@ -445,6 +494,8 @@ def _iterate(
     of :class:`IndexEvaluation`; ``None`` on the M0 and profiled routes.
     """
     design, z, weights = problem
+    if native_opening and (hooks is not None or index is not None):
+        raise ValueError("the native opening test applies to an ordinary initializer")
     solver.setup(X=design, y=z, sample_weight=weights)
     tally.loss_evaluated = True
     if index is not None:
@@ -462,6 +513,10 @@ def _iterate(
         failure = _step(solver, problem, index, options)
         if failure is not None:
             break
+        if native_opening and tally.steps == 0 and _opening_converged(solver, problem):
+            break
+        if refine is not None:
+            refine(solver, False)
         if index is None:
             accepted = search(solver, problem, options, tally, transaction=hooks)
         else:
@@ -471,6 +526,8 @@ def _iterate(
             break
         tally.steps += 1
         gradient = _test(solver, problem, index)
+        if solver.converged and refine is not None:
+            refine(solver, True)
         if hooks is not None and hooks.stepped(bool(solver.converged), gradient):
             solver.converged = False
         solver.iteration += 1
@@ -489,6 +546,8 @@ def _guarded(
     *,
     hooks: Hooks | None = None,
     index: IndexEvaluation | None = None,
+    refine: Callable[[Solver, bool], None] | None = None,
+    native_opening: bool = False,
 ) -> tuple[NativeReason, str]:
     """The reason of the attempt, with the text of the exception that ended it, if any.
 
@@ -496,7 +555,10 @@ def _guarded(
     not representable.  Any other exception is not caught.
     """
     try:
-        return _iterate(solver, problem, options, tally, hooks=hooks, index=index), ""
+        return _iterate(
+            solver, problem, options, tally, hooks=hooks, index=index,
+            refine=refine, native_opening=native_opening,
+        ), ""
     except EvaluationLimitError as error:
         return "evaluation_limit", str(error)
     except FloatingPointError as error:
@@ -511,6 +573,56 @@ def _state(solver: Solver, tally: Tally) -> AcceptedState:
     return AcceptedState(_immutable(solver.coef), raw, loss, gradient)
 
 
+class _CoordinateTransition(Exception):
+    """The accepted ordinary point continued in a more accurate representation."""
+
+    def __init__(self, continuation: NewtonAttempt):
+        self.continuation = continuation
+
+
+def _resolution_limited(solver: Solver, problem: NewtonProblem, point: PointLoss, terminal: bool) -> bool:
+    """Screen for unresolved log-response gaps only when a search or stop is ambiguous."""
+    epsilon = np.finfo(float).eps
+    if not terminal and abs(solver.gradient_times_newton) > 32 * epsilon * abs(solver.loss_value):
+        return False
+    # Only the independent certificate can accept a point. Here, retain
+    # ordinary arithmetic if resolved rows already span the design.
+    k = solver.coef.size
+    unit = epsilon * (2 * k + 4)
+    index_scale = 1.0 + np.sum(np.abs(solver.coef))
+    block = 16384
+    unresolved = False
+    pivots = np.empty((0, k))
+    for start in range(0, len(problem.z), block):
+        section = slice(start, start + block)
+        values, offset = problem.z[section], point.offset[section]
+        if np.min(values) <= 0.0:
+            return False
+        logged = np.log(values)
+        q = solver.raw_prediction[section] + offset
+        scale = unit * (index_scale + np.abs(logged) + np.abs(offset))
+        if not np.isfinite(scale).all():
+            return False
+        resolved = np.flatnonzero(np.abs(logged - q) > scale)
+        unresolved |= resolved.size < values.size
+        if not resolved.size:
+            continue
+        design = problem.design[section]
+        if resolved.size >= k and _has_full_column_rank(design[resolved[:k]]):
+            return False
+        rows = np.vstack((pivots, design[resolved]))
+        try:
+            # Keep actual resolved rows. Roundoff in a triangular summary
+            # of many dependent rows can otherwise appear to span the design.
+            _, order = qr(rows.T, mode="r", pivoting=True, check_finite=False)
+            pivots = rows[order[:k]]
+        except np.linalg.LinAlgError:
+            return unresolved
+        if _has_full_column_rank(pivots):
+            return False
+    return unresolved
+
+
 def run_attempt(
     provider: NewtonProvider,
     base_loss: BaseLoss,
@@ -520,6 +632,8 @@ def run_attempt(
     *,
     max_iter: int,
     budget: Budget,
+    _refine: Callable[[FloatArray, int], NewtonAttempt | None] | None = None,
+    _native_opening: bool = False,
 ) -> NewtonAttempt:
     """One attempt of the iteration from ``coefficients``, at most ``max_iter`` steps.
 
@@ -554,23 +668,60 @@ def run_attempt(
     tally = Tally()
     before = dict(budget.calls)
     wall, cpu = time.perf_counter(), time.process_time()
+
+    def refine(active: Solver, terminal: bool) -> None:
+        assert _refine is not None and isinstance(base_loss, PointLoss)
+        if _resolution_limited(active, problem, base_loss, terminal):
+            continuation = _refine(active.coef, max_iter - tally.steps)
+            if continuation is not None:
+                raise _CoordinateTransition(continuation)
+
     recorder = warnings.catch_warnings(record=True)
+    continued = None
+    exhausted = None
     with recorder as caught, np.errstate(over="ignore", invalid="ignore"):
         warnings.simplefilter("always")
-        reason, message = _guarded(solver, problem, options, tally)
+        try:
+            reason, message = _guarded(
+                solver, problem, options, tally, refine=None if _refine is None else refine,
+                native_opening=_native_opening,
+            )
+        except _CoordinateTransition as transition:
+            continued = transition.continuation
+        if (
+            continued is None and reason == "evaluation_limit" and _refine is not None
+            and tally.loss_evaluated and isinstance(base_loss, PointLoss)
+            and _resolution_limited(solver, problem, base_loss, terminal=True)
+        ):
+            # Bind the original rows for the final certificate. With the
+            # budget exhausted, the callback cannot evaluate or move the point.
+            exhausted = _refine(solver.coef, 0)
     shown = tuple(f"{type(item.message).__name__}: {item.message}" for item in caught)
+    spent = EvaluationCount.spent(before, budget.calls)
+    elapsed = Timing(time.perf_counter() - wall, time.process_time() - cpu)
+    if continued is not None:
+        return replace(
+            continued, start=_immutable(coefficients), iterations=tally.steps + continued.iterations,
+            line_searches=tally.line_searches + continued.line_searches,
+            trials=tally.trials + continued.trials,
+            refused_trials=tally.refused + continued.refused_trials,
+            evaluations=spent, warnings=shown + continued.warnings, timing=elapsed,
+        )
+    state = _state(solver, tally)
+    if exhausted is not None:
+        state = replace(state, represented_point=exhausted.state.represented_point)
     return NewtonAttempt(
         start=_immutable(coefficients),
-        state=_state(solver, tally),
+        state=state,
         reason=reason,
         message=message,
         iterations=tally.steps,
         line_searches=tally.line_searches,
         trials=tally.trials,
         refused_trials=tally.refused,
-        evaluations=EvaluationCount.spent(before, budget.calls),
+        evaluations=spent,
         warnings=shown,
-        timing=Timing(time.perf_counter() - wall, time.process_time() - cpu),
+        timing=elapsed,
     )
 
 
@@ -582,6 +733,7 @@ def run_cancelled_attempt(
     *,
     max_iter: int,
     budget: Budget,
+    gamma: GammaAttemptControls | None = None,
 ) -> NewtonAttempt:
     """Run one internal implicit unit-weight tau=2 attempt in the existing loop.
 
@@ -612,7 +764,8 @@ def run_cancelled_attempt(
     update passes it to gradient_hessian; inner_solve and native stop use provider
     buffers, and finalize only handles inactive multinomial branches. Search calls
     our raw helper and loss_gradient. No other X access or dense wrapper runs.
-    Provider allocations are float64 (d,) and (d,d), from the coefficient length.
+    The absorbed Gamma route needs only the float64 gradient of length d.
+    The factored route also uses the provider's (d,d) buffer.
     See the external ABI audit and supported-host tests for this exact call set.
     """
     if type(problem) is not CancelledProblem or type(options) is not SolverOptions:
@@ -630,7 +783,7 @@ def run_cancelled_attempt(
     operator = problem.operator
     operator.plan.require(operator.bounds)
     checked = finite_vector(coefficients, operator.shape[1], "identified start")
-    linear = CancelledLinearLoss(problem, budget)
+    linear = CancelledLinearLoss(problem, budget, gamma)
     carrier = ImplicitNewtonProblem(operator, problem.z, None)
     # The criterion sum(t)/n, t = z exp(-q), its gradient and its decrement are linear
     # in the outcome: the native tolerance is read in that unit (ruling 68).
@@ -719,6 +872,8 @@ def solve(
     options: SolverOptions,
     *,
     assess: Assessor | None,
+    _refine_original: Callable[[FloatArray, int, Budget, NewtonProvider], NewtonAttempt | None] | None = None,
+    _native_opening: bool = False,
 ) -> NewtonCandidate:
     """Solve the convex joint system from ``start``: a candidate and its trace.
 
@@ -751,6 +906,12 @@ def solve(
         A precondition does not hold, or ``retry=1`` comes without ``assess``.
     """
     _check(system, start, options)
+    if _native_opening and (
+        options.retry != 0 or assess is not None or _refine_original is not None
+    ):
+        raise ValueError(
+            "the native opening test is for an unassessed root initializer"
+        )
     wall, cpu = time.perf_counter(), time.process_time()
     provider = resolve_provider(options.newton_provider)
     budget = Budget(options.max_evaluations)
@@ -770,6 +931,22 @@ def solve(
 
     tried = False
 
+    def refine(coefficients: FloatArray, steps: int) -> NewtonAttempt | None:
+        if _refine_original is None:
+            return None
+        return _refine_original(coefficients, steps, budget, provider)
+
+    def refine_retry(first: NewtonAttempt, steps: int) -> NewtonAttempt | None:
+        assert first.assessment is not None
+        # NB2 uses the unscaled native stop. Small working information can
+        # leave a large index correction even with negligible scaled score.
+        # This branch is reached only after the usual retry rule elects a retry.
+        checked = first.assessment
+        error = checked.score if isinstance(system.variance, NB2Variance) else checked.error
+        if error > options.tol_secondary or first.state.represented_point is not None:
+            return None
+        return refine(first.state.coefficients, steps)
+
     def attempt(coefficients: FloatArray, max_iter: int) -> NewtonAttempt:
         nonlocal tried
         if tried and (cell_start := _poisson_cell_start(system)) is not None:
@@ -783,6 +960,8 @@ def solve(
             options,
             max_iter=max_iter,
             budget=budget,
+            _refine=None if _refine_original is None else refine,
+            _native_opening=_native_opening,
         )
 
     outcome = run_attempts(
@@ -792,6 +971,7 @@ def solve(
         retry=options.retry,
         max_iter=options.max_iter,
         evaluations_remain=lambda: budget.used < budget.limit,
+        retry_run=None if _refine_original is None else refine_retry,
     )
     assessed = Timing(0.0, 0.0) if log is None else Timing(log.wall, log.cpu)
     return NewtonCandidate(
@@ -806,6 +986,7 @@ def solve(
         assessments=0 if log is None else log.count,
         assessment_timing=assessed,
         timing=Timing(time.perf_counter() - wall, time.process_time() - cpu),
+        native_opening=_native_opening,
     )
 
 

@@ -46,7 +46,10 @@ sample by the requested organization (PPML below 1, Gamma above 2) or the caller
 start, then sparse full-joint root Newton; the existing nested `root_options`
 record of `solver_options` holds its root-Newton options.
 Joint fits admit expanded requested inference, including HC and multiway controls.
-Cancelled fit-time inference is observed/Stata robust or one-way clustering.
+Cancelled fit-time inference uses observed bread: robust (observation-level, as
+in a joint fit), named HC, and one-way or multiway clustering, under ``ssc``;
+without a request it clusters on the cancelled block, the form BBP's
+Proposition 7 establishes.
 Unsupported requests refuse before solving.  No default of a fit without fixed
 effects is changed.
 """

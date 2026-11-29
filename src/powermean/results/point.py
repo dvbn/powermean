@@ -99,7 +99,7 @@ from powermean.solve.certificate import Certificate
 from powermean.solve.linear import LinearCandidate
 from powermean.solve.linear_certificate import LinearCertificate
 from powermean.solve.reported import saturated_rows
-from powermean.systems.joint import JointSystem
+from powermean.systems.joint import JointEvaluation, JointSystem
 
 
 @dataclass(frozen=True, eq=False)
@@ -177,10 +177,18 @@ def _saturated_point(
 
 
 def _typed_point(
-    theta: FloatArray, sample: OrderSample, inference: Inference, influence: Influence
+    theta: FloatArray,
+    sample: OrderSample,
+    inference: Inference,
+    influence: Influence,
+    *,
+    evaluation: JointEvaluation | None = None,
+    system: JointSystem | None = None,
 ) -> Point:
     """The point of an engine request, its record formed once at the point."""
-    default = fit_record(sample, inference, influence)
+    default = fit_record(
+        sample, inference, influence, evaluation=evaluation, system=system
+    )
     return Point(theta, influence, None, default, default.standard_errors)
 
 
@@ -285,12 +293,15 @@ def joint_provider(
     if method is None:
         if engine_request(inference):
             engine = _engine_preflight(sample, inference)
-            return None if engine is None else ClusterScale(sample, engine)
+            return None if engine is None else ClusterScale(sample, engine, system)
         cluster = None
         if inference.cluster is not None:
             cluster = covariance.cluster_codes(sample, inference.cluster)
         return CovarianceScale(
-            frequency=frequency, cluster=cluster, order=sample.order_scale
+            frequency=frequency,
+            cluster=cluster,
+            order=sample.order_scale,
+            system=system,
         )
     found = fit_preflight(sample, inference) if preflight is None else preflight
     if found is None and _saturated_sample(sample):
@@ -364,7 +375,9 @@ def default_covariance(
     cluster = None
     if inference.cluster is not None:
         cluster = covariance.cluster_codes(sample, inference.cluster)
-    convention = covariance.convention_covariance(influence, cluster)
+    convention = covariance.convention_covariance(
+        influence, cluster, order=sample.order_scale
+    )
     name = None if cluster is None else cluster.name
     return convention, covariance.record(convention, sample.order_scale, name)
 
@@ -412,9 +425,18 @@ def power_point(
         )
     influence = None
     if certificate.conditioned and evaluation is not None:
-        influence = joint_influence(evaluation, frequency=frequency_of(sample))
+        influence = joint_influence(
+            evaluation, frequency=frequency_of(sample), system=system
+        )
     if engine_request(inference) and influence is not None:
-        return _typed_point(certificate.gamma, sample, inference, influence)
+        return _typed_point(
+            certificate.gamma,
+            sample,
+            inference,
+            influence,
+            evaluation=evaluation,
+            system=system,
+        )
     method = inference.method
     if method is None or influence is None or evaluation is None:
         convention, default = default_covariance(sample, inference, influence)
@@ -426,6 +448,7 @@ def power_point(
         fit_convention(inference),
         frequency=frequency_of(sample),
         bread=inference.bread,
+        order=sample.order_scale,
     )
     convention, default = covariance.hc_default(
         found, sample.order_scale, inference.bread
@@ -485,7 +508,9 @@ def linear_certified_point(
         return Point(certificate.gamma, influence, convention, default)
     if solved is None:
         raise refuse("a named HC covariance of the linear path needs its solve")
-    found = linear_hc(solved, method, fit_convention(inference))
+    found = linear_hc(
+        solved, method, fit_convention(inference), order=sample.order_scale
+    )
     convention, default = covariance.hc_default(
         found, sample.order_scale, inference.bread
     )

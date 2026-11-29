@@ -29,9 +29,11 @@ from powermean.data.request_values import OMITTED
 from powermean.errors import SpecificationError
 from powermean.fe.absorb_numeric import checked_difference, checked_product
 from powermean.fe.admission_records import WorkLog
+from powermean.fe.certificate_basis import CertificateBasis
 from powermean.inference.absorbed_block_hc import block_composition, block_preflight
 from powermean.inference.absorbed_details import typed_details
 from powermean.inference.absorbed_linear import linear_composition, linear_preflight
+from powermean.inference.bread import Bread
 from powermean.inference.cancelled import contracted_influence, reserve_inference
 from powermean.inference.cancelled_hc import cancelled_hc
 from powermean.inference.hc import (
@@ -49,9 +51,22 @@ from powermean.inference.ssc import (
 from powermean.model.order_scale import OrderScale
 from powermean.model.rows import evaluate_rows
 from powermean.model.variance import FloatArray, NB2Variance, PowerVariance
+from powermean.results.absorbed_geometry import (
+    RetainedBasisSnapshot,
+    RetainedGeometrySnapshot,
+    RetainedRowsSnapshot,
+)
+from powermean.results.absorbed_geometry_records import _OperationalBasisSnapshot
+from powermean.results.absorbed_owned import _GeometryData
 from powermean.results.absorbed_retained import RetainedAbsorbedEnvelope
 from powermean.results.cancelled_retained import RetainedCancelledEnvelope
-from powermean.results.handoff import _same_basis, linear_problem_of, system_of
+from powermean.results.handoff import (
+    _same_basis,
+    displacement_sample,
+    linear_problem_of,
+    offset_equation,
+    system_of,
+)
 from powermean.results.point import frequency_of
 from powermean.results.retained import CovarianceRecord, RetainedFit
 from powermean.results.retained_hc_records import (
@@ -70,9 +85,14 @@ from powermean.results.retained_inference import (
     absorbed_saturated,
     retained_inference,
 )
-from powermean.solve.absorbed_certificate_geometry import centered_gamma_design, hessian
+from powermean.solve.absorbed_certificate_geometry import (
+    centered_gamma_design,
+    compact_hessian,
+    hessian,
+)
 from powermean.solve.absorbed_certificate_point import FreshRows
 from powermean.solve.certificate import outside_convex
+from powermean.solve.compact_matrix import CompactMatrix
 from powermean.systems.identified import IdentifiedState
 from powermean.systems.joint import JointEvaluation
 
@@ -186,7 +206,13 @@ def _reported_hc(
     if found.undefined:
         size = found.covariance.shape[0]
         return np.full(size, np.nan), found.covariance, None
-    return _reported(found.covariance, order)
+    if found.exact is None:
+        return _reported(found.covariance, order)
+    errors = found.exact.standard_errors(order)
+    try:
+        return errors, found.exact.reported(order), None
+    except FloatingPointError as exc:
+        return errors, None, str(exc)
 
 
 # ------------------------------------------------------------------- no-FE fits
@@ -202,7 +228,19 @@ def _linear_route(
             request, "a linear fit whose solved equation was not captured with the fit"
         )
     captured, candidate = solved.request, solved.candidate
-    problem = linear_problem_of(retained.sample)
+    chart = retained.linear_chart
+    working = (offset_equation(retained.sample, retained.linear_offset_resolved)
+               if chart is None else displacement_sample(retained.sample, chart))
+    problem = linear_problem_of(working, chart)
+    if chart is not None:
+        owner = captured._chart
+        _bound(
+            owner is not None and owner.exact_origin == chart.exact_origin
+            and owner.origin_scope == chart.origin_scope
+            and ((owner.exposure is None and chart.exposure is None) or _same(owner.exposure, chart.exposure))
+            and all(_same(getattr(owner, name),getattr(chart, name))
+                    for name in ("outcome","offset","design","anchor","scale"))
+        )
     linear, theta = retained.linear, retained.theta
     _bound(
         captured.frequency == frequency_of(retained.sample)
@@ -218,7 +256,7 @@ def _linear_route(
         and _same(candidate.units.identifiers, linear.units.identifiers)
         and _same(candidate.weights, linear.weights)
     )
-    return linear_hc(solved, request.method, resolved)
+    return linear_hc(solved, request.method, resolved, order=retained.sample.order_scale)
 
 
 def _joint_route(
@@ -235,7 +273,7 @@ def _joint_route(
         and _same(certificate.gamma, retained.theta)
         and np.array_equal(influence.jacobian, -evaluation.bread)
     )
-    system = system_of(retained.estimator, retained.sample)
+    system = system_of(retained.estimator, retained.sample, precise=retained.represented_point)
     kernel = joint_hc
     method = request.method
     frequency = frequency_of(retained.sample)
@@ -249,6 +287,7 @@ def _joint_route(
         resolved,
         frequency=frequency,
         bread=bread,
+        order=retained.sample.order_scale,
     )
 
 
@@ -340,6 +379,36 @@ def _same_sparse(found: object, given: object) -> bool:
     )
 
 
+def _checked_hc_hessian(
+    matrix: FloatArray,
+    basis: CertificateBasis,
+    fresh_rows: FreshRows,
+    rows: RetainedRowsSnapshot,
+    geometry: RetainedGeometrySnapshot | _GeometryData,
+    *,
+    bread: Bread,
+) -> CompactMatrix | None:
+    """Bind fresh rows and Hessian, returning checked geometry for observed bread."""
+    curvature = fresh_rows.curvature
+    _bound(_same(fresh_rows.b, rows.b) and _same(curvature, rows.curvature))
+    if type(geometry) is not _GeometryData:
+        _bound(_same_sparse(hessian(matrix, curvature, basis), geometry.hessian))
+        return None
+
+    stored = geometry.hessian
+    saved = stored._compact
+    if type(saved) is CompactMatrix:
+        fresh = compact_hessian(matrix, curvature, basis)
+        # The partitions are a lossless encoding of the same canonical CSC.
+        if type(fresh) is CompactMatrix and fresh.binding() == saved.binding():
+            # Drop the validation assembly before any leverage work starts.
+            # The action reads the fit's already owned immutable partitions.
+            return saved.detached() if bread == "observed" else None
+        del fresh
+    _bound(_same_sparse(hessian(matrix, curvature, basis), stored.matrix))
+    return None
+
+
 def _linear_hc(
     envelope: RetainedAbsorbedEnvelope,
     request: HCInferenceRequest,
@@ -400,7 +469,10 @@ def _envelope_hc(
     envelope: RetainedAbsorbedEnvelope, request: HCInferenceRequest
 ) -> RetainedHC:
     """Answer a named HC request from a certified absorbed envelope."""
-    point, certificate = envelope.selected_point, envelope.certificate
+    point, certificate = (
+        envelope.selected_point,
+        RetainedAbsorbedEnvelope._certificate_data(envelope) or envelope.certificate,
+    )
     # Fixed-effect log-OLS by absorption holds no certificate (ruling 52).
     linear = (
         point is not None
@@ -500,11 +572,15 @@ def _envelope_hc(
     b, c, w = _fresh_rows(
         response, q, weights, rows.variance, selected_root=selected_root
     )
-    basis = certificate.basis.basis
-    _bound(
-        _same(b, rows.b)
-        and _same(c, rows.curvature)
-        and _same_sparse(hessian(matrix, c, basis), geometry.hessian)
+    saved_basis = certificate.basis
+    basis = (
+        saved_basis.numerical_basis()
+        if type(saved_basis) is _OperationalBasisSnapshot
+        else cast("RetainedBasisSnapshot", saved_basis).basis
+    )
+    fresh = FreshRows(b, c, weights, sample.frequency)
+    observed_hessian = _checked_hc_hessian(
+        matrix, basis, fresh, rows, geometry, bread=request.bread
     )
     inherited: str | ConventionValues | ResolvedConvention | None = None
     if envelope.initial_scale is not None:
@@ -512,7 +588,6 @@ def _envelope_hc(
             inherited = typed_details(envelope.initial_scale.details).applied.convention
         else:
             inherited = envelope.initial_scale.request.convention
-    fresh = FreshRows(b, c, weights, sample.frequency)
     convention = _resolved(request, inherited)
     preflight = block_preflight(
         int(matrix.shape[1]),
@@ -522,7 +597,15 @@ def _envelope_hc(
         convention,
         frequency=sample.frequency,
     )
-    found = block_composition(matrix, basis, fresh, w, preflight, bread=request.bread)
+    found = block_composition(
+        matrix,
+        basis,
+        fresh,
+        w,
+        preflight,
+        bread=request.bread,
+        observed_hessian=observed_hessian,
+    )
     errors, reported, error = _reported_hc(found, order)
     return RetainedHC(
         request,

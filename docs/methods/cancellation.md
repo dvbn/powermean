@@ -90,6 +90,16 @@ groups, bounded group sizes, moments and identifying within-group
 variation. It permits dependence across years within a firm. Choosing the
 group with the most levels via `cancel=True` is a software convenience.
 The study design determines whether that block has the required properties.
+A cancelled block with fewer than 30 groups and more than 100 rows per group
+on average issues a `CoverageWarning` that names the block and suggests
+an alternative; the fit is computed as requested, and it can be slow.
+
+Without `vcov`, a cancelled fit clusters on the cancelled groups, because
+that is the form Proposition 7 establishes. `vcov="robust"` is the
+observation-level covariance, defined as in a joint fit: at `tau=1` it equals
+the joint fit's robust covariance. With short groups it understates the
+variance (by half at two rows per group), and a robust or `"HC0"` request then
+issues a `CoverageWarning`.
 
 A regressor constant within a cancelled group contributes no within-group
 variation. Singletons and all-zero groups add no slope information to the

@@ -8,8 +8,18 @@ import numpy as np
 from numpy.typing import NDArray
 
 from powermean.fe._cancel_storage import BuilderRecord
+from powermean.model.variance import FloatArray
 
 BoolArray = NDArray[np.bool_]
+
+
+def _normalize_column_sign(vector: FloatArray) -> FloatArray:
+    """The existing sign convention, without changing a column's magnitude."""
+    peak = float(np.abs(vector).max(initial=0.0))
+    if peak == 0.0:
+        return vector.copy()
+    first = int(np.argmax(np.abs(vector)))
+    return (-vector).copy() if vector[first] < 0.0 else vector.copy()
 
 
 class BoolStorage(NamedTuple):

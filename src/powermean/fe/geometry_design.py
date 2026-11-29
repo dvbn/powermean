@@ -9,8 +9,9 @@ vanishes. T need not be perpendicular to ker(B).
 from __future__ import annotations
 
 import importlib
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, cast
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -20,21 +21,28 @@ from powermean.fe._cancel_storage import (
     FloatStorage,
     IndexArray,
     IndexStorage,
+    PackedFloatStorage,
     finite_product,
     finite_vector,
 )
+from powermean.fe.admission_records import AdmissionWork
 from powermean.fe.cancel import CancelStructure, to_original, to_sorted
-from powermean.fe.geometry_gram import GeometryBudget, GeometryPasses, reserve_geometry
+from powermean.fe.geometry_deferred import DeferredGramStorage, DeferredNullStorage
+from powermean.fe.geometry_gram import (
+    GeometryBudget,
+    GeometryPasses,
+    reserve_geometry,
+    reserve_operator_geometry,
+)
 from powermean.fe.geometry_storage import BoolArray, BoolStorage
 from powermean.fe.retained import CenteredDesign
 from powermean.model.variance import FloatArray
 
 if TYPE_CHECKING:
     from powermean.fe.admission_incidence import QuotientRank
-    from powermean.fe.admission_records import AdmissionWork
 
 SpectrumProvenance = Literal["spectral_eigh", "certified_bounds"]
-ThresholdKind = Literal["spectral_scale", "gershgorin_upper_bound"]
+ThresholdKind = Literal["spectral_scale", "gershgorin_upper_bound", "trace_upper_bound"]
 GapKind = Literal["spectral_ratio", "certified_lower_bound"]
 
 
@@ -51,6 +59,148 @@ class _ChoSolve(Protocol):
 _cho_solve = cast(_ChoSolve, importlib.import_module("scipy.linalg").cho_solve)
 
 
+# Entries of one row panel of the compensated contraction: a bounded workspace of a
+# few such arrays, never an r-by-m temporary of the whole witness matrix.
+CONTRACTION_PANEL = 1 << 17
+
+_SPLITTER = 134217729.0  # 2**27 + 1, Veltkamp's splitting constant for binary64
+_SPLIT_LIMIT = float(np.finfo(np.float64).max) / _SPLITTER
+
+
+def _two_product(a: FloatArray, b: FloatArray) -> tuple[FloatArray, FloatArray]:
+    """``a * b`` and its rounding error, exactly (Dekker), away from over/underflow."""
+    product = a * b
+    big_a = _SPLITTER * a
+    a_hi = big_a - (big_a - a)
+    a_lo = a - a_hi
+    big_b = _SPLITTER * b
+    b_hi = big_b - (big_b - b)
+    b_lo = b - b_hi
+    error = ((a_hi * b_hi - product) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo
+    return product, error
+
+
+def compensated_rows(
+    kept: FloatArray, witnesses: FloatArray, dependent: FloatArray
+) -> FloatArray:
+    """``kept + witnesses @ dependent`` by row, as if in twice the working precision.
+
+    Each row's terms (its kept coordinate and every ``witnesses[j, c] *
+    dependent[c]``) are summed together, so a kept coordinate that cancels against
+    the dependent ones is not rounded away first.  Products are split exactly
+    (Dekker) and summed by a pairwise tree of exact ``TwoSum`` steps whose errors
+    are accumulated and added once.  With ``u = 2**-53``, ``T`` the sum of the
+    absolute terms of a row, ``n`` its number of terms and ``E`` its exact sum, the
+    result is within ``u |E| + 2 n (1 + log2 n) u**2 T`` of ``E``, the accuracy of
+    a dot product in twice the working precision rounded once, as long as every
+    product, its four Dekker partial products and the result are in the normal
+    range.  Near the bottom of the range add ``2 n`` units of ``2**-1074``: each
+    product's error term is then formed from partial products that each round by at
+    most half a unit, and a subnormal result rounds by half a unit (an error of up to
+    1.5 units beyond the first term was measured with ``n = 2``; the total error
+    there, about ``2**11`` units, lies within ``u |E|``).  Overflow raises
+    ``FloatingPointError`` under the caller's error state.  Row panels of at most
+    :data:`CONTRACTION_PANEL` entries bound the workspace.
+    """
+    r, m = witnesses.shape
+    result = np.empty(r, dtype=np.float64)
+    step = max(1, CONTRACTION_PANEL // (m + 1))
+    for start in range(0, r, step):
+        stop = min(start + step, r)
+        products, errors = _two_product(witnesses[start:stop], dependent[None, :])
+        carry = errors.sum(axis=1)
+        del errors
+        terms = np.concatenate((kept[start:stop, None], products), axis=1)
+        del products
+        while terms.shape[1] > 1:
+            if terms.shape[1] % 2:
+                terms = np.concatenate((terms, np.zeros((stop - start, 1))), axis=1)
+            first, second = terms[:, 0::2], terms[:, 1::2]
+            total = first + second
+            back = total - first
+            carry += ((first - (total - back)) + (second - back)).sum(axis=1)
+            terms = total
+        result[start:stop] = terms[:, 0] + carry
+    return result
+
+
+class SparseUnitTerms(NamedTuple):
+    """At most three unit products per retained row, with the original tree joins."""
+
+    columns: IndexStorage
+    signs: FloatStorage
+    left: IndexStorage
+    right: IndexStorage
+
+    @classmethod
+    def build(cls, witnesses: FloatArray) -> SparseUnitTerms | None:
+        """Pack eligible witnesses and precompute each row's join order."""
+        rows, width = witnesses.shape
+        # Four three-column panels are retained. Pack only when narrower.
+        if width <= 12:
+            return None
+        columns = np.zeros((rows, 3), dtype=np.intp)
+        signs = np.zeros_like(columns, dtype=np.float64)
+        # Absent terms are zeros beyond the end of the original tree. Joining
+        # them cannot change the nonzero subtrees or add any rounding error.
+        leaves = np.zeros((rows, 4), dtype=np.intp)
+        leaves[:, 1:] = width + 1 + np.arange(3)
+        panel_rows = max(1, CONTRACTION_PANEL // width)
+        for start in range(0, rows, panel_rows):
+            panel = witnesses[start : start + panel_rows]
+            row, col = np.nonzero(panel)
+            counts = np.bincount(row, minlength=len(panel))
+            entries = panel[row, col]
+            if counts.max(initial=0) > 3 or np.any(np.abs(entries) != 1.0):
+                return None
+            first = np.cumsum(counts) - counts
+            slot = np.arange(len(row)) - first[row]
+            columns[start + row, slot] = col
+            signs[start + row, slot] = entries
+            leaves[start + row, 1 + slot] = 1 + col
+
+        # The highest bit where consecutive leaves differ gives their join
+        # level in the original pairwise tree. At a tied level, join left first.
+        _, levels = np.frexp(leaves[:, :-1] ^ leaves[:, 1:])
+        joins = np.argsort(levels, axis=1, kind="stable")
+        row_ids = np.arange(rows)
+        slots = np.broadcast_to(np.arange(4), (rows, 4)).copy()
+        left = np.empty_like(columns)
+        right = np.empty_like(columns)
+        for step, gap in enumerate(joins.T):
+            lower = slots[row_ids, gap]
+            upper = slots[row_ids, gap + 1]
+            left[:, step] = 4 * row_ids + lower
+            right[:, step] = 4 * row_ids + upper
+            slots = np.where(slots == upper[:, None], lower[:, None], slots)
+        return cls(
+            IndexStorage.store(columns.ravel()),
+            FloatStorage.store(signs),
+            IndexStorage.store(left.T.ravel()),
+            IndexStorage.store(right.T.ravel()),
+        )
+
+    def apply(self, kept: FloatArray, dependent: FloatArray) -> FloatArray:
+        """Evaluate the original compensated tree without its zero subtrees."""
+        terms = np.empty((kept.size, 4))
+        terms[:, 0] = kept
+        terms[:, 1:] = self.signs.view() * dependent[self.columns.view().reshape(-1, 3)]
+        flat = terms.ravel()
+        carry = np.zeros_like(kept)
+        left_slots = self.left.view().reshape(3, -1)
+        right_slots = self.right.view().reshape(3, -1)
+        for left, right in zip(left_slots, right_slots, strict=True):
+            first, second = flat[left], flat[right]
+            total = first + second
+            back = total - first
+            # There can be only two nonzero errors at any level. If tied,
+            # they are the first two joins, so carry still starts at zero.
+            carry += (first - (total - back)) + (second - back)
+            flat[left] = total
+        result: FloatArray = terms[:, 0] + carry
+        return result
+
+
 @dataclass(frozen=True, eq=False, init=False)
 class NullProjection(BuilderRecord):
     """Immutable small-side Cholesky factor for null-orthogonal projection.
@@ -60,13 +210,23 @@ class NullProjection(BuilderRecord):
     ``I_m + W' W`` when ``r_side`` is false (``m < r``).
     """
 
-    __slots__ = ("_chol", "_dep_indices", "_kept_indices", "_witnesses", "r_side")
+    __slots__ = (
+        "_chol",
+        "_dep_indices",
+        "_kept_indices",
+        "_unit_terms",
+        "_witnesses",
+        "r_side",
+        "unit_column",
+    )
 
     _kept_indices: IndexStorage
     _dep_indices: IndexStorage
     _witnesses: FloatStorage
     _chol: FloatStorage
+    _unit_terms: SparseUnitTerms | None
     r_side: bool
+    unit_column: bool
 
     @property
     def kept_indices(self) -> IndexArray:
@@ -112,6 +272,46 @@ class SelectedProof(BuilderRecord):
     selected_min_low: float
     max_null_defect: float
     max_reconstruction_defect: float
+
+
+@dataclass(frozen=True, eq=False, init=False)
+class OperatorProof(BuilderRecord):
+    """Bounds against a structural real Gram with the actual small slope block.
+
+    Unlike SelectedProof, delta_full bounds cross/retained assembly error about
+    that structural matrix, not a stored-principal reconstruction residual.
+    The immutable factory binds these bounds to this design and selected chart.
+    """
+
+    __slots__ = (
+        "columns",
+        "controls",
+        "delta_full",
+        "delta_ret",
+        "design_identity",
+        "full_min_low",
+        "max_null_defect",
+        "max_reconstruction_defect",
+        "ret_min_low",
+        "retained_top_low",
+        "selected_min_low",
+        "top_high",
+        "top_low",
+    )
+
+    top_high: float
+    top_low: float
+    retained_top_low: float
+    delta_full: float
+    delta_ret: float
+    full_min_low: float
+    ret_min_low: float
+    selected_min_low: float
+    max_null_defect: float
+    max_reconstruction_defect: float
+    design_identity: int
+    columns: tuple[int, ...]
+    controls: tuple[float, float]
 
 
 @dataclass(frozen=True, eq=False, init=False)
@@ -168,13 +368,13 @@ class NumericalGeometry(BuilderRecord):
     )
 
     design: CenteredDesign
-    _gram: FloatStorage
+    _gram: FloatStorage | PackedFloatStorage | DeferredGramStorage
     _eigenvalues: FloatStorage
     _retained_eigenvalues: FloatStorage
-    _null_basis: FloatStorage
-    _basis_matrix: FloatStorage
-    _reduction_matrix: FloatStorage
-    _identified_gram: FloatStorage
+    _null_basis: FloatStorage | DeferredNullStorage
+    _basis_matrix: FloatStorage | None
+    _reduction_matrix: FloatStorage | None
+    _identified_gram: FloatStorage | None
     _kept_slope_indices: IndexStorage
     _omitted_slope_indices: IndexStorage
     slope_omission_reasons: tuple[str | None, ...]
@@ -202,7 +402,7 @@ class NumericalGeometry(BuilderRecord):
     _quotient: tuple[QuotientRank, AdmissionWork] | None
     _selected_columns: IndexStorage | None
     _null_projection: NullProjection | None
-    _selected_proof: SelectedProof | None
+    _selected_proof: SelectedProof | OperatorProof | None
 
     @property
     def gram(self) -> FloatArray:
@@ -227,17 +427,85 @@ class NumericalGeometry(BuilderRecord):
     @property
     def basis_matrix(self) -> FloatArray:
         """Detached view of the owned basis matrix."""
-        return self._basis_matrix.view()
+        if self._basis_matrix is not None:
+            return self._basis_matrix.view()
+        return self._explicit_view(
+            "geometry_basis_materialization", self._selected_basis
+        )
+
+    def _selected_basis(self) -> FloatArray:
+        columns = self.selected_columns
+        assert columns is not None
+        matrix = np.zeros((self.n_columns_full, columns.size), dtype=np.float64)
+        matrix[columns, np.arange(columns.size)] = 1.0
+        return FloatStorage.store(matrix).view()
 
     @property
     def reduction_matrix(self) -> FloatArray:
         """Detached view of the owned reduction matrix."""
-        return self._reduction_matrix.view()
+        if self._reduction_matrix is not None:
+            return self._reduction_matrix.view()
+        return self._explicit_view(
+            "geometry_reduction_materialization",
+            lambda: FloatStorage.store(self._selected_reduction()).view(),
+        )
+
+    def _explicit_view(self, name: str, action: Callable[[], FloatArray]) -> FloatArray:
+        if isinstance(self._gram, DeferredGramStorage):
+            return self._gram.materialize(name, action)
+        return action()
+
+    @property
+    def materialization_work(self) -> AdmissionWork:
+        """Actual deferred dense requests, including reads after admission."""
+        if isinstance(self._gram, DeferredGramStorage):
+            return self._gram.materialization_work()
+        return AdmissionWork(())
+
+    def reserve(self, max_bytes: int | None = None) -> GeometryBudget:
+        """Fresh reservation for this construction's actual representation."""
+        limit = self.max_bytes if max_bytes is None else max_bytes
+        if isinstance(self._gram, DeferredGramStorage):
+            dependent = (
+                0
+                if self._null_projection is None
+                else self._null_projection._dep_indices.view().size
+            )
+            return reserve_operator_geometry(
+                self.design,
+                limit,
+                n_kept=self.n_retained_identified,
+                n_dependent=dependent,
+            )
+        return reserve_geometry(self.design, limit)
+
+    def _selected_reduction(self) -> FloatArray:
+        columns = self.selected_columns
+        held = self.exact_quotient
+        assert columns is not None
+        assert held is not None
+        k = self.n_slopes_full
+        active = self.kept_slope_indices
+        result = np.zeros((columns.size, self.n_columns_full))
+        result[np.arange(active.size), active] = 1.0
+        for c, witness in enumerate(held[0].witnesses):
+            for position, numerator, denominator in witness:
+                result[active.size + position, k + c] = numerator / denominator
+        return result
 
     @property
     def identified_gram(self) -> FloatArray:
         """Detached view of the owned identified gram."""
-        return self._identified_gram.view()
+        if self._identified_gram is not None:
+            return self._identified_gram.view()
+        return self._explicit_view(
+            "geometry_identified_gram_materialization", self._selected_gram
+        )
+
+    def _selected_gram(self) -> FloatArray:
+        columns = self.selected_columns
+        assert columns is not None
+        return FloatStorage.store(self.gram[np.ix_(columns, columns)]).view()
 
     @property
     def kept_slope_indices(self) -> IndexArray:
@@ -286,7 +554,7 @@ class NumericalGeometry(BuilderRecord):
         return self._quotient
 
     @property
-    def selected_proof(self) -> SelectedProof | None:
+    def selected_proof(self) -> SelectedProof | OperatorProof | None:
         """Certified Gram and operator bounds for ``exact_selection``, or None."""
         return self._selected_proof
 
@@ -318,7 +586,7 @@ class NumericalGeometry(BuilderRecord):
     @property
     def n_retained_identified(self) -> int:
         """Identified retained nuisance dimension ``d_R = rank(M_C F_R)``."""
-        return int(self.basis_matrix.shape[1] - self.kept_slope_indices.size)
+        return self.n_identified - self.n_slopes_identified
 
     @property
     def n_retained_redundant(self) -> int:
@@ -333,7 +601,10 @@ class NumericalGeometry(BuilderRecord):
     @property
     def n_identified(self) -> int:
         """Identified coordinate dimension ``d = d_X + d_R = rank(B)``."""
-        return int(self.basis_matrix.shape[1])
+        if self._selected_columns is not None:
+            return self._selected_columns.view().size
+        assert self._basis_matrix is not None
+        return self._basis_matrix.shape[1]
 
     @property
     def n_columns(self) -> int:
@@ -421,7 +692,7 @@ class NumericalGeometry(BuilderRecord):
         proj = self._null_projection
         if self._selected_columns is None or proj is None:
             return self.expand(v)
-        reserve_geometry(self.design, self.max_bytes)
+        self.reserve()
         values = self.checked_coefficients(v)
         k = self.n_slopes_identified
         v_j = values[k:]
@@ -491,14 +762,57 @@ class NumericalGeometry(BuilderRecord):
         return finite_product(full)
 
     def reduce(self, v_full: ArrayLike) -> FloatArray:
-        """Map full coordinates ``v_full`` to equivalent identified coordinates."""
-        return self._product(
-            self.reduction_matrix, self.checked_full_coefficients(v_full)
-        )
+        """Map full coordinates through P, using the owned quotient witnesses."""
+        values = self.checked_full_coefficients(v_full)
+        columns = self.selected_columns
+        if columns is None:
+            return self._product(self.reduction_matrix, values)
+        kept = values[columns]
+        projection = self._null_projection
+        if projection is None:
+            return kept
+        k = self.n_slopes_identified
+        try:
+            with np.errstate(over="raise", invalid="raise"):
+                dependent = values[projection.dep_indices]
+                unit_terms = projection._unit_terms
+                if projection.unit_column:
+                    # A single product by -1, 0 or 1 is exact, even at the
+                    # ends of the float64 range. Only the addition rounds.
+                    kept[k:] += projection.witnesses[:, 0] * dependent[0]
+                elif (
+                    unit_terms is not None and np.max(np.abs(dependent)) < _SPLIT_LIMIT
+                ):
+                    kept[k:] = unit_terms.apply(kept[k:], dependent)
+                else:
+                    # Combine the kept and dependent terms before rounding.
+                    kept[k:] = compensated_rows(
+                        kept[k:], projection.witnesses, dependent
+                    )
+                return finite_product(kept)
+        except FloatingPointError:
+            # A product or partial sum can overflow before cancellation against a
+            # kept coordinate. Retain the original product as the range fallback.
+            return self._product(self.reduction_matrix, values)
 
     def reduce_transpose(self, v: ArrayLike) -> FloatArray:
-        """Map an identified covector to ``P' v`` in full coefficient space."""
-        return self._product(self.reduction_matrix.T, self.checked_coefficients(v))
+        """Map an identified covector to P' v in full coefficient space."""
+        values = self.checked_coefficients(v)
+        columns = self.selected_columns
+        if columns is None:
+            return self._product(self.reduction_matrix.T, values)
+        full = np.zeros(self.n_columns_full, dtype=np.float64)
+        full[columns] = values
+        projection = self._null_projection
+        if projection is not None:
+            try:
+                full[projection.dep_indices] = self._product(
+                    projection.witnesses.T, values[self.n_slopes_identified :]
+                )
+            except FloatingPointError:
+                # Different dot-product layouts can overflow on different partial sums.
+                return self._product(self.reduction_matrix.T, values)
+        return full
 
     def project_full(self, v_full: ArrayLike) -> FloatArray:
         """Apply the oblique coefficient projection T P."""

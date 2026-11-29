@@ -154,8 +154,8 @@ class LinearCovarianceScale:
         """The convention covariance of the fresh evaluation, robust or one-way."""
         influence = fresh_linear_influence(evaluation, frequency=self.frequency)
         if self.cluster is None:
-            return robust_covariance(influence)
-        return one_way_covariance(influence, self.cluster)
+            return robust_covariance(influence, order=self.order)
+        return one_way_covariance(influence, self.cluster, order=self.order)
 
     def __call__(self, evaluation: LinearEvaluation, /) -> ReportedScale:
         """The record at ``evaluation.gamma``, from that evaluation alone."""
@@ -165,6 +165,7 @@ class LinearCovarianceScale:
                 gamma=evaluation.gamma,
                 standard_errors=direct_standard_errors(covariance, self.order),
                 order=self.order,
+                covariance_rank=covariance.estimate.rank,
             )
         reported = reported_covariance(covariance, self.transform)
         return ReportedScale(

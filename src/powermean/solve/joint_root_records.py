@@ -10,7 +10,7 @@ decides, and a candidate is never a certified solution.
 - :class:`JointRootInitializer`: the start of the root solve, the caller's (accepted
   and recorded as given, never certified) or the nearest convex fit of the same system
   (PPML below ``tau = 1``, Gamma above ``tau = 2``), with the convex solver's own
-  candidate and its fresh convex certificate, its status and native reason;
+  candidate and native convergence, its status and native reason (R41);
 - :class:`StageSummary`: the gates and quantities of a stage point's certificate,
   without its evaluation;
 - :class:`JointRootStage`: one variance stage, its attempts (the
@@ -66,26 +66,31 @@ class JointRootInitializer:
     variance : PowerVariance or None
         The convex working variance of the initializer fit; ``None`` for a caller's
         start.
-    certified : bool
-        Whether the convex fit's fresh certificate accepted its point; a caller's
-        start is never certified.
+    converged : bool
+        Whether the same-sample convex fit reached its native stop at a finite
+        evaluated point. A caller's start has no such claim.
     status, reason : str or None
         The status of the convex fit and the native reason of its retained attempt;
         ``None`` for a caller's start.
     newton : NewtonCandidate or None
         The convex solver's candidate and trace.
     certificate : Certificate or None
-        The convex certificate of the initializer's point, on the same system.
+        Always ``None`` under R41; only the selected result is certified.
     """
 
     kind: InitializerKind
     variance: PowerVariance | None
-    certified: bool
-    status: Status | None
+    converged: bool
+    status: Status | Literal["converged"] | None
     reason: NativeReason | None
     _point: FloatStorage
     newton: NewtonCandidate | None
     certificate: Certificate | None
+
+    @property
+    def certified(self) -> bool:
+        """R41 reserves certification for the selected result."""
+        return False
 
     @property
     def point(self) -> FloatArray:
@@ -195,8 +200,9 @@ class JointRootCandidate:
     merit_metric : {"gamma", "gram"}
         The fixed merit metric requested; its lower factor where it was formed.
     stages : tuple of JointRootStage
-        The direct stage on the target, then any continuation stages, in order;
-        empty where no root stage opened; a stage may accept an exact zero-step root.
+        The stages of the path in the power, in order, the target stage last
+        (:func:`~powermean.solve.root_kernel.run_path`); empty where no root stage
+        opened; a stage may accept an exact zero-step root.
     target_stage : int or None
         The stage whose retained attempt gives the native reason; ``None`` without
         stages.
@@ -208,6 +214,10 @@ class JointRootCandidate:
         The counted operations of the solve, begun and completed.
     timing : Timing
         The time of the whole solve, the initializer's included.
+    path_end : str
+        How the path in the power ended
+        (:data:`~powermean.solve.root_kernel.PathEnd`); empty where no root stage
+        opened.
     """
 
     start: Start
@@ -223,6 +233,7 @@ class JointRootCandidate:
     reason: NativeReason
     work: AdmissionWork
     timing: Timing
+    path_end: str = ""
     # Only solve_joint_root records these before handoff. A reconstructed candidate
     # has no producer evidence and must reproduce every scalar on fresh evaluation.
     _condition_estimates: Mapping[str | StageSummary, RootConditionEstimate] = field(

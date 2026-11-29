@@ -16,6 +16,11 @@ owned same-final observed projection is rebuilt and freshly checked at every
 original ``C``-weighted level against ``af`` AND ``tol``. No second development
 solve is run on that matched route (explicit author decision, P72). Unmatched or
 changed-hook points retain the cold auxiliary and its original budget semantics.
+Inside the cold handoff of a root fit's convex start
+(:func:`~powermean.systems.profiled.absorption_handoff`) the cold auxiliary takes the
+solver's final cold absorption when its own freshly prepared input equals that call's
+in every byte (the same absorber on the same input), and still rebuilds and checks
+the residual itself.
 No cached success verdict replaces the current check. Each operation returns its
 :class:`~powermean.solve.absorbed_certificate_point.WorkStep` with the counters it
 returned; a refusal before an accepted routine counted anything has none.
@@ -75,12 +80,15 @@ from powermean.solve.absorbed_direction import (
 )
 from powermean.solve.linear_absorbed_point import LinearPoint, PointNormalization
 from powermean.solve.reduced_execution import _completed_projection
-from powermean.systems.profiled import ProfiledProblem
+from powermean.systems.profiled import ProfiledProblem, taken_absorption
 
 if TYPE_CHECKING:
     from powermean.fe.certificate_basis import CertificateBasis
 
 type _Projection = tuple[object, FreshRows, CertificateBasis]
+
+_ACCEPTED_ABSORB = absorb
+_ACCEPTED_TAKEN = taken_absorption
 
 AUXILIARY = "auxiliary absorption"
 NUISANCE = "nuisance representation"
@@ -226,7 +234,12 @@ def _recovered(
 
 
 def _recovery_checks(
-    problem: ProfiledProblem, point: AdmittedPoint, recovery: Recovery, tol: float
+    problem: ProfiledProblem,
+    point: AdmittedPoint,
+    recovery: Recovery,
+    tol: float,
+    *,
+    bind_normalization: bool = False,
 ) -> list[InnerCheck]:
     """Both reconstruction gaps and the fresh recovery absorption check, rebuilt."""
     af, absorption = point.inner.tolerance, recovery.absorption
@@ -242,6 +255,12 @@ def _recovery_checks(
         for mine, theirs in zip(owned, effects, strict=True):
             _same(theirs, mine)
         normalized = normalize(problem.grouping, effects).effects
+        if bind_normalization:
+            saved = recovery.normalization
+            if saved is None or len(saved.effects) != len(normalized):
+                raise ValueError(BOUND)
+            for mine, theirs in zip(normalized, saved.effects, strict=True):
+                _same(mine, theirs)
         gap = max(_gap(problem, point, effects), _gap(problem, point, normalized))
         prepared = prepare_weights(problem.grouping, problem.weights)
         maximum = _checked(eta[:, None], prepared, absorption)
@@ -289,14 +308,7 @@ def _auxiliary(
         # retry a cold solve after the actual fresh numerical witness begins.
         return _verified_auxiliary(point, prepared, values, names, offered, tol)
     try:
-        result = absorb(
-            values,
-            prepared,
-            names,
-            tolerance=inner.tolerance,
-            max_sweeps=inner.max_sweeps,
-            acceleration=inner.acceleration,
-        )
+        result = _cold_auxiliary(values, prepared, names, inner)
     except (FloatingPointError, ValueError) as error:
         refused = WorkStep(AUXILIARY, "refused", str(error), None)
         return None, refused, _failed(AUXILIARY, bounds, str(error))
@@ -315,6 +327,43 @@ def _auxiliary(
             _failed(AUXILIARY, bounds, f"{result.status}: {result.reason}"),
         )
     return result, step, _bounded(AUXILIARY, maximum, bounds)
+
+
+def _cold_auxiliary(
+    values: FloatArray,
+    prepared: PreparedWeights,
+    names: tuple[str, ...],
+    inner: InnerControls,
+) -> AbsorptionResult:
+    """The cold auxiliary absorption of ``values`` with the fresh ``prepared`` weights.
+
+    The identical cold call that the solver's final work made moments before, when
+    the scope of a root fit's convex start kept it (the same absorber, every byte of
+    the input equal, :func:`~powermean.systems.profiled.taken_absorption`); otherwise
+    this call.
+    """
+    found = (
+        taken_absorption(
+            values,
+            prepared,
+            names,
+            tolerance=inner.tolerance,
+            max_sweeps=inner.max_sweeps,
+            acceleration=inner.acceleration,
+        )
+        if absorb is _ACCEPTED_ABSORB and taken_absorption is _ACCEPTED_TAKEN
+        else None
+    )
+    if found is not None:
+        return found
+    return absorb(
+        values,
+        prepared,
+        names,
+        tolerance=inner.tolerance,
+        max_sweeps=inner.max_sweeps,
+        acceleration=inner.acceleration,
+    )
 
 
 def _verified_auxiliary(

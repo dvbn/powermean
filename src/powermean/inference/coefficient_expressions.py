@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import math
 from dataclasses import dataclass
+from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, getcontext, localcontext
 from fractions import Fraction
 
 from powermean.data.request_values import invalid
@@ -32,6 +33,7 @@ class ExpressionValue:
     value: float
     gradient: tuple[float, ...]
     depends: bool
+    remainder: float = 0.0
 
 
 def _refusal(expression: object) -> SpecificationError:
@@ -148,21 +150,158 @@ def equality(expression: str, names: tuple[str, ...]) -> Affine:
 
 
 def nonlinear(
-    expression: str, names: tuple[str, ...], beta: tuple[float, ...]
+    expression: str, names: tuple[str, ...], beta: tuple[float, ...], *,
+    exact: tuple[Fraction, ...] = (), radius: tuple[Fraction, ...] = (),
 ) -> ExpressionValue:
-    """Evaluate smooth algebra and exp with analytic forward differentiation.
-
-    Powers with a coefficient-dependent exponent require a positive base. A
-    constant exponent also allows the real differentiable polynomial domain.
-    Undefined values, nonsmooth points and unrepresentable gradients are refused.
-    """
+    """Evaluate a smooth scalar and its analytic gradient at the reported point."""
     try:
-        result = _nonlinear(_tree(expression), names, beta, expression)
+        tree = _tree(expression)
+        if exact:
+            # Finite scaled coordinates and ordinary arithmetic are rational.
+            # A decimal approximation is needed only for a transcendental operation.
+            with localcontext(Context(prec=680)):
+                value, gradient, depends, error = _exact_expression(
+                    tree, names, exact, radius or (Fraction(0),) * len(names), expression
+                )
+                high = float(value)
+                if error and float(value - error) != float(value + error):
+                    raise _refusal(expression)
+                result = ExpressionValue(
+                    high, tuple(map(float, gradient)), depends, float(value - Fraction(high))
+                )
+        else:
+            result = _nonlinear(tree, names, beta, expression)
     except (ArithmeticError, ValueError, RecursionError) as error:
         raise _refusal(expression) from error
     if not all(math.isfinite(x) for x in (result.value, *result.gradient)):
         raise _refusal(expression)
     return result
+
+
+def _decimal(value: Fraction) -> Decimal:
+    return Decimal(value.numerator) / Decimal(value.denominator)
+
+
+def _rational_power(base: Fraction, exponent: Fraction) -> Fraction:
+    """Keep small rational powers exact and bound the size of large intermediates."""
+    if exponent == 0:
+        return Fraction(1)
+    if base == 0 or abs(base) == 1:
+        if base >= 0 or exponent.denominator == 1:
+            if base == 0 and exponent < 0:
+                raise ZeroDivisionError
+            return Fraction(0 if base == 0 else (-1 if base < 0 and exponent.numerator % 2 else 1))
+    bits = max(base.numerator.bit_length(), base.denominator.bit_length())
+    if exponent.denominator == 1 and abs(exponent.numerator) * bits <= 4 * getcontext().prec:
+        return base ** exponent.numerator
+    value = _decimal(base) ** _decimal(exponent)
+    if not math.isfinite(float(value)):
+        raise OverflowError("the power exceeds the finite coefficient range")
+    return Fraction(value)
+
+
+def _bound(value: Fraction, operation: str, *, upper: bool) -> Fraction:
+    """Bound ln or exp of a rational endpoint using monotonicity and Decimal rounding."""
+    with localcontext() as ctx:
+        ctx.rounding = ROUND_CEILING if upper else ROUND_FLOOR
+        arg = _decimal(value)
+        # Decimal ln and exp are correctly rounded to nearest. One adjacent
+        # decimal encloses that rounding as well as the directed argument.
+        out = arg.ln() if operation == "log" else arg.exp()
+        return Fraction(out.next_plus() if upper else out.next_minus())
+
+
+def _power_radius(
+    x: Fraction, ex: Fraction, y: Fraction, ey: Fraction, value: Fraction,
+) -> Fraction:
+    """Enclose x**y before its value can be used for a domain decision."""
+    if not ey and (y == 0 or (x == 0 and not ex and y > 0)):
+        return Fraction(0)
+    if not ey and y.denominator == 1:
+        n = y.numerator
+        if n < 0 and abs(x) <= ex:
+            raise ZeroDivisionError
+        endpoints = (x - ex, x + ex)
+        bits = max(max(z.numerator.bit_length(), z.denominator.bit_length()) for z in endpoints)
+        if abs(n) * bits <= 4 * getcontext().prec:
+            values = [z**n for z in endpoints]
+            if abs(x) <= ex and n > 0:
+                values.append(Fraction(0))
+            return max(abs(v - value) for v in values)
+    # The extrema on a positive rectangle occur at corners in log space.
+    # A strictly negative base with a fixed integer exponent has the same
+    # absolute range. Scalar evaluation already checks the exponent domain.
+    magnitude = abs(x)
+    if magnitude <= ex or (x < 0 and (ey or y.denominator != 1)):
+        raise ArithmeticError("power domain cannot be resolved")
+    lo = _bound(magnitude - ex, "log", upper=False)
+    hi = _bound(magnitude + ex, "log", upper=True)
+    products = [a * b for a in (lo, hi) for b in (y - ey, y + ey)]
+    lower = _bound(min(products), "exp", upper=False)
+    upper = _bound(max(products), "exp", upper=True)
+    return max(abs(abs(value) - lower), abs(upper - abs(value)))
+
+
+def _exact_expression(
+    node: ast.expr, names: tuple[str, ...], beta: tuple[Fraction, ...],
+    radius: tuple[Fraction, ...], expression: str,
+) -> tuple[Fraction, tuple[Fraction, ...], bool, Fraction]:
+    """Evaluate the value and gradient, enclosing uncertainty from any logarithms."""
+    zero, one = Fraction(0), Fraction(1)
+    if isinstance(node, ast.Constant):
+        return Fraction(_constant(node, expression)), (zero,) * len(names), False, zero
+    if isinstance(node, ast.Name) and node.id in names:
+        j = names.index(node.id)
+        return beta[j], tuple(Fraction(n == node.id) for n in names), True, radius[j]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub | ast.UAdd):
+        value, gradient, depends, error = _exact_expression(node.operand, names, beta, radius, expression)
+        if isinstance(node.op, ast.USub):
+            return -value, tuple(-d for d in gradient), depends, error
+        return value, gradient, depends, error
+    if (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "exp"
+        and len(node.args) == 1 and not node.keywords
+    ):
+        value, gradient, depends, error = _exact_expression(node.args[0], names, beta, radius, expression)
+        exponential = _decimal(value).exp()
+        if not 0 < float(exponential) < math.inf:
+            raise _refusal(expression)
+        result = Fraction(exponential)
+        bound = zero
+        if value or error:
+            lower = _bound(value - error, "exp", upper=False)
+            upper = _bound(value + error, "exp", upper=True)
+            bound = max(result - lower, upper - result)
+        return result, tuple(result * d for d in gradient), depends, bound
+    if not isinstance(node, ast.BinOp):
+        raise _refusal(expression)
+    x, gx, left_depends, ex = _exact_expression(node.left, names, beta, radius, expression)
+    y, gy, right_depends, ey = _exact_expression(node.right, names, beta, radius, expression)
+    if isinstance(node.op, ast.Add):
+        value, dx, dy, bound = x + y, one, one, ex + ey
+    elif isinstance(node.op, ast.Sub):
+        value, dx, dy, bound = x - y, one, -one, ex + ey
+    elif isinstance(node.op, ast.Mult):
+        value, dx, dy = x * y, y, x
+        bound = abs(x)*ey + abs(y)*ex + ex*ey
+    elif isinstance(node.op, ast.Div):
+        if abs(y) <= ey:
+            raise _refusal(expression)
+        value, dx, dy = x / y, one / y, -x / y**2
+        bound = (ex + abs(value)*ey) / (abs(y) - ey)
+    elif isinstance(node.op, ast.Pow):
+        if (right_depends and x <= ex) or (left_depends and x == 0 and y.denominator != 1):
+            raise _refusal(expression)
+        value = _rational_power(x, y)
+        dx = y * value / x if x else Fraction(y == 1)
+        dy = value * Fraction(_decimal(x).ln()) if right_depends else zero
+        bound = _power_radius(x, ex, y, ey, value)
+    else:
+        raise _refusal(expression)
+    if not math.isfinite(float(value)):
+        raise _refusal(expression)
+    gradient = tuple(dx * a + dy * b for a, b in zip(gx, gy, strict=True))
+    return value, gradient, left_depends or right_depends, bound
 
 
 def _nonlinear(

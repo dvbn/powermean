@@ -10,12 +10,9 @@ selected point), what this module detaches:
 - the operation of the root stages and the organization requested at the fit, which
   its convex initializer ran: recorded apart, neither labelled as the other;
 - the resolved root-Newton options;
-- the initializer: its kind, convex variance, certified flag, status and reason, the
-  start's index gap, the budgets charged, the start in the full coordinates, and the
-  convex fit's OWN history and certificate snapshots (the inner checks and work that
-  actually ran, at their unchanged bounds), detached by the accepted snapshot
-  routines with the same identity maps; the convex certificate's slope map and rows
-  are kept as discarded, so that no inference is ever formed at the initializer;
+- the initializer: its native convergence flag, kind, variance, status and reason,
+  index gap, charged work and admitted history. R41 reserves certificates for the
+  selected result, so the initializer's certificate is absent and certified is false;
 - the fixed merit metric (its matrix, scale, factor record and pivots) or the reason
   of its absence;
 - the target stage, the continuation flag, the stage variances, every direction
@@ -42,7 +39,6 @@ from powermean.results.absorbed_history import (
 )
 from powermean.results.absorbed_owned import (
     RetainedCertificateSnapshot,
-    snapshot_certificate,
 )
 from powermean.results.absorbed_root_records import (
     RetainedMeritSnapshot,
@@ -84,6 +80,7 @@ class RetainedRootInitializer:
     start: RetainedPointSnapshot | None
     history: RetainedHistorySnapshot | None
     certificate: RetainedCertificateSnapshot | None
+    converged: bool = False
 
 
 @dataclass(frozen=True)
@@ -107,6 +104,7 @@ class RetainedRootSnapshot:
     root_iterations: int
     root_evaluations: int
     _caller_start: FloatArray | None = None
+    route: str = ""
 
     def __post_init__(self) -> None:
         """Own the caller's slopes and freeze the counts."""
@@ -128,7 +126,7 @@ def _initializer(
     sample_map: SampleIdentityMap | None,
     grouping_map: GroupingIdentityMap | None,
 ) -> RetainedRootInitializer:
-    """Detach the initializer: its start point, its convex history and certificate."""
+    """Detach the native start point and convergence history, without a certificate."""
     initializer = candidate.initializer
     grp_snap = sample_snapshot._final_grouping
     inner, _ = _candidate_inner_and_start(
@@ -154,26 +152,16 @@ def _initializer(
             )
     history: RetainedHistorySnapshot | None = None
     certificate: RetainedCertificateSnapshot | None = None
-    audit = initializer.audit
-    if audit is not None:
+    convergence = initializer.history
+    if convergence is not None:
         history = snapshot_candidate_history(
-            audit.history,
+            convergence,
             sample_snapshot=sample_snapshot,
             trigger_snapshot=trigger_snapshot,
             point_map=point_map,
             sample_map=sample_map,
             grouping_map=grouping_map,
         )
-        if audit.certificate is not None:
-            certificate = snapshot_certificate(
-                audit.certificate,
-                sample_snapshot=sample_snapshot,
-                selected_point=history.selected_point,
-                keep_slope_map=False,
-                point_map=point_map,
-                sample_map=sample_map,
-                grouping_map=grouping_map,
-            )
     return RetainedRootInitializer(
         str(initializer.kind),
         initializer.variance,
@@ -186,6 +174,7 @@ def _initializer(
         start,
         history,
         certificate,
+        bool(initializer.converged),
     )
 
 
@@ -233,4 +222,5 @@ def snapshot_root(
         root_iterations=int(candidate.root_iterations),
         root_evaluations=int(candidate.root_evaluations),
         _caller_start=None if given is None else owned_array(given.view()),
+        route=str(candidate.route),
     )

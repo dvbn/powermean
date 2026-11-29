@@ -2,9 +2,10 @@
 
 D02 §5.2/§7 and D51: the nonlinear profiles, provider K-Schur loop, trial
 organization and all stopping rules stay with their existing consumers. Only the
-linear projection/RHS backend changes. Every current weighted system must pass
-the existing partition/resource predicate BEFORE factorization. A failed selected
-factor is an error, never a request to run the iterative backend.
+linear projection/RHS backend changes. Joint directions first offer checked
+weighted absorption, retaining the original factored action on decline. Legacy
+projection/final consumers still use their existing partition predicates. A
+failed selected fallback factor is an error, never an iterative success.
 
 No public problem acquires this owner. The admitted NumericFit supplies immutable
 row inputs; the canonical basis and pair incidence belong to this operation.
@@ -63,9 +64,17 @@ from powermean.solve.absorbed_certificate_geometry import (
     moment,
     scaled_ordinary,
 )
+from powermean.solve.absorbed_dense_factor import SCHUR_WORKSPACE_BYTES
 from powermean.solve.compact_assembly import CompactEntries, JointLayout
 from powermean.solve.compact_matrix import CompactMatrix
-from powermean.solve.reduced_joint_direction import iterated_direction
+from powermean.solve.joint_absorbed_step import JointWork
+from powermean.solve.joint_absorbed_step import solve as absorbed_joint_step
+from powermean.solve.joint_coordinates import CoordinateMap
+from powermean.solve.reduced_joint_direction import (
+    iterated_direction,
+    safe_curvature_range,
+)
+from powermean.solve.warm_joint_native import NativeProjection
 from powermean.systems import profiled
 from powermean.systems.profiled import (
     SCHUR,
@@ -156,9 +165,21 @@ class ReducedExecution:
         if type(owner) is not NumericFit:
             raise ValueError("reduced execution needs the actual numeric fit owner")
         self.problem, self.owner, self.basis = problem, owner, basis
-        self.layout = JointLayout(basis, problem.n_slopes)
+        self._layout: JointLayout | None = None
+        self.native = NativeProjection(problem.grouping, problem.columns)
+        self.coordinates = CoordinateMap(basis)
+        self.last_absorbed_work: JointWork | None = None
+        self.last_absorbed_reason = ""
+        self.last_absorbed_state: AbsorptionState | None = None
         self.current: Projection | None = None
         self.final: FinalFactor | None = None
+
+    @property
+    def layout(self) -> JointLayout:
+        """Only a real factor/assembly consumer constructs the invariant pairs."""
+        if self._layout is None:
+            self._layout = JointLayout(self.basis, self.problem.n_slopes)
+        return self._layout
 
     @classmethod
     def _from_owned(
@@ -217,11 +238,13 @@ class ReducedExecution:
                 raise FloatingPointError(str(error)) from error
             return None
         ordinary = scaled_ordinary(raw, scale)
-        parts = _parts(ordinary, block, ordinary=True)
+        parts = _parts(ordinary, block, ordinary=True, allowance=SCHUR_WORKSPACE_BYTES)
         if parts is None:
             if not complete:
                 return None
-            record, factor = block_factorized(ordinary, "ordinary", block)
+            record, factor = block_factorized(
+                ordinary, "ordinary", block, allowance=SCHUR_WORKSPACE_BYTES
+            )
         else:
             # The factor's partitions already own the live buffers. Release
             # the pre-division scaled coupling before allocating the remainder.
@@ -230,6 +253,8 @@ class ReducedExecution:
                 parts,
                 "ordinary",
                 dense_entry_budget=raw.nnz,
+                # The same scaled matrix, rebuilt only for a pivoted fallback.
+                source=lambda: scaled_ordinary(raw, scale).materialize(),
             )
         if factor is None:
             raise FloatingPointError(record.reason)
@@ -264,17 +289,57 @@ class ReducedExecution:
         *,
         tolerance: float | None = None,
         ppml: bool = False,
+        max_sweeps: int | None = None,
+        acceleration: bool = True,
+        forcing: float | None = None,
+        seed: AbsorptionState | None = None,
     ) -> tuple[FloatArray, FloatArray, PreparedWeights]:
         """Solve one full-current RHS in the admitted coordinates.
 
         All nuisance RHS entries survive, including scores at zero-C rows.
-        No row is divided by C. This direction never offers an origin factor as
-        final: only the existing independent observed final producer can do so.
+        Positive-C native row proposals are checked on the original grouped
+        equation; zero-C rows keep the undivided grouped solve. This direction
+        never offers an origin factor as final: only the existing independent
+        observed final producer can do so.
         """
         self.current, self.final = None, None
+        self.last_absorbed_work = None
+        self.last_absorbed_reason = ""
+        self.last_absorbed_state = None
         prepared = _prepare_curvature(self.problem, weights)
         raw = None
-        if ppml and tolerance is not None and self._iterative_eligible(prepared):
+        if tolerance is not None and max_sweeps is not None:
+            try:
+                offered = absorbed_joint_step(
+                    self.native,
+                    self.problem.design,
+                    self.basis,
+                    prepared,
+                    b,
+                    tolerance=tolerance,
+                    max_sweeps=max_sweeps,
+                    acceleration=acceleration,
+                    forcing=forcing,
+                    seed=seed,
+                    coordinate_map=self.coordinates,
+                )
+                self.last_absorbed_work = offered.work
+                self.last_absorbed_reason = offered.reason
+                if offered.step is not None:
+                    solved, change = offered.step.solved, offered.step.change
+                    self._check_joint_levels(solved, prepared, b, tolerance=tolerance)
+                    self.last_absorbed_state = offered.state
+                    return solved, change, prepared
+            except (
+                ArithmeticError,
+                MemoryError,
+                ValueError,
+                np.linalg.LinAlgError,
+            ) as error:
+                # An optional numerical backend does not destroy this origin or
+                # prepare it again before the existing factored fallback.
+                self.last_absorbed_reason = str(error)
+        elif tolerance is not None and self._iterative_eligible(prepared, ppml=ppml):
             raw = self._assemble(prepared.weights)
             candidate = self._iterative_step(raw, prepared, b, tolerance=tolerance)
             if candidate is not None:
@@ -287,22 +352,25 @@ class ReducedExecution:
             self._check_joint_levels(solved, prepared, b, tolerance=tolerance)
         return immutable_array(solved), immutable_array(change), prepared
 
-    def _iterative_eligible(self, prepared: PreparedWeights) -> bool:
-        """Limit the attempt to the positive-curvature two-block PPML system."""
-        family = self.problem.variance
-        limits = np.finfo(np.float64)
-        return (
-            type(family) is PowerVariance
-            and family.tau == 1.0
-            and self.problem.n_slopes > 0
-            and len(self.basis.positions) == 2
-            and self.basis.route == "connectivity"
-            and self.layout.block is not None
-            # Preserve the direct range handling if a row can disappear at the
-            # scale of the largest weight.
-            and float(np.min(prepared.weights))
-            >= max(float(limits.tiny), float(limits.eps * np.max(prepared.weights)))
-        )
+    def _iterative_eligible(self, prepared: PreparedWeights, *, ppml: bool) -> bool:
+        """Require exact support and the direct solver's safe weight range."""
+        weights = prepared.weights
+        if self.problem.n_slopes == 0 or self.layout.block is None:
+            return False
+        minimum = float(np.min(weights))
+        if minimum == 0:
+            positive = weights > 0
+            minimum = float(np.min(weights, where=positive, initial=np.inf))
+            admitted = positive_support(self.basis, positive).full
+        else:
+            admitted = (
+                ppml
+                and type(self.problem.variance) is PowerVariance
+                and self.problem.variance.tau == 1.0
+                and len(self.basis.positions) == 2
+                and self.basis.route == "connectivity"
+            )
+        return admitted and safe_curvature_range(weights, minimum=minimum)
 
     def _iterative_step(
         self,

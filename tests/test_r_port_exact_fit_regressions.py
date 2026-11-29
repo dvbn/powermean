@@ -1,5 +1,6 @@
 """Public fits with independent roots preserved by the R port review."""
 
+from fractions import Fraction
 from itertools import product
 from math import atanh, log, log1p
 from pathlib import Path
@@ -9,6 +10,47 @@ import pandas as pd
 import pytest
 
 import powermean as pm
+
+
+@pytest.mark.parametrize(
+    ("exponent", "perturbation"),
+    [(-80, 0.0), (-1022, 0.0), (-1074, 0.0), (-80, 2.0**-20)],
+    ids=["tiny", "smallest-normal", "smallest-subnormal", "nonzero-slope"],
+)
+@pytest.mark.filterwarnings(
+    "ignore:Covariance diagnostics:powermean.inference.vcov.CovarianceWarning"
+)
+def test_clustered_logols_slope_at_tiny_regressor_scales(exponent, perturbation):
+    signs = np.tile([1.0, 1.0, -1.0, -1.0], 2)
+    response = np.tile([0.5, -0.5, 0.5, -0.5], 2)
+    response[0] += perturbation
+    data = pd.DataFrame(
+        {
+            "y": np.exp(response),
+            "x": np.ldexp(signs, exponent),
+            "group": np.repeat([0, 1], 4),
+        }
+    )
+
+    # The regressor sums to zero in both groups, so the raw cross-product
+    # with the log outcomes gives the within slope without demeaning.
+    regressor = list(map(Fraction, data.x))
+    log_outcome = map(Fraction, np.log(data.y))
+    expected = sum(x * y for x, y in zip(regressor, log_outcome, strict=True)) / sum(
+        x * x for x in regressor
+    )
+    fit = pm.logols("y ~ 0 + x | group", data, cluster="group", ssc="none")
+
+    assert fit.provenance.certified, fit.provenance.status
+    assert fit.sample.positions.tolist() == list(range(len(data)))
+    assert fit.coef()["x"] == pytest.approx(float(expected), abs=1e-12, rel=1e-7)
+    assert np.isfinite(fit.se()["x"])
+    if not perturbation:
+        assert fit.se()["x"] == pytest.approx(0.0, abs=1e-12)
+    if exponent == -1074:
+        with pytest.raises(pm.ConvergenceError) as raised:
+            fit.influence(unit="row")
+        assert raised.value.status == "range"
 
 
 @pytest.mark.parametrize(

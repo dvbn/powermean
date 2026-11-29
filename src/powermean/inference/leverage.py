@@ -105,9 +105,8 @@ Geometry = Literal["expected"]
 # it tests every row exactly (:func:`_dense_decided`): a count of attempts, not a
 # tolerance.
 SWAP_TRIES = 4
-# A bounded optional proof, not rank tolerances. Small or wider designs keep the
-# original decision; failure of either modular minor is only inconclusive.
-_MINOR_MIN_COLUMNS = 16
+# Bound the work of the optional proof. An inconclusive minor leaves the exact
+# fallback in charge, regardless of the number of active columns.
 _MINOR_MAX_COLUMNS = 256
 
 _linalg = cast("Any", importlib.import_module("scipy.linalg"))
@@ -335,6 +334,14 @@ def dense_leverage(
     TypeError
         ``frequency`` is not a ``bool``.
     """
+    leverage, _, _ = _dense_leverage_qr(design, weights, fisher, frequency=frequency)
+    return leverage
+
+
+def _dense_leverage_qr(
+    design: FloatArray, weights: FloatArray, fisher: FloatArray, *, frequency: bool
+) -> tuple[Leverage, FloatArray, FloatArray]:
+    """Build the leverage record and retain its expected QR for row actions."""
     kind = _frequency(frequency)
     matrix, a, w = _rows(design, weights, fisher)
     k = int(matrix.shape[1])
@@ -358,7 +365,7 @@ def dense_leverage(
             hat = np.where(f > 0, squared, 0.0)
     hat = _finite_result(hat, "leverage")
     trace, p = _traced(hat, f, k, "full-design")
-    return Leverage(
+    leverage = Leverage(
         hat=_immutable(hat),
         gram_weights=_immutable(g),
         multiplicity=_immutable(f),
@@ -373,6 +380,7 @@ def dense_leverage(
         nuisance=None,
         diagonal=_immutable(np.abs(np.diag(r))),
     )
+    return leverage, q, r
 
 
 # ------------------------------------------------- structural unit leverage
@@ -483,7 +491,7 @@ def _two_minor_no_unit(matrix: FloatArray, active: IndexArray) -> bool:
     """
     k = int(matrix.shape[1])
     if (
-        not _MINOR_MIN_COLUMNS <= k <= _MINOR_MAX_COLUMNS
+        not 1 <= k <= _MINOR_MAX_COLUMNS
         or active.size < 2 * k
         or matrix.dtype != np.dtype(np.float64)
     ):

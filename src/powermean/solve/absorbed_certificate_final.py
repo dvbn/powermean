@@ -17,8 +17,10 @@ The checks read the re-formed record, which is the one retained.
 
 Sequence (:func:`walk`).  The parts are those of the accepted ``final_work``, in order,
 each reached only after the previous one succeeded.  Profiled: the fresh profile, the
-rows at its OWN index (recomputed bit for bit), the cold absorption with the solve's
-curvature when there are slopes.  Index: the recovery, the rows and the equations at
+rows at its OWN index (recomputed bit for bit), and, for result work with slopes,
+the cold absorption with the solve's curvature. Root-initializer work explicitly
+omits that projection; its record and candidate must name the same purpose and no
+final absorption may be logged. Index: the recovery, the rows and the equations at
 the attempt's ``q`` (recomputed), the absorption when there are slopes, the full
 right-hand-side solve.  The first part that is absent or failed ends the work with its
 reason: a failed part's own, or, for a part refused by range, a nonempty reason that
@@ -202,6 +204,7 @@ def _profiled_types(final: FinalWork) -> None:
     require(final.absorbed is None or type(final.absorbed) is Absorbed)
     require(final.alarm is None or type(final.alarm) is Alarm)
     require(type(final.reason) is str)
+    require(final.purpose in ("result", "root_initializer"))
 
 
 def _profiled_point(
@@ -251,6 +254,7 @@ def profiled_final(
         raise ValueError(INCOHERENT)
     _profiled_types(attempt.final)
     final = owned_profiled(attempt.final)
+    require(final.purpose == candidate.final_work_purpose)
     profiles, absorptions, rhs = logged_final(candidate.work, index)
     require(len(profiles) == 1 and len(absorptions) <= 1 and not rhs)
     absorption = absorptions[0] if absorptions else None
@@ -259,7 +263,7 @@ def profiled_final(
     failure = "" if point is None else point.result.reason
     stages: list[Stage] = [(point, succeeded, failure, True, profiles[0])]
     stages.append((final.equations, True, "", False, None))
-    if problem.n_slopes:
+    if problem.n_slopes and final.purpose == "result":
         stages.append(_absorption_stage(absorbed, absorption))
     else:
         require(absorbed is None and absorption is None)

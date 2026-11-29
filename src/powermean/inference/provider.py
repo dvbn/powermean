@@ -49,6 +49,7 @@ from powermean.inference.contributions import joint_influence
 from powermean.inference.convention import (
     ClusterCodes,
     Covariance,
+    RangedCovariance,
     one_way_covariance,
     reported_covariance,
     robust_covariance,
@@ -57,7 +58,7 @@ from powermean.inference.numeric import finite_array, immutable_array
 from powermean.model.order_scale import OrderScale
 from powermean.model.variance import FloatArray
 from powermean.solve.reported import ReportedScale
-from powermean.systems.joint import JointEvaluation
+from powermean.systems.joint import JointEvaluation, JointSystem
 
 
 def direct_standard_errors(covariance: Covariance, order: OrderScale) -> FloatArray:
@@ -87,10 +88,12 @@ def direct_standard_errors(covariance: Covariance, order: OrderScale) -> FloatAr
     FloatingPointError
         A reported standard error is not representable in float64.
     """
-    if type(covariance) is not Covariance:
+    if type(covariance) not in (Covariance, RangedCovariance):
         raise TypeError("covariance must be a Covariance")
     if type(order) is not OrderScale:
         raise TypeError("order must be an OrderScale")
+    if covariance.exact is not None:
+        return covariance.exact.standard_errors(order)
     variances = np.diag(covariance.covariance)
     errors = np.full(variances.shape, np.nan)
     valid = variances >= 0
@@ -115,6 +118,8 @@ class CovarianceScale:
     order : OrderScale, optional
         The accepted order scale of the candidate's coordinates, the direct form of
         the map (:func:`direct_reported`).  Not together with ``transform``.
+    system : JointSystem, optional
+        The fit's owner of the design and weights used by a direct row action.
 
     Notes
     -----
@@ -128,6 +133,7 @@ class CovarianceScale:
     cluster: ClusterCodes | None = None
     transform: FloatArray | None = None
     order: OrderScale | None = None
+    system: JointSystem | None = None
 
     def __post_init__(self) -> None:
         """Check the arguments and store the dense map read-only.
@@ -154,10 +160,10 @@ class CovarianceScale:
 
     def _covariance(self, evaluation: JointEvaluation) -> Covariance:
         """The convention covariance of the fresh evaluation, robust or one-way."""
-        influence = joint_influence(evaluation, frequency=self.frequency)
+        influence = joint_influence(evaluation, frequency=self.frequency, system=self.system)
         if self.cluster is None:
-            return robust_covariance(influence)
-        return one_way_covariance(influence, self.cluster)
+            return robust_covariance(influence, order=self.order)
+        return one_way_covariance(influence, self.cluster, order=self.order)
 
     def __call__(self, evaluation: JointEvaluation, /) -> ReportedScale:
         """The record at ``evaluation.gamma``, from that evaluation alone."""

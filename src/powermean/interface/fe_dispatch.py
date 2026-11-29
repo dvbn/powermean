@@ -14,8 +14,8 @@ owner's ruling 52).
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from types import MethodType, ModuleType
@@ -64,6 +64,11 @@ from powermean.fe.certificate_basis import (
     _operational_data,
     _rebind_operational_basis,
     _witness_proof,
+    hold_prepared,
+    owned_basis,
+    producer_replay,
+    support_memo,
+    validation_memo,
 )
 from powermean.fe.connectivity import IndicatorRank
 from powermean.fe.geometry_checks import GeometryInputs
@@ -79,6 +84,7 @@ from powermean.inference import absorbed_rank as _count_rank
 from powermean.inference.absorbed import AbsorbedScale, preflight_absorbed_scale
 from powermean.inference.absorbed_preflight import _preflight_numeric
 from powermean.inference.absorbed_rank import AbsorbedCount, IntegerArray
+from powermean.inference.cancelled_hc import note_short_groups
 from powermean.inference.convention import ClusterCodes
 from powermean.inference.correction.budget import BiasBounds
 from powermean.inference.ssc import STATA, resolve_convention
@@ -133,7 +139,7 @@ from powermean.interface.fe_result_backends import (
     CancelledState,
     FEView,
 )
-from powermean.interface.fe_root import coverage_warning, root_audit
+from powermean.interface.fe_root import SameSampleTrigger, coverage_warning, root_audit
 from powermean.interface.numeric_execution import (
     NumericExecution,
     _bind_retained_basis,
@@ -150,11 +156,18 @@ from powermean.interface.retained_postfit import retain_absorbed_fit
 from powermean.interface.retained_preparation import RetainedPreparation
 from powermean.interface.retention import bind_sample_metadata
 from powermean.interface.sample import (
+    DeferredAnalysis,
+    DeferredVerdict,
     SampleOutcome,
+    _owned_sample_walk_original,
     _prepare_owned_sample,
     _same_sample,
     admitted_outcome,
+    analysis_record,
+    deferred_analysis,
+    light_screen,
     prepare_sample,
+    unconfirmed_rows,
 )
 from powermean.interface.sample_records import (
     CollinearityInvocation,
@@ -185,20 +198,28 @@ from powermean.results.retained_inference import (
 from powermean.results.wz_bias import WZBias
 from powermean.solve import newton_absorbed, newton_profiled
 from powermean.solve.absorbed_certificate import CandidateAudit
+from powermean.solve.absorbed_certificate_history import (
+    CandidateHistory,
+    profiled_history,
+)
 from powermean.solve.absorbed_certificate_scale import CovarianceRequest
 from powermean.solve.absorbed_direction import IndexStart
 from powermean.solve.absorbed_root_records import OPERATION
 from powermean.solve.cancelled_records import RootOptions
 from powermean.solve.certificate import outside_convex
 from powermean.solve.m1_options import AbsorbedOptions
+from powermean.solve.options import root_initializer_options
 from powermean.solve.reduced_execution import ReducedExecution
 from powermean.solve.reduced_nonlinear import ConditionalSpace
 from powermean.solve.starts import Start
+from powermean.solve.support_gamma import GammaResult
+from powermean.systems import profiled as _profiled
 from powermean.systems.admitted import FitRows
 from powermean.systems.profiled import ProfiledProblem
 
 _RETAINED_BASIS_BINDER = _bind_retained_basis
 _OPERATIONAL_BASIS_ADAPTERS = (_operational_data, _rebind_operational_basis)
+_OWNED_ROOT_AUDIT = root_audit
 
 
 def unavailable(feature: str) -> SpecificationError:
@@ -432,7 +453,7 @@ def _same_polish_sample(original: FESample, diagnosed: FESample) -> bool:
     )
 
 
-def _joint_audit(
+def _joint_audit(  # noqa: PLR0913
     spec: Specification,
     sample: FESample,
     outcome: SampleOutcome,
@@ -442,12 +463,15 @@ def _joint_audit(
     numeric: NumericFit | None = None,
     prepared_basis: CertificateBasis | None = None,
     execution: NumericExecution | None = None,
+    existence: newton_profiled.Existence | None = None,
 ) -> CandidateAudit:
     """Keep the existing solver/assessment sequence under the resolved request.
 
     Outside ``[1, 2]`` at ``omega != 0``: the selected-root route of
     :func:`~powermean.interface.fe_root.root_audit`, its root options the resolved
-    record of the fit's ``solver_options``.
+    record of the fit's ``solver_options``.  ``existence`` is the deferred analysis
+    of the sample (owner's ruling R39), which the profiled solver calls before a
+    further attempt; it changes nothing that the solver computes.
     """
     controls = spec.fe_solver_options
     assert controls is not None
@@ -459,7 +483,43 @@ def _joint_audit(
     if target is not None:
         root = controls.root_options
         assert root is not None
-        audit = root_audit(
+        run_root = root_audit
+        if (
+            mapped is None
+            and numeric is not None
+            and prepared_basis is not None
+            and inner.absorbed == "profiled"
+            and root_audit is _OWNED_ROOT_AUDIT
+            and vars(_profiled).get("absorb") is _profiled._ACCEPTED_ABSORB
+        ):
+
+            def owned_convex(
+                variance: PowerVariance,
+            ) -> tuple[newton_profiled.ProfiledCandidate, CandidateHistory]:
+                assert numeric is not None
+                problem = ProfiledProblem._from_numeric(numeric, variance)
+                basis = owned_basis(sample)
+                with _joint_workspace(problem, basis, execution, profiled=True):
+                    call = newton_profiled._ProfiledCall(
+                        sample,
+                        variance,
+                        root_initializer_options(spec.options),
+                        inner,
+                        SameSampleTrigger(outcome),
+                        admitted_outcome,
+                        None,
+                        None,
+                        final_work_purpose="root_initializer",
+                        root_initializer_restart=spec.options.retry == 1,
+                    )
+                    candidate = newton_profiled._solve_numeric(call, problem)
+                    history = profiled_history(
+                        candidate, _problem=problem, purpose="root_initializer"
+                    )
+                    return candidate, history
+
+            run_root = partial(root_audit, owned_convex=owned_convex)
+        audit = run_root(
             sample,
             target,
             spec.options,
@@ -543,6 +603,7 @@ def _joint_audit(
                         zero_row_polish=newton_profiled._ZeroRowPolish(
                             _same_polish_sample, assessor.strictly_assess
                         ),
+                        existence=existence,
                     )
                 else:
                     numeric_assessor = cast("NumericAssessmentHandoff", assessor)
@@ -558,6 +619,7 @@ def _joint_audit(
                         newton_profiled._ZeroRowPolish(
                             _same_polish_sample, numeric_assessor.strictly_assess
                         ),
+                        existence=existence,
                     )
                     candidate = newton_profiled._solve_numeric(
                         profiled_call, owned_problem
@@ -566,7 +628,7 @@ def _joint_audit(
     return audit
 
 
-def _joint_sample(
+def _joint_sample(  # noqa: PLR0913
     problem: PreparedProblem,
     prep: RetainedPreparation,
     frame: PreparedFrame,
@@ -574,8 +636,15 @@ def _joint_sample(
     omega: float,
     *,
     basis_native: ModuleType | None = None,
+    defer_existence: bool = False,
+    known: GammaResult | None = None,
+    light_screens: bool = False,
 ) -> tuple[ModelFrame | None, OrderSample, SampleOutcome]:
-    """Produce the original ordered sample and fresh outcome in their exact order."""
+    """Produce the original ordered sample and fresh outcome in their exact order.
+
+    ``defer_existence`` and ``known`` are the owned walk's (owner's rulings R39 and
+    R54, :func:`~powermean.interface.sample._walk`); the other routes ignore them.
+    """
     model = frame._frame if prep.context._operation is not None else None
     if prep.context._operation is not None and prep.context._normal_origin is not None:
         order_sample, order_rows = frame._order_parts(
@@ -587,6 +656,9 @@ def _joint_sample(
                 request,
                 order_parts=(order_sample, order_rows),
                 basis_native=basis_native,
+                defer_existence=defer_existence,
+                known=known,
+                light_screens=light_screens,
             )
             if _prepare_owned_sample is _OWNED_COORDINATOR
             else _prepare_owned_sample(
@@ -595,12 +667,21 @@ def _joint_sample(
         )
     else:
         order_sample = frame.for_order(omega, positive_only=problem.positive_only)
-        outcome = prepare_sample(frame, request)
+        outcome = prepare_sample(
+            frame,
+            request,
+            light_screens=light_screens,
+            defer_existence=defer_existence,
+        )
     return model, order_sample, outcome
 
 
 _OWNED_COORDINATOR = _prepare_owned_sample
 _OWNED_JOINT_SAMPLE = _joint_sample
+_OWNED_SAMPLE_WALK = _owned_sample_walk_original
+_EARLY_NUMERIC_BINDER = bind_numeric_sample
+_RICH_NUMERIC_BINDER = bind_numeric_execution
+_OWNED_OUTCOME_ADMITTER = _admit_owned_sample_outcome
 
 
 def _numeric_source_original() -> bool:
@@ -611,7 +692,10 @@ def _numeric_source_original() -> bool:
     )
 
 
-def _numeric_joint_sample(
+_NUMERIC_SOURCE_GUARD = _numeric_source_original
+
+
+def _numeric_joint_sample(  # noqa: PLR0913
     problem: PreparedProblem,
     prep: RetainedPreparation,
     frame: PreparedFrame,
@@ -619,6 +703,9 @@ def _numeric_joint_sample(
     omega: float,
     *,
     basis_native: ModuleType | None = None,
+    defer_existence: bool = False,
+    known: GammaResult | None = None,
+    light_screens: bool = False,
 ) -> tuple[
     ModelFrame | None,
     OrderSample,
@@ -628,26 +715,58 @@ def _numeric_joint_sample(
 ]:
     """Produce authoritative numeric rows before their compatible retained views."""
     model, order_sample, outcome = (
-        _joint_sample(problem, prep, frame, request, omega, basis_native=basis_native)
+        _joint_sample(
+            problem,
+            prep,
+            frame,
+            request,
+            omega,
+            basis_native=basis_native,
+            defer_existence=defer_existence,
+            known=known,
+            light_screens=light_screens,
+        )
         if _joint_sample is _OWNED_JOINT_SAMPLE
         else _joint_sample(problem, prep, frame, request, omega)
     )
+    original_source = _numeric_source_original()
     execution = (
         bind_numeric_sample(prep, outcome, order_sample, source=problem._numeric_source)
-        if _numeric_source_original()
+        if original_source
         else None
     )
     try:
-        snapshot = _admit_owned_sample_outcome(
+        admit = _admit_owned_sample_outcome
+        snapshot = admit(
             outcome,
             context=prep.context,
             order_sample=order_sample,
             execution=execution,
         )
         if execution is None:
-            execution = bind_numeric_execution(
-                prep, outcome, snapshot, source=problem._numeric_source
-            )
+            if (
+                bind_numeric_execution is _RICH_NUMERIC_BINDER
+                and _numeric_joint_sample is _NUMERIC_JOINT_SAMPLE
+                and type(problem) is PreparedProblem
+                and problem.retained_preparation is prep
+                and _numeric_source_original is _NUMERIC_SOURCE_GUARD
+                and original_source
+                and bind_numeric_sample is _EARLY_NUMERIC_BINDER
+                and admit is _OWNED_OUTCOME_ADMITTER
+                and _owned_sample_walk_original is _OWNED_SAMPLE_WALK
+                and _owned_sample_walk_original()
+            ):
+                execution = bind_numeric_execution(
+                    prep,
+                    outcome,
+                    snapshot,
+                    source=problem._numeric_source,
+                    _admitted_frame=frame,
+                )
+            else:
+                execution = bind_numeric_execution(
+                    prep, outcome, snapshot, source=problem._numeric_source
+                )
         return model, order_sample, outcome, snapshot, execution
     except BaseException:
         # A failed boundary view must not publish a surviving numeric lifetime.
@@ -716,6 +835,9 @@ def _joint(
     *,
     _native_basis: ModuleType | None = None,
     _refused_cancel: str | None = None,
+    _defer: bool = True,
+    _known: GammaResult | None = None,
+    _existence: Mapping[str, object] | None = None,
 ) -> Result:
     """Fresh sample, actual current-point provider, authentic solver and handoff.
 
@@ -723,6 +845,18 @@ def _joint(
     ``_refused_cancel`` is the cancelled block of a cancelled fit whose sample step
     (:func:`_cancelled_sample`) did not complete: the same walk is reported here, with
     its status, as the refusal of that fit.
+
+    Owner's rulings R39, R54 and R55 (the pre-solve pipeline): the walk defers the
+    family's existence analysis (:func:`~powermean.interface.sample._walk`); before
+    the solve only the closure and the light screen (:func:`_light_screen`) run, and a
+    flag of the screen runs the deferred analysis at once.  The fit is solved first; a
+    certified solution is the proof that the estimate exists.  A solve that does not
+    certify runs the deferred analysis (the solver calls it before a further attempt,
+    so that a fit without an estimate stops early); when the analysis establishes the
+    estimate the solver's own failure stands, and otherwise the walk without deferral
+    runs again (``_defer=False``), reusing the analysis's record (``_known``), so that
+    the refusal is today's.  ``_existence`` is the record of how existence was decided,
+    reported in the provenance.
     """
     prep, controls = problem.retained_preparation, spec.fe_solver_options
     assert prep is not None
@@ -735,6 +869,8 @@ def _joint(
         request = SampleRequest.default(
             omega, variance, problem.positive_only, default_diagnostic()
         )
+    if controls.keep_singletons and not request.keep_singletons:  # R70
+        request = replace(request, keep_singletons=True)
     if (
         request.omega != omega
         or request.variance != variance
@@ -744,6 +880,7 @@ def _joint(
             "specification.conflicting",
             {"first": "sample_request", "second": "current estimator/domain"},
         )
+    light = controls.sample_analysis == "light"
     frame = prep.context.new_fit_frame()
     model, order_sample, outcome, snapshot, execution = (
         _numeric_joint_sample(
@@ -753,16 +890,31 @@ def _joint(
             request,
             omega,
             basis_native=_native_basis,
+            defer_existence=_defer,
+            known=_known,
+            light_screens=light,
         )
         if _numeric_joint_sample is _NUMERIC_JOINT_SAMPLE
         else _numeric_joint_sample(problem, prep, frame, request, omega)
     )
+    deferred = deferred_analysis(outcome)
+    # R60 and R61: one switch for every estimator.  "light" (default): Stata's light
+    # screens before the solve, no exact analysis; "exact": the exact analyses.
+    asked = controls.sample_analysis == "exact"
+    existence = _existence
     if type(execution) is NumericExecution and type(_native_basis) is ModuleType:
         object.__setattr__(execution, "_basis_native", _native_basis)
     if execution is not None:
         prep = execution.preparation
         model = frame._frame
+    screen: Mapping[str, object] | None = None
     try:
+        if deferred is not None and asked:
+            screen = _light_screen(deferred)
+            if screen is not None:
+                verdict = deferred.analyze()
+                if verdict.kind == "refuses":
+                    raise _Rerun(verdict, _existence_record(verdict, screen=screen))
         retained = audit = None
         initial: RetainedInference | RetainedHC | None = None
         linear_saturated = False
@@ -770,6 +922,7 @@ def _joint(
         correction = WZBias(None, None) if spec.bias_correction == "wz" else None
         if outcome.sample is not None and outcome.status == "complete":
             sample = outcome.sample
+            _note_unconfirmed(unconfirmed_rows(outcome), stacklevel=stacklevel)
             _note_omitted(
                 sample.data.column_names,
                 sample.reasons,
@@ -869,6 +1022,13 @@ def _joint(
                     numeric=None if execution is None else execution.numeric,
                     prepared_basis=prepared_basis,
                     execution=execution,
+                    existence=(
+                        _decision(deferred, asked)
+                        if deferred is not None
+                        else _light_decision
+                        if light
+                        else None
+                    ),
                 )
                 if coefficient_controls is not None and coefficient_cluster is not None:
                     correction = apply_joint_wz_bias(
@@ -895,6 +1055,10 @@ def _joint(
                     if retained.accepted
                     else audit.history.reason
                 )
+                if deferred is not None:
+                    existence = _after_solve(
+                        deferred, retained.accepted, status, screen, asked=asked
+                    )
                 if retained.accepted and not retained.empty:
                     if cov.kind == "hc":
                         initial = initial_hc_from_envelope(retained.envelope)
@@ -939,13 +1103,146 @@ def _joint(
             None if _selected_root(spec) is None else OPERATION,
             None if _selected_root(spec) is None else controls.root_options,
             saturated=linear_saturated,
+            existence=existence,
+            sample_analysis=None
+            if omega == 0
+            else analysis_record(controls.sample_analysis, outcome),
         )
         return _with_zero_row_warning(
             audit, Result(AbsorbedResultBackend(view, state)), stacklevel=stacklevel
         )
+    except _Rerun as again:
+        rerun = again
     finally:
         if execution is not None:
             execution.release()
+    return _joint(
+        problem,
+        spec,
+        stacklevel,
+        _native_basis=_native_basis,
+        _refused_cancel=_refused_cancel,
+        _defer=False,
+        _known=rerun.verdict.result,
+        _existence=rerun.record,
+    )
+
+
+class _Rerun(Exception):  # noqa: N818 - a control signal, not an error
+    """The deferred analysis ends this sample: the walk without deferral runs again."""
+
+    def __init__(self, verdict: DeferredVerdict, record: Mapping[str, object]) -> None:
+        super().__init__(verdict.reason)
+        self.verdict = verdict
+        self.record = record
+
+
+def _light_screen(deferred: DeferredAnalysis) -> Mapping[str, object] | None:
+    """The light pre-solve screen of a deferred sample: what it flags, or ``None``.
+
+    Owner's rulings R39, R44 and R55: O(n) work of the weight of Stata's default stage,
+    no program, no exact arithmetic.  A detector, never the authority for a row: a flag
+    runs the family's exact analysis before the solve, which alone decides.
+    """
+    return light_screen(deferred)
+
+
+def _existence_record(
+    verdict: DeferredVerdict,
+    *,
+    screen: Mapping[str, object] | None = None,
+    solve: str | None = None,
+) -> Mapping[str, object]:
+    """How the existence of the estimate was decided, for the provenance (R39)."""
+    found: dict[str, object] = {
+        "order": "solve_first" if screen is None else "screen_flagged",
+        "analysis": verdict.reason,
+        "analysis_verdict": verdict.kind,
+        "analysis_seconds": verdict.seconds,
+    }
+    if screen is not None:
+        found["screen"] = dict(screen)
+    if solve is not None:
+        found["solve"] = solve
+    if verdict.kind == "exists":
+        found["established_by"] = verdict.reason
+    return found
+
+
+# The message of a fit whose solve did not certify and whose existence analysis was
+# not requested (owner's ruling R61): the analysis is opt-in.
+NOT_REQUESTED = (
+    "the solve did not certify; the exact sample analysis was not run (opt-in: "
+    'sample_analysis="exact")'
+)
+
+
+def _decision(deferred: DeferredAnalysis, asked: bool) -> newton_profiled.Existence:
+    """The existence decision the solver asks on a deferred sample (R39, R61).
+
+    Requested: the deferred analysis, run once; the solve goes on only where it
+    establishes the estimate.  By default (not requested) no analysis runs and no
+    heuristic stops the solve: :func:`_light_decision`.
+    """
+    if asked:
+        return lambda _where: deferred.analyze().kind == "exists"
+    return _light_decision
+
+
+def _light_decision(where: str) -> bool:
+    """The default decision of every light fit (owner's rulings R60, R61).
+
+    The solve goes on everywhere, except that an alarm does not call its trigger,
+    whose walk runs an exact analysis: a zero-row alarm is polished or resumed
+    within the budgets as a false alarm, and only the certificate decides.
+    """
+    return where != "alarm"
+
+
+def _after_solve(
+    deferred: DeferredAnalysis,
+    accepted: bool,
+    status: str,
+    screen: Mapping[str, object] | None,
+    *,
+    asked: bool,
+) -> Mapping[str, object]:
+    """The existence record after the solve of a deferred sample (R39, R61).
+
+    A certified solution is the proof that the estimate exists.  Otherwise, when
+    the analysis was requested, it runs (once: the solver may have run it already);
+    when it establishes the estimate, the solver's failure stands; otherwise
+    ``_Rerun``.  Not requested, the solver's failure stands with a record that says
+    so and names the opt-in.
+    """
+    found = vars(deferred).get("_verdict")
+    if accepted:
+        record: dict[str, object] = {
+            "order": "solve_first" if screen is None else "screen_flagged",
+            "established_by": "certified_solution",
+        }
+        if screen is not None:
+            record["screen"] = dict(screen)
+        if found is not None:
+            verdict = cast("DeferredVerdict", found)
+            record.update(
+                analysis=verdict.reason,
+                analysis_verdict=verdict.kind,
+                analysis_seconds=verdict.seconds,
+            )
+        return record
+    if not asked:
+        return {
+            "order": "solve_first",
+            "analysis": "not_requested",
+            "solve": status,
+            "message": NOT_REQUESTED,
+        }
+    verdict = deferred.analyze()
+    record = dict(_existence_record(verdict, screen=screen, solve=status))
+    if verdict.kind != "exists":
+        raise _Rerun(verdict, record)
+    return record
 
 
 def _joint_bias_setup(
@@ -1082,11 +1379,7 @@ def _joint_scale(
     setup, reused only for the identical structure digest.
     """
     if not isinstance(spec.fe_vcov, ClusterRequest) or spec.fe_vcov.adjustment != "wz":
-        if (
-            execution is not None
-            and spec.estimator.mean.omega != 0
-            and _selected_root(spec) is None
-        ):
+        if execution is not None and spec.estimator.mean.omega != 0:
             producer = execution.prepare_basis
             prepare_count: (
                 Callable[[CertificateBasis, list[IntegerArray]], AbsorbedCount | None]
@@ -1104,9 +1397,17 @@ def _joint_scale(
             except MemoryError:
                 pass  # Optional composition, before preflight work.
 
-            preflight, basis = _preflight_numeric(
-                sample, request, producer, prepare_count
-            )
+            root = _selected_root(spec) is not None
+            # A root fit audits the basis it holds: the audit takes the producer's
+            # own pass of the same rows (PERFB item 2).
+            with producer_replay() if root else nullcontext():
+                preflight, basis = _preflight_numeric(
+                    sample, request, producer, prepare_count
+                )
+                if root:
+                    # The root solve reads the sample's owned construction: hold
+                    # this producer's basis there once it validates (PERFA item 1).
+                    hold_prepared(sample, basis)
         else:
             preflight, basis = preflight_absorbed_scale(sample, request), None
         return AbsorbedScale(request, preflight), basis
@@ -1213,10 +1514,11 @@ def _cancelled_sample(
         OrderSample,
         RetainedOutcomeSnapshot | ClosedRows | None,
         CollinearityInvocation | None,
+        str,
     ]
     | str
 ):
-    """The joint route's sample step for a cancelled fit with zero outcomes.
+    """The joint route's sample step for a cancelled fit (R70: with or without zeros).
 
     Owner's ruling 70: with zeros in the outcome every route drops the separated
     observations and the singletons that joint absorbed estimation drops
@@ -1225,14 +1527,18 @@ def _cancelled_sample(
     default), so that the rows and the refusals are the same.  Returns the status of
     a walk that did not complete; else the order sample to fit, ``full`` itself when
     the walk removed nothing, with the walk's retained outcome when it removed rows.
-    At ``tau = 2`` the walk removes rows by steps 5 and 6 only and then tests the
-    joint estimating equation for a recession direction; that verdict is a property
-    of the joint equation, not of the cancelled one (the two estimators differ away
-    from ``tau = 1``).  The cancelled fit therefore runs steps 5 and 6 alone there,
-    keeps their rows (their ledger is the accounting) and is not refused by a
-    recession of the joint equation: its own certificate decides.  The last element
-    is the walk's collinearity analysis of the rows to fit, which the cancelled fit
-    uses when it is that of its own problem; none at ``tau = 2``.
+    By default (``sample_analysis="light"``, R60, R61, R68) the walk is the joint
+    route's light sequence at every power: the closure, the graph check and Stata's
+    screens, which remove rows; no exact analysis runs.  At ``tau = 2`` the joint
+    walk would then test the joint estimating equation for a recession direction;
+    that verdict is a property of the joint equation, not of the cancelled one (the
+    two estimators differ away from ``tau = 1``), so it is deferred and never run
+    here: the cancelled fit's own certificate decides.  With
+    ``sample_analysis="exact"`` the walk away from ``tau = 2`` is the exact M1.7
+    analysis, and at ``tau = 2`` steps 5 and 6 run alone and keep their rows (their
+    ledger is the accounting), as before.  The last element is the walk's
+    collinearity analysis of the rows to fit, which the cancelled fit uses when it
+    is that of its own problem; none when only the closure ran.
     """
     prep, controls = problem.retained_preparation, spec.fe_solver_options
     assert prep is not None
@@ -1246,11 +1552,23 @@ def _cancelled_sample(
             problem.positive_only,
             default_diagnostic(),
         )
+    if controls.keep_singletons and not request.keep_singletons:  # R70
+        request = replace(request, keep_singletons=True)
     snapshot: RetainedOutcomeSnapshot | None = None
     invocation: CollinearityInvocation | None = None
-    if request.recession is not None:
-        # tau = 2: only steps 5 and 6 remove rows, and the joint equation's recession
-        # analysis is not run for a cancelled fit (docstring).
+    # R70: without a zero outcome the cancelled route still runs the closure
+    # (singletons of every block, the cancelled one included), as joint fits do.
+    zeros = bool((full.data.y == 0).any())
+    # R60, R61, R68 (PRESOLVE-2C, D3): by default the joint walk's light sequence
+    # (closure, graph check, Stata's screens) at every power, tau = 2 included, with
+    # the joint equation's recession analysis deferred and never run here; the
+    # exact M1.7 analysis (tau != 2) only with sample_analysis="exact".
+    light = controls.sample_analysis == "light"
+    closure_only = not zeros or (request.recession is not None and not light)
+    presolve = controls.sample_analysis
+    if closure_only:
+        # tau = 2 with sample_analysis="exact": only steps 5 and 6 remove rows, and
+        # the joint equation's recession analysis is not run for a cancelled fit.
         first = start(frame, request)
         ledger = close(
             first.fixed,
@@ -1262,8 +1580,18 @@ def _cancelled_sample(
             return "not_identified"
         kept = ledger.positions
     else:
-        _, _, outcome, snapshot, execution = _numeric_joint_sample(
-            problem, prep, frame, request, omega
+        _, _, outcome, snapshot, execution = (
+            _numeric_joint_sample(
+                problem,
+                prep,
+                frame,
+                request,
+                omega,
+                defer_existence=request.recession is not None,
+                light_screens=light,
+            )
+            if _numeric_joint_sample is _NUMERIC_JOINT_SAMPLE
+            else _numeric_joint_sample(problem, prep, frame, request, omega)
         )
         if execution is not None:
             execution.release()
@@ -1271,8 +1599,10 @@ def _cancelled_sample(
             return outcome.status
         kept = outcome.sample.positions
         invocation = outcome.collinearity
+        presolve = analysis_record(controls.sample_analysis, outcome)
+        _note_unconfirmed(unconfirmed_rows(outcome), stacklevel=5)
     if np.array_equal(kept, full.positions):
-        return full, None, invocation
+        return full, None, invocation, presolve
     base = _isolated_sample_base(frame.base)
     mask = np.zeros(base.nobs, dtype=np.bool_)
     mask[kept] = True
@@ -1282,9 +1612,22 @@ def _cancelled_sample(
         base, complete=_flags(base.complete & mask), codes=frozen_codes(codes)
     )
     fitted = base.for_order(omega, positive_only=problem.positive_only)
-    if request.recession is not None:
-        return fitted, ClosedRows(ledger, fitted), None
-    return fitted, snapshot, invocation
+    if closure_only:
+        return fitted, ClosedRows(ledger, fitted), None, presolve
+    return fitted, snapshot, invocation, presolve
+
+
+def _note_unconfirmed(rows: int, *, stacklevel: int) -> None:
+    """One ``coverage.separation_unconfirmed`` note (R85), when rows were removed.
+
+    The light screens flagged ``rows`` zero-outcome rows that the bounded exact
+    separation analysis did not confirm; they were removed, as Stata removes them.
+    """
+    if rows:
+        warnings.warn(
+            CoverageWarning("coverage.separation_unconfirmed", {"rows": rows}),
+            stacklevel=stacklevel,
+        )
 
 
 def _note_omitted(
@@ -1309,6 +1652,53 @@ def _note_omitted(
                 CoverageWarning("coverage.collinear_omitted", {"name": name}),
                 stacklevel=stacklevel,
             )
+
+
+# A cancelled block of few, large groups (issue #52): fewer groups than this and
+# more rows per group on average than ``FEW_GROUPS_SIZE`` is noted, not refused.
+FEW_GROUPS = 30
+FEW_GROUPS_SIZE = 100
+
+
+def _note_few_groups(
+    selected: CancelledSelection, structure: CancelStructure, *, stacklevel: int
+) -> None:
+    """One ``coverage.few_cancelled_groups`` note for a block of few, large groups.
+
+    BBP's Proposition 7 lets the number of cancelled
+    groups grow with bounded group sizes.  The note is issued for a certified
+    cancelled fit whose cancelled block has fewer than ``FEW_GROUPS`` groups and
+    more than ``FEW_GROUPS_SIZE`` rows per group on average on the fitted sample,
+    so that no short-group cancellation (many groups, or groups of a few periods)
+    meets it.  A request that is refused raises its refusal without it, and a
+    request answered by the joint fit (no retained slope) is not a cancelled fit.
+    It names the retained block with the most levels as the alternative; the
+    computation is unchanged.
+    """
+    groups, rows = structure.n_groups, structure.n_rows
+    if groups >= FEW_GROUPS or rows <= FEW_GROUPS_SIZE * groups:
+        return
+    retained = sorted(
+        zip(structure.block_sizes, selected.retained_names, strict=True),
+        key=lambda item: -item[0],
+    )
+    alternative = (
+        f"cancelling {retained[0][1]!r} instead"
+        if retained
+        else "estimating this block jointly (omit cancel)"
+    )
+    warnings.warn(
+        CoverageWarning(
+            "coverage.few_cancelled_groups",
+            {
+                "block": selected.cancelled_name,
+                "groups": groups,
+                "size": f"{rows / groups:.0f}",
+                "alternative": alternative,
+            },
+        ),
+        stacklevel=stacklevel,
+    )
 
 
 # The causes of a refused cancelled geometry that are properties of the data: kept
@@ -1395,6 +1785,7 @@ def _cancelled_refused(
         inner,
         inner.absorbed,
         controls.max_dense_bytes,
+        sample_analysis=controls.sample_analysis,
     )
     return Result(AbsorbedResultBackend(view, state))
 
@@ -1538,7 +1929,8 @@ def _cancelled(
     )
     walked = None
     invocation: CollinearityInvocation | None = None
-    if spec.estimator.mean.omega != 0 and bool((sample.data.y == 0).any()):
+    presolve = controls.sample_analysis
+    if spec.estimator.mean.omega != 0:
         stepped = _cancelled_sample(problem, spec, frame, sample)
         if isinstance(stepped, str):
             return _joint(
@@ -1547,7 +1939,7 @@ def _cancelled(
                 stacklevel + 1,
                 _refused_cancel=str(spec.cancel),
             )
-        invocation = stepped[2]
+        invocation, presolve = stepped[2], stepped[3]
         if stepped[1] is not None:
             walked = (sample, stepped[1])
             sample = stepped[0]
@@ -1692,11 +2084,7 @@ def _cancelled(
     assert spec.cancel is not None
     short_group = (
         ShortGroupHandoff()
-        if sampling is not None
-        and sampling.method == "short_group"
-        and sample.omega == 1.0
-        and type(spec.estimator.variance) is PowerVariance
-        and spec.estimator.variance.tau == 1.0
+        if sampling is not None and sampling.method == "short_group"
         else None
     )
     policy = CancelledFitPolicy(
@@ -1733,7 +2121,10 @@ def _cancelled(
                 sample.design.scale,
                 frame.labels.take(sample.positions).to_numpy(copy=True),
             ),
-            controls.cancelled_controls,
+            replace(
+                controls.cancelled_controls,
+                sample_analysis=presolve,
+            ),
             spec.options,
             policy=policy,
         )
@@ -1768,6 +2159,31 @@ def _cancelled(
             status="singular_system",
         )
     _note_omitted(*omitted, stacklevel=stacklevel)
+    # The coverage notes concern a cancelled fit that is reported: a refused fit
+    # raises its refusal, and the joint fit that answers a request without a
+    # retained slope (above) is not a cancelled fit.
+    answered = envelope.status in ("verified", "verified_secondary")
+    if answered:
+        _note_few_groups(selected, structure, stacklevel=stacklevel)
+    # A saturated fit reports no covariance, at fit time as on a later request.
+    covered = answered and not (envelope.accepted and envelope.certificate.saturated)
+    # ``note_short_groups`` warns one frame below this function.
+    if (
+        covered
+        and requested is not None
+        and requested.kind == "robust"
+        and not requested.clusters
+    ):
+        note_short_groups(
+            structure, selected.cancelled_name, "robust", stacklevel=stacklevel - 1
+        )
+    if covered and hc_request is not None:
+        note_short_groups(
+            structure,
+            selected.cancelled_name,
+            hc_request.method,
+            stacklevel=stacklevel - 1,
+        )
     correction: CancelledBias | WZBias | None = envelope._wz_bias
     if sampling is not None:
         correction = apply_cancelled_bias(
@@ -1808,7 +2224,7 @@ def _cancelled(
         envelope,
         dependence,
         grouping,
-        controls.cancelled_controls,
+        replace(controls.cancelled_controls, sample_analysis=presolve),
         controls.absorbed_options,
         correction,
         walked,
@@ -1871,14 +2287,19 @@ def fit_fe_prepared(
         )
         if type(backend) is str and backend == "cpp":
             native_basis = _count_basis._resolve_native_echelon()
-        if spec.cancel is not None:
-            return _cancelled(problem, spec, stacklevel + 4)
-        # The warning frames are unchanged: no new forwarding fit function.
-        return (
-            _joint(problem, spec, stacklevel + 4)
-            if native_basis is None
-            else _joint(problem, spec, stacklevel + 4, _native_basis=native_basis)
-        )
+        elif type(backend) is str and backend == "auto":
+            native_basis = _count_basis._installed_native_echelon()
+        # One fit's exact positive-support checks and basis validations are kept
+        # for its duration.
+        with support_memo(), validation_memo():
+            if spec.cancel is not None:
+                return _cancelled(problem, spec, stacklevel + 4)
+            # The warning frames are unchanged: no new forwarding fit function.
+            return (
+                _joint(problem, spec, stacklevel + 4)
+                if native_basis is None
+                else _joint(problem, spec, stacklevel + 4, _native_basis=native_basis)
+            )
     finally:
         call_prep.context.release_fit_state()
 
@@ -1940,6 +2361,7 @@ _COUNT_PRODUCERS = tuple(
                 "_indicator_rank_counted",
                 "components",
                 "_fit_pair_counts_generated",
+                "_retained_header",
                 "CertificateBasis",
                 "IndicatorRank",
             ),
@@ -1995,7 +2417,8 @@ def _owned_convention_count(
         if type(rank) is not _COUNT_RANK:
             return None
         grouping = vars(basis).get("grouping")
-        numeric = vars(producer.__self__).get("numeric")
+        owner = vars(producer.__self__)
+        numeric = owner.get("numeric")
         if (
             type(numeric) is not NumericFit
             or any(type(c) is not np.ndarray for c in clusters)
@@ -2004,6 +2427,19 @@ def _owned_convention_count(
             )
         ):
             return None
+        count_positions = owner.get("_count_grouping_positions")
+        if count_positions is not None:
+            # Keep the position storage this rich path originally offered to the count.
+            # The grouping's producer-owned header is shared for the opening.
+            original = _count_basis._retained_header(count_positions)
+            current = _count_basis._retained_header(vars(grouping).get("positions"))
+            if (
+                original is None
+                or current is None
+                or original[1] is not current[1]
+                or original[2:] != current[2:]
+            ):
+                return None
     except MemoryError:
         return None  # Optional selection only, before any count/nesting action.
     blocks = cast("Grouping | _count_execution.Derived", grouping).blocks

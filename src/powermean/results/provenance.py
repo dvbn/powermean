@@ -76,6 +76,7 @@ import numpy as np
 import pandas as pd
 
 from powermean.data.retained import OrderSample
+from powermean.model.variance import PowerVariance
 from powermean.results import citations, naming
 from powermean.results.retained import AnyCandidate, RetainedFit
 from powermean.results.retained_gamma import RetainedGammaResult
@@ -194,9 +195,10 @@ def versions() -> Record:
     )
 
 
-def _attempt(attempt: NewtonAttempt) -> Record:
+def _attempt(attempt: NewtonAttempt, coordinates: str) -> Record:
     """The trace of one attempt."""
     assessment = attempt.assessment
+    precise = attempt.state.represented_point
     return _frozen(
         {
             "reason": attempt.reason,
@@ -214,6 +216,9 @@ def _attempt(attempt: NewtonAttempt) -> Record:
             "warnings": tuple(attempt.warnings),
             "wall": attempt.timing.wall,
             "cpu": attempt.timing.cpu,
+            **({} if precise is None else {
+                "coordinates": coordinates, "exact_response": precise.origin is not None,
+            }),
             "assessment": None
             if assessment is None
             else {
@@ -236,13 +241,14 @@ def _start(start: Start) -> dict[str, object]:
     }
 
 
-def _newton(candidate: NewtonCandidate) -> dict[str, object]:
+def _newton(candidate: NewtonCandidate, *, poisson: bool = False) -> dict[str, object]:
     """The trace of a convex Newton solve, as plain values."""
+    coordinates = "compensated Poisson" if poisson else "compensated"
     return {
         "provider": candidate.provider,
         "provider_version": candidate.provider_version,
         "start": _start(candidate.start),
-        "attempts": tuple(_attempt(attempt) for attempt in candidate.attempts),
+        "attempts": tuple(_attempt(attempt, coordinates) for attempt in candidate.attempts),
         "retained": candidate.retained,
         "retries": len(candidate.attempts) - 1,
         "iterations": candidate.iterations,
@@ -293,6 +299,8 @@ def _initializer(initializer: JointRootInitializer) -> dict[str, object]:
         "kind": initializer.kind,
         "tau": None if initializer.variance is None else initializer.variance.tau,
         "certified": initializer.certified,
+        "converged": initializer.converged,
+        "native_opening": False if newton is None else newton.native_opening,
         "status": initializer.status,
         "reason": initializer.reason,
         "point": tuple(initializer.point.tolist()),
@@ -345,7 +353,7 @@ def _root_trace(candidate: JointRootCandidate) -> Record:
     )
 
 
-def trace(candidate: AnyCandidate) -> Record:
+def trace(candidate: AnyCandidate, *, poisson: bool = False) -> Record:
     """The trace of a solve: provider, start, attempts, retry, counts and timing."""
     if isinstance(candidate, JointRootCandidate):
         return _root_trace(candidate)
@@ -377,7 +385,7 @@ def trace(candidate: AnyCandidate) -> Record:
                 "cpu": candidate.timing.cpu,
             }
         )
-    return _frozen(_newton(candidate))
+    return _frozen(_newton(candidate, poisson=poisson))
 
 
 def carried_files(candidate: AnyCandidate | None) -> Record:
@@ -425,8 +433,29 @@ def _linear(retained: RetainedFit) -> Record | None:
     if linear is None:
         return None
     factorization = linear.factorization
+    displacement = {}
+    if retained.linear_chart is not None:
+        chart, initial = retained.linear_chart, retained.linear_origin
+        remainder = None if retained.theta is None else chart.reported(retained.theta)[1].tolist()
+        displacement = {
+            "coordinates": "scaled displacement from the anchor",
+            "exact_row_identities": chart.origin_scope == "equation",
+            "affine_origin": chart.origin_scope,
+            "anchor": chart.anchor.tolist(),
+            "displacement": None if retained.theta is None else retained.theta.tolist(),
+            "reported_remainder": remainder,
+        }
+        if initial is not None:
+            displacement.update(
+                initial_scaled_coefficients=initial.gamma,
+                initial_strict=initial.strict,
+                initial_secondary=initial.secondary,
+                initial_reported_corrections=initial.corrections,
+                initial_reported_standard_errors=initial.standard_errors,
+            )
     return _frozen(
         {
+            **displacement,
             "reason": linear.reason,
             "message": linear.message,
             "driver": None if factorization is None else factorization.driver,
@@ -579,6 +608,9 @@ class Provenance:
     references: tuple[citations.Reference, ...]
     requested_start: Record | None = None
     failure: Record | None = None
+    # Owner's ruling R39: how the existence of the estimate was decided when the
+    # family's analysis was deferred to the solve (the fit was solved first).
+    existence: Record | None = None
 
     def to_dict(self) -> dict[str, object]:
         """A plain, JSON-compatible copy of every record."""
@@ -602,6 +634,7 @@ class Provenance:
             "references": [reference.to_dict() for reference in self.references],
             "requested_start": _thawed(self.requested_start),
             "failure": _thawed(self.failure),
+            "existence": _thawed(self.existence),
         }
 
 
@@ -626,8 +659,17 @@ def provenance(retained: RetainedFit) -> Provenance:
         implementation=implementation,
         solver=solver,
         carried_files=carried_files(candidate),
-        options=_frozen(dict(retained.computation.options)),
-        trace=None if candidate is None else trace(candidate),
+        options=_frozen(
+            dict(retained.computation.options)
+            if retained.sample_analysis is None
+            else {
+                **retained.computation.options,
+                "sample_analysis": retained.sample_analysis,
+            }
+        ),
+        trace=None if candidate is None else trace(
+            candidate, poisson=retained.estimator.variance == PowerVariance(1.),
+        ),
         linear=_linear(retained),
         status=retained.status,
         level=retained.level,

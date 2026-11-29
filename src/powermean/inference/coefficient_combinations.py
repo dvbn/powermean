@@ -15,19 +15,23 @@ from __future__ import annotations
 import importlib
 import math
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Literal, Protocol, cast
 
 import numpy as np
 
 from powermean.data.request_values import invalid
 from powermean.effects.targets import (
+    CovarianceProjection,
     Inference,
+    ProjectedCovariance,
     ReportingContext,
     _bilinear,
     _has_tiny_operand,
     _target_support,
     _target_variance,
     reference_values,
+    rounded_coordinate,
 )
 from powermean.inference.restriction_rank import (
     consistent,
@@ -116,11 +120,13 @@ def scalar_estimate(
     gradient: tuple[float, ...],
     *,
     level: float,
+    remainder: float = 0.0,
+    projection: CovarianceProjection | None = None,
 ) -> ScalarEstimate:
     """Delta inference with the full gradient'V gradient and ordinary endpoints."""
     if not math.isfinite(value) or not all(math.isfinite(x) for x in gradient):
         raise FloatingPointError("the coefficient combination is not finite")
-    variance = _variance(context, gradient)
+    variance = _variance(context, gradient, projection)
     error = (
         math.sqrt(variance) if math.isfinite(variance) and variance >= 0 else math.nan
     )
@@ -129,18 +135,24 @@ def scalar_estimate(
     critical, p_value = reference_values(context.reference, level, statistic)
     half = critical * error if usable else math.nan
     status = "ok" if usable else ("degenerate" if error == 0.0 else "missing")
+    low, high = value - half, value + half
+    if remainder and math.isfinite(half):
+        low, high = math.fsum((value, remainder, -half)), math.fsum((value, remainder, half))
     return ScalarEstimate(
-        Inference(value, error, statistic, p_value, value - half, value + half, status),
+        Inference(value, error, statistic, p_value, low, high, status),
         variance,
         gradient,
     )
 
 
-def _variance(context: ReportingContext, gradient: tuple[float, ...]) -> float:
+def _variance(
+    context: ReportingContext, gradient: tuple[float, ...],
+    projection: CovarianceProjection | None = None,
+) -> float:
     if len(gradient) != len(context.names):
         raise ValueError("a gradient must use the full reported coefficient basis")
     active, selected = _target_support(gradient)
-    return _target_variance(context, active, selected)
+    return _target_variance(context, active, selected, projection=projection)
 
 
 def restrictions(
@@ -189,6 +201,7 @@ def joint_estimate(
     context: ReportingContext,
     rows: tuple[tuple[float, ...], ...],
     rhs: tuple[float, ...],
+    *, projection: CovarianceProjection | None = None,
 ) -> RestrictionEstimate:
     """``Q = d' S^+ d`` over the retained directions of ``S = R V R'``.
 
@@ -199,14 +212,14 @@ def joint_estimate(
     """
     weights = np.asarray(rows, dtype=np.float64)
     difference, covariance = _restriction_moments(context, rows, rhs)
-    scale = formation_scale(
-        weights, np.asarray(context.beta, dtype=np.float64), np.asarray(rhs)
-    )
+    projected = None if projection is None else projection(rows)
+    if projected is not None:
+        covariance = projected.matrix
     distribution: JointDistribution = (
         "chi2" if context.reference.kind == "normal" else "F"
     )
     row_null = restriction_null(weights)
-    found = _quadratic(difference, covariance, scale, row_null, weights)
+    found = _quadratic(context, weights, rhs, difference, covariance, row_null, projected)
     usable = found.status == "ok"
     statistic = (
         (found.value / found.rank if distribution == "F" else found.value)
@@ -247,7 +260,8 @@ def _restriction_moments(
     covariance = np.empty((len(rows), len(rows)), dtype=np.float64)
     with np.errstate(over="ignore", invalid="ignore"):
         for j, support in enumerate(active):
-            difference[j] = selected[j] @ beta[support] - rhs[j]
+            difference[j] = (rounded_coordinate(context.affine_total(rows[j], -rhs[j])) if context.exact_beta
+                             else selected[j] @ beta[support] - rhs[j])
             for k in range(j, len(rows)):
                 block = matrix[np.ix_(support, active[k])]
                 value = _bilinear(
@@ -264,12 +278,82 @@ def _restriction_moments(
     return difference, covariance
 
 
+def _exact_outside_range(
+    context: ReportingContext, rows: FloatArray, rhs: tuple[float, ...], rank: int,
+    projected: ProjectedCovariance | None = None,
+) -> bool | None:
+    """Check exact null directions without rounding their coefficient discrepancies.
+
+    Reduce the exact reported R V R' with the restriction and its RHS attached.
+    A zero row on the left is a null combination of restrictions. Use these
+    combinations only when the exact covariance rank agrees with the numerical
+    rank already used for the quadratic. Uncertain cases use the numerical check.
+    """
+    if not context.exact_beta:
+        return None
+    if projected is not None:
+        for j in projected.zero_targets:
+            row = tuple(rows[j].tolist())
+            difference = context.affine_total(row, -rhs[j])
+            bound = sum(
+                abs(Fraction(w))*r for w, r in zip(row, context.beta_radius, strict=True)
+            ) if context.beta_radius else 0
+            if abs(difference) > bound:
+                return True
+    used = np.flatnonzero(np.any(rows != 0.0, axis=0))
+    cov = (np.asarray(context.covariance)[np.ix_(used, used)]
+           if projected is None else projected.matrix)
+    if not np.isfinite(cov).all():
+        return None
+    r = [[Fraction(x) for x in row] for row in rows[:, used].tolist()]
+    if projected is None:
+        v = [[Fraction(x) for x in col] for col in cov.T.tolist()]
+        rv = [[sum(a*b for a, b in zip(x, col, strict=True)) for col in v] for x in r]
+        exact = [
+            [Fraction(sum(a*b for a, b in zip(product, target, strict=True))) for target in r]
+            for product in rv
+        ]
+    else:
+        exact = [list(map(Fraction, line)) for line in cov.tolist()]
+    size = len(r)
+    basis: dict[int, list[Fraction]] = {}
+    null: list[list[Fraction]] = []
+    for left, weights, value in zip(exact, r, rhs, strict=True):
+        row = [*left, *weights, Fraction(value)]
+        for pivot, prior in basis.items():
+            multiplier = row[pivot]
+            if multiplier:
+                row = [a - multiplier*b for a, b in zip(row, prior, strict=True)]
+        pivot = next((i for i in range(size) if row[i]), None)
+        if pivot is None:
+            null.append(row[size:])
+        else:
+            basis[pivot] = [entry / row[pivot] for entry in row]
+            if len(basis) > rank:
+                return None
+    if len(basis) != rank:
+        return None
+    beta = tuple(context.exact_beta[i] for i in used)
+    radius = tuple(context.beta_radius[i] for i in used) if context.beta_radius else ()
+    uncertain = False
+    for projected in null:
+        weights, value = projected[:-1], projected[-1]
+        component = sum(a*b for a, b in zip(weights, beta, strict=True)) - value
+        bound = sum(abs(a)*b for a, b in zip(weights, radius, strict=True)) if radius else 0
+        if abs(component) > bound:
+            return True
+        uncertain |= bool(component)
+    return None if uncertain else False
+
+
 def _quadratic(
+    context: ReportingContext,
+    rows: FloatArray,
+    rhs: tuple[float, ...],
     difference: FloatArray,
     covariance: FloatArray,
-    scale: float,
     row_null: FloatArray,
-    rows: FloatArray,
+    projected: ProjectedCovariance | None,
 ) -> _Quadratic:
     """Status order: undefined, exact zero (D49), indefinite, outside range, ok."""
     if not (np.isfinite(difference).all() and np.isfinite(covariance).all()):
@@ -285,12 +369,15 @@ def _quadratic(
         return _Quadratic(math.nan, found.rank, found.cutoff, "missing", UNDEFINED)
     if found.indefinite or negative_variance(covariance):
         return _Quadratic(math.nan, found.rank, found.cutoff, "missing", INDEFINITE)
-    if found.discarded.shape[1] and not math.isfinite(scale):
-        return _Quadratic(math.nan, found.rank, found.cutoff, "missing", UNDEFINED)
-    if outside_range(found, difference, scale, covariance, row_null, rows=rows):
-        return _Quadratic(
-            math.nan, found.rank, found.cutoff, "degenerate", OUTSIDE_RANGE
-        )
+    if found.discarded.shape[1]:
+        outside = _exact_outside_range(context, rows, rhs, found.rank, projected)
+        if outside is None:
+            scale = formation_scale(rows, np.asarray(context.beta), np.asarray(rhs))
+            if not math.isfinite(scale):
+                return _Quadratic(math.nan, found.rank, found.cutoff, "missing", UNDEFINED)
+            outside = outside_range(found, difference, scale, covariance, row_null, rows=rows)
+        if outside:
+            return _Quadratic(math.nan, found.rank, found.cutoff, "degenerate", OUTSIDE_RANGE)
     with np.errstate(over="ignore", invalid="ignore"):
         quadratic = quadratic_form(found, difference)
     if not math.isfinite(quadratic):

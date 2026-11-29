@@ -30,21 +30,30 @@ factor refuses with its reason.  The reporting map is not applied here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from powermean.fe.certificate_basis import CertificateBasis, embed, lift
+from powermean.fe.absorb import absorb
+from powermean.fe.absorb_numeric import fresh_check, prepare_weights
+from powermean.fe.certificate_basis import (
+    CertificateBasis,
+    embed,
+    lift,
+)
+from powermean.fe.groups import Grouping
 from powermean.model.rows import _immutable
 from powermean.model.variance import FloatArray, _finite_result
-from powermean.solve.absorbed_certificate_factor import (
-    Calls,
-    FactorRecord,
-    factorized,
-)
+from powermean.solve.absorbed_certificate_block import Block, block_factorized
+from powermean.solve.absorbed_certificate_factor import Calls, FactorRecord, SuperLU
 from powermean.solve.absorbed_certificate_geometry import equilibration, scaled_ordinary
 from powermean.solve.absorbed_certificate_sparse import slope_map
+from powermean.solve.compact_assembly import kept_block
+from powermean.solve.compact_matrix import CompactMatrix
 from powermean.solve.sparse_matrix import SparseMatrix
+
+if TYPE_CHECKING:
+    from powermean.solve.absorbed_certificate_point import InnerControls
 
 Bread = Literal["observed", "expected"]
 BREADS: tuple[Bread, ...] = ("observed", "expected")
@@ -99,17 +108,25 @@ def _bread(bread: object) -> Bread:
     return found
 
 
-def slope_map_of(hessian: SparseMatrix, n_slopes: int, *, bread: Bread) -> SlopeMap:
+def slope_map_of(
+    hessian: SparseMatrix | CompactMatrix,
+    n_slopes: int,
+    *,
+    bread: Bread,
+    block: Block | None = None,
+) -> SlopeMap:
     """``W = H^-T E_s`` for the full joint ``H`` of a bread, by the accepted actions.
 
     Parameters
     ----------
-    hessian : SparseMatrix
-        ``H``, square over the slopes and the kept nuisance coordinates, canonical CSC.
+    hessian : SparseMatrix or CompactMatrix
+        ``H``, square over the slopes and the kept nuisance coordinates.
     n_slopes : int
         ``K``, the number of slopes, at least one.
     bread : {"observed", "expected"}
         Which bread ``H`` is; recorded.
+    block : tuple of int, optional
+        Contiguous kept categorical block eligible for analytical elimination.
 
     Returns
     -------
@@ -124,20 +141,41 @@ def slope_map_of(hessian: SparseMatrix, n_slopes: int, *, bread: Bread) -> Slope
     FloatingPointError
         A scaled entry or a column of ``W`` that is not representable.
     """
+    found, _ = _slope_map_and_factor(hessian, n_slopes, bread=bread, block=block)
+    return found
+
+
+def _slope_map_and_factor(
+    hessian: SparseMatrix | CompactMatrix,
+    n_slopes: int,
+    *,
+    bread: Bread,
+    block: Block | None,
+) -> tuple[SlopeMap, SuperLU]:
+    """Form the slope map and make its transient factor available to the caller."""
     kind = _bread(bread)
-    if type(hessian) is not SparseMatrix:
-        raise TypeError("hessian must be a SparseMatrix")
+    if type(hessian) not in (SparseMatrix, CompactMatrix):
+        raise TypeError("hessian must be a SparseMatrix or CompactMatrix")
     size = hessian.shape[0]
     if hessian.shape != (size, size) or not 1 <= n_slopes <= size:
         raise ValueError("the slopes must be a nonempty leading block of the Hessian")
+    if block is None and isinstance(hessian, CompactMatrix):
+        block = hessian.raw.block
     scale = equilibration(hessian)
     ordinary = scaled_ordinary(hessian, scale)
-    record, factor = factorized(ordinary, "ordinary")
+    record, factor = block_factorized(
+        ordinary,
+        "ordinary",
+        block,
+        allowance=None,
+        transpose_only=True,
+    )
     if factor is None:
         raise ValueError(f"the {kind} bread has no factor: {record.reason}")
     columns = slope_map(factor, scale, n_slopes, Calls())
-    return SlopeMap(
-        kind, scale, record, _immutable(_finite_result(columns, "slope map"))
+    return (
+        SlopeMap(kind, scale, record, _immutable(_finite_result(columns, "slope map"))),
+        factor,
     )
 
 
@@ -176,11 +214,64 @@ def bread_influence(
     return _immutable(_finite_result(found, "influence row"))
 
 
+def _expected_slope_rows(
+    design: FloatArray,
+    grouping: Grouping,
+    scores: FloatArray,
+    weights: FloatArray,
+    inner: InnerControls | None,
+) -> FloatArray | None:
+    """Use iterative within regression after fresh checks on the original columns."""
+    if inner is None:
+        return None
+    try:
+        # An admitted positive expected metric uses the original nuisance span.
+        # The factored path owns support and range decisions at its boundaries.
+        if not (weights > 0).all():
+            return None
+        prepared = prepare_weights(grouping, weights)
+        absorbed = absorb(
+            design,
+            prepared,
+            tuple(f"x{j}" for j in range(design.shape[1])),
+            tolerance=inner.tolerance,
+            max_sweeps=inner.max_sweeps,
+            acceleration=inner.acceleration,
+            _allow_direct=False,
+        )
+        if not absorbed.converged:
+            return None
+        within = absorbed.residual
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            weighted = weights[:, None] * within
+            gram = within.T @ weighted
+            original = design.T @ weighted
+        del weighted
+        if not (np.isfinite(gram).all() and np.isfinite(original).all()):
+            return None
+        identity = np.eye(gram.shape[0])
+        inverse = np.linalg.solve(gram, identity)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            gap = original @ inverse.T - identity
+            actions = within @ inverse.T
+        if (
+            not np.isfinite(gap).all()
+            or np.max(np.abs(gap)) > inner.tolerance
+            or fresh_check(actions, prepared).maximum > inner.tolerance
+        ):
+            return None
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            actions *= scores[:, None]
+        return _immutable(_finite_result(actions, "within influence"))
+    except (ValueError, FloatingPointError, MemoryError, np.linalg.LinAlgError):
+        return None
+
+
 def same_point_influence(
     design: FloatArray,
     basis: CertificateBasis,
     b: FloatArray,
-    hessian: SparseMatrix,
+    hessian: SparseMatrix | CompactMatrix,
     *,
     bread: Bread,
 ) -> BreadInfluence:
@@ -190,13 +281,14 @@ def same_point_influence(
     ----------
     design, basis, b
         The same-point design, kept nuisance coordinates and score multipliers.
-    hessian : SparseMatrix
+    hessian : SparseMatrix or CompactMatrix
         The bread on the same full basis: the certificate's observed ``H`` or the
         retained expected information.
     bread : {"observed", "expected"}
         Which it is; recorded.
     """
-    found = slope_map_of(hessian, int(design.shape[1]), bread=bread)
+    k = int(design.shape[1])
+    found = slope_map_of(hessian, k, bread=bread, block=kept_block(basis, k))
     return BreadInfluence(
         found.bread, found, bread_influence(design, basis, b, found.columns)
     )

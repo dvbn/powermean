@@ -5,8 +5,8 @@
 ``plan/evidence/M1.15_revision_B.txt`` (L2, F2); ``brief/layout_C_ownership.txt`` (P15).
 A selected-root candidate (:mod:`powermean.solve.absorbed_root`) is re-admitted by
 its accepted reader, its selected root point by the accepted admission, and its
-convex initializer's own audit, where one ran, by the same checks as any convex
-audit, under the same requested covariance.
+convex initializer's native convergence history and original point. R41 reserves
+certification and requested covariance checks for the selected result.
 """
 
 from __future__ import annotations
@@ -58,6 +58,7 @@ from powermean.solve.absorbed_certificate_history import (
     profiled_history,
     root_history,
 )
+from powermean.solve.absorbed_certificate_inner import _recovery_checks
 from powermean.solve.absorbed_certificate_point import (
     AdmittedPoint,
     EffectEquations,
@@ -65,6 +66,7 @@ from powermean.solve.absorbed_certificate_point import (
     admit_point,
     effect_equations,
     fresh_rows,
+    problem_of,
 )
 from powermean.solve.absorbed_certificate_scale import (
     CovarianceRequest,
@@ -73,12 +75,14 @@ from powermean.solve.absorbed_certificate_scale import (
     admitted_scale,
     bound_request,
 )
+from powermean.solve.absorbed_direction import IndexPoint
 from powermean.solve.absorbed_root_records import AbsorbedRootCandidate
 from powermean.solve.assessment import CertificateControls, certificate_controls
 from powermean.solve.linear_absorbed_numeric import raw_slope_sums
 from powermean.solve.linear_absorbed_state import AbsorbedLinearCandidate
 from powermean.solve.newton_absorbed import IndexCandidate
 from powermean.solve.newton_profiled import ProfiledCandidate
+from powermean.solve.profiled_loss import FinalWorkPurpose
 from powermean.solve.profiled_trigger import WholePoint
 from powermean.solve.reported import coefficient_check
 
@@ -100,26 +104,37 @@ class AdmittedAbsorbedGraph:
 
 def _check_history(audit: CandidateAudit) -> CandidateHistory:
     """Re-admit candidate history with its accepted route reader and compare."""
-    history = audit.history
+    return _read_history(audit.history, audit.controls)
+
+
+def _read_history(
+    history: CandidateHistory,
+    controls: CertificateControls | None = None,
+    *,
+    purpose: FinalWorkPurpose = "result",
+) -> CandidateHistory:
+    """Bind native history independently, with certificate controls when requested."""
     if type(history) is not CandidateHistory:
         raise TypeError("audit.history must be a CandidateHistory")
     candidate = history.candidate
     if type(candidate) is ProfiledCandidate:
-        expected = profiled_history(candidate)
-        if audit.controls != certificate_controls(candidate.options):
-            raise ValueError("audit.controls does not match candidate.options")
+        expected = profiled_history(candidate, purpose=purpose)
     elif type(candidate) is IndexCandidate:
         expected = index_history(candidate)
-        if audit.controls != certificate_controls(candidate.options):
-            raise ValueError("audit.controls does not match candidate.options")
     elif type(candidate) is AbsorbedRootCandidate:
         expected = root_history(candidate)
-        if audit.controls != certificate_controls(candidate.options):
-            raise ValueError("audit.controls does not match candidate.options")
     elif type(candidate) is AbsorbedLinearCandidate:
         expected = linear_history(candidate)
     else:
         raise TypeError("unsupported candidate type in CandidateHistory")
+    if (
+        controls is not None
+        and isinstance(
+            candidate, ProfiledCandidate | IndexCandidate | AbsorbedRootCandidate
+        )
+        and controls != certificate_controls(candidate.options)
+    ):
+        raise ValueError("audit.controls does not match candidate.options")
     id_attrs = ("sample", "final", "alarm", "trigger", "timing", "point")
     val_attrs = ("route", "variance", "retained", "reason", "message", "native", "work")
     is_lin = type(candidate) is AbsorbedLinearCandidate
@@ -431,26 +446,34 @@ def _check_certificate(
     return _check_scale(cert, history.sample, expected_request)
 
 
-def _check_initializer(
-    history: CandidateHistory, expected_request: CovarianceRequest | None
-) -> None:
-    """A selected-root candidate's convex initializer audit, checked as any audit.
-
-    Its history is re-admitted by its accepted reader and its certificate bound to
-    its point, sample and requested covariance; nothing without such an audit.
-    """
+def _check_initializer(history: CandidateHistory) -> None:
+    """Re-admit the same-sample initializer's native history and original point."""
     candidate = history.candidate
     if type(candidate) is not AbsorbedRootCandidate:
         return
-    convex = candidate.initializer.audit
+    convex = candidate.initializer.history
     if convex is None:
         return
-    if type(convex) is not CandidateAudit:
-        raise TypeError("the initializer's audit must be a CandidateAudit")
-    if convex.history.sample is not history.sample:
+    if type(convex) is not CandidateHistory:
+        raise TypeError("the initializer's history must be a CandidateHistory")
+    if convex.sample is not history.sample:
         raise ValueError("the initializer did not solve the candidate's sample")
-    checked = _check_history(convex)
-    _check_certificate(convex, checked, expected_request)
+    checked = _read_history(convex, purpose="root_initializer")
+    if checked.point is not None:
+        admitted = _admit_selected_point(checked)
+        if type(checked.point) is IndexPoint:
+            recovered = checked.point.recovered
+            if recovered is not None and recovered.complete:
+                assert admitted.variance is not None
+                checks = _recovery_checks(
+                    problem_of(admitted.sample, admitted.variance),
+                    admitted,
+                    recovered,
+                    admitted.inner.tolerance,
+                    bind_normalization=True,
+                )
+                if not all(check.passed for check in checks):
+                    raise ValueError(UNBOUND)
 
 
 def admit_absorbed_graph(
@@ -476,7 +499,7 @@ def admit_absorbed_graph(
     if prepared is not None:
         check_prepared_matches_sample(prepared, sample)
     has_scale, w_bytes, req_id = _check_certificate(audit, history, request)
-    _check_initializer(history, request)
+    _check_initializer(history)
     root_work: AdmissionWork | None = None
     root_steps: tuple[WorkStep, ...] = ()
     if type(history.candidate) is AbsorbedRootCandidate:
@@ -508,7 +531,10 @@ def _consume_fit_audit(
     The sample coordinator and certificate/scale providers have made the genuine
     validity and warning/error decisions. Do not replay their history readers,
     sample/basis comparisons or fresh equations to verify our own implementation.
-    Public admit_absorbed_graph keeps its original checks.
+    That includes the root binding replay (:func:`bind_root`): the receipt records that no binding work ran (``None`` and no
+    steps); the solve's own work stays on the candidate (``candidate.work``, the
+    provenance trace) and its certificate steps on the certificate. Public
+    admit_absorbed_graph keeps its original checks, the replay included.
     """
     history, cert = audit.history, audit.certificate
     sample = history.sample
@@ -525,10 +551,6 @@ def _consume_fit_audit(
         )
         w_bytes = None if slope_map is None else slope_map.tobytes()
         request_id = None
-    root_work: AdmissionWork | None = None
-    root_steps: tuple[WorkStep, ...] = ()
-    if type(history.candidate) is AbsorbedRootCandidate:
-        root_work, root_steps = bind_root(history.candidate, cert)
     snapshot = None if sample_map is None else sample_map._owned_snapshot(sample)
     return _capture_admission(
         audit,
@@ -541,8 +563,8 @@ def _consume_fit_audit(
         None,
         None,
         False,
-        root_work,
-        root_steps,
+        None,
+        (),
     )
 
 

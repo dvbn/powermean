@@ -326,12 +326,14 @@ def test_formula_transforms_and_quoted_columns_keep_names_and_input_rows():
     assert list(result.coef().index) == ["I(x1 ** 2)", "other x"]
     assert result.sample.retained_index.equals(data.index)
     data.iloc[1, data.columns.get_loc("other x")] = np.nan
+    original = data.copy(deep=True)
     with pytest.raises(pm.SampleError, match="missing"):
         pm.fit(
             'y ~ 0 + np.nan_to_num(Q("other x")) + x1 | `left ID` + right',
             data,
             estimator="gmm1",
         )
+    pd.testing.assert_frame_equal(data, original)
 
 
 def test_formula_categorical_interaction_keeps_the_fitted_design():

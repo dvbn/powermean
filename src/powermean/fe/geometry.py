@@ -25,15 +25,28 @@ from typing import Protocol, cast
 
 import numpy as np
 
-from powermean.fe._cancel_storage import FloatStorage, IndexArray, IndexStorage
+from powermean.fe._cancel_storage import (
+    FloatStorage,
+    IndexArray,
+    IndexStorage,
+    PackedFloatStorage,
+)
 from powermean.fe.admission_incidence import QuotientRank, quotient_rank
 from powermean.fe.admission_records import AdmissionWork, WorkLog
+from powermean.fe.geometry_deferred import (
+    DeferredGramStorage,
+    DeferredNullStorage,
+)
+from powermean.fe.geometry_deferred import (
+    selected_null_basis as _selected_null_basis,
+)
 from powermean.fe.geometry_design import (
     NullProjection,
     NumericalGeometry,
+    OperatorProof,
     SelectedProof,
 )
-from powermean.fe.geometry_errors import GeometryRankError
+from powermean.fe.geometry_errors import GeometryBudgetError, GeometryRankError
 from powermean.fe.geometry_gram import (
     AssemblyWork,
     GeometryBudget,
@@ -44,9 +57,15 @@ from powermean.fe.geometry_gram import (
     assembled_gram,
     geometry_gram,
     reserve_geometry,
+    reserve_operator_geometry,
     spectral_passes,
     symmetric_gram,
     with_selection_preparation,
+)
+from powermean.fe.geometry_proof import (
+    operator_candidate,
+    operator_projection_cost,
+    prove_operator_geometry,
 )
 from powermean.fe.geometry_rank import (
     SelectionTracker,
@@ -56,12 +75,15 @@ from powermean.fe.geometry_rank import (
     _check_scalar_gap,
     _gap_ratio,
     _identify_slopes,
-    _normalize_column_sign,
     _slopes_precheck,
     _solve_gram,
     _spectral_rank,
 )
-from powermean.fe.geometry_storage import BoolStorage, _build_record
+from powermean.fe.geometry_storage import (
+    BoolStorage,
+    _build_record,
+    _normalize_column_sign,
+)
 from powermean.fe.retained import CenteredDesign
 from powermean.model.variance import FloatArray
 
@@ -347,6 +369,8 @@ def _make_selection_prep(
             n_canonical_gram_builds=canonical_builds,
             n_quotient_attempts=quotient_attempts,
             quotient_work=quotient_work,
+            operator_work=tracker.operator_work.snapshot(),
+            operator_evidence=tracker.operator_work.evidence,
             n_cholesky_calls=tracker.n_cholesky_calls,
             n_triangular_solve_calls=tracker.n_triangular_solve_calls,
             n_compensated_matmul_cols=tracker.n_compensated_matmul_cols,
@@ -421,7 +445,14 @@ def _try_selected(
     if kind != "exact_selection":
         return None, None, None, kind
     rtol, gmin, limit = controls
-    reserve_geometry(design, limit)
+    eligible = operator_candidate(design)
+    if eligible:
+        try:
+            reserve_operator_geometry(design, limit, n_kept=0, n_dependent=0)
+        except GeometryBudgetError:
+            eligible = False
+    if not eligible:
+        reserve_geometry(design, limit)
     tracker = SelectionTracker()
     no_asm = (0, 0, 0, 0)
     active = _slopes_precheck(design, (rtol, gmin), tracker, original_slopes)
@@ -456,6 +487,11 @@ def _try_selected(
             tracker=tracker,
         )
         return None, _fallback_ledger(design, limit, None, prep), exact, "gram_eigh"
+    if eligible:
+        operator = _operator_geometry(design, exact, controls, active, tracker)
+        if operator is not None:
+            return operator, None, exact, kind
+    reserve_geometry(design, limit)
     assembled, asm_info = _attempt_assembled(design, limit, q_work, tracker)
     if assembled is not None:
         found, canon = assembled, None
@@ -503,39 +539,6 @@ def _exact_quotient(
     except ValueError:
         return None, work.snapshot()
     return (found, work), work.snapshot()
-
-
-def _witness_maps(
-    k: int, quotient: QuotientRank, columns: IndexArray, n_columns: int
-) -> tuple[FloatArray, FloatArray, FloatArray]:
-    """T, P and the null basis of the selection, from the exact witnesses.
-
-    Retained column c is B e_c = B E_J w_c, so P e_c places w_c on the retained
-    coordinates and e_c - E_J w_c spans the null space; kept columns map to their
-    own coordinate. Each rational is its correctly rounded quotient.
-    """
-    d = columns.size
-    basis = np.zeros((n_columns, d), dtype=np.float64)
-    basis[columns, np.arange(d)] = 1.0
-    reduction = np.zeros((d, n_columns), dtype=np.float64)
-    active = columns[columns < k]
-    n_active = active.size
-    omitted = np.setdiff1d(np.arange(k), active, assume_unique=True)
-    reduction[np.arange(n_active), active] = 1.0
-    kept = quotient.kept
-    held = set(kept)
-    others = [c for c in range(len(quotient.witnesses)) if c not in held]
-    null_basis = np.zeros((n_columns, len(others) + omitted.size), dtype=np.float64)
-    null_basis[omitted, np.arange(omitted.size)] = 1.0
-    for c, witness in enumerate(quotient.witnesses):
-        for position, numerator, denominator in witness:
-            reduction[n_active + position, k + c] = numerator / denominator
-    for out, c in enumerate(others, start=int(omitted.size)):
-        null_basis[k + c, out] = 1.0
-        for position, numerator, denominator in quotient.witnesses[c]:
-            null_basis[k + kept[position], out] = -(numerator / denominator)
-        null_basis[:, out] = _normalize_column_sign(null_basis[:, out])
-    return basis, reduction, null_basis
 
 
 def _selected_geometry(
@@ -590,8 +593,10 @@ def _selected_geometry(
         raise
     if proven is None:
         return None, "proof_declined"
+    stored_gram = FloatStorage.from_view(gram)
+    del id_gram
     try:
-        basis, reduction, null_basis = _witness_maps(k, quotient, columns, p)
+        null_basis = FloatStorage.store(_selected_null_basis(k, quotient, columns, p))
     except OverflowError:
         return None, "proof_declined"
     prep = _make_selection_prep(
@@ -605,7 +610,7 @@ def _selected_geometry(
     passes = with_selection_preparation(ledger[2], prep)
     record = _selected_record(
         design,
-        (gram, id_gram, basis, reduction, null_basis),
+        (stored_gram, null_basis),
         (quotient, work, columns),
         (ledger[1], passes),
         (rtol, gmin, limit, proven[0], proven[1]),
@@ -613,12 +618,105 @@ def _selected_geometry(
     return record, "selected"
 
 
+def _operator_geometry(
+    design: CenteredDesign,
+    exact: tuple[QuotientRank, WorkLog],
+    controls: tuple[float, float, int],
+    active: IndexArray,
+    tracker: SelectionTracker,
+) -> NumericalGeometry | None:
+    """Try operator bounds before paying for any retained-square array."""
+    quotient, quotient_work = exact
+    dependent = operator_projection_cost(design, quotient)
+    if dependent is None:
+        return None
+    rtol, gmin, limit = controls
+    try:
+        budget = reserve_operator_geometry(
+            design, limit, n_kept=quotient.rank, n_dependent=dependent
+        )
+        proven = prove_operator_geometry(
+            design, quotient, active, (rtol, gmin), tracker
+        )
+    except (
+        GeometryBudgetError,
+        FloatingPointError,
+        np.linalg.LinAlgError,
+        OverflowError,
+    ):
+        return None
+    if proven is None:
+        return None
+    k, p = design.n_slopes, design.n_columns
+    columns = np.concatenate([active, k + np.asarray(quotient.kept, dtype=np.intp)])
+    held_columns = IndexStorage.store(columns)
+    work = tracker.operator_work
+    gram = DeferredGramStorage(design, limit, work)
+    null = DeferredNullStorage(k, quotient, held_columns, p, work, design, limit)
+    completed = {count.name: count.completed for count in work.snapshot().counts}
+    forward = completed.get("operator_gram_forward", 0) + completed.get(
+        "operator_projection_forward", 0
+    )
+    adjoint = completed.get("operator_gram_adjoint", 0) + completed.get(
+        "operator_projection_adjoint", 0
+    )
+    zeros = [int(c) for c in np.setdiff1d(np.arange(k), active, assume_unique=True)]
+    zeros.extend(k + c for c, ann in enumerate(quotient.annihilated_levels[0]) if ann)
+    prep = _make_selection_prep(
+        "selected",
+        (0, 0, 0, 0),
+        canonical_builds=0,
+        quotient_attempts=1,
+        quotient_work=quotient_work.snapshot(),
+        tracker=tracker,
+    )
+    matrix_shape = max(
+        (
+            (quotient.rank, dependent),
+            (p - k, int(active.size)),
+            (design.structure.n_groups, int(active.size)),
+            (int(active.size), int(active.size)),
+        ),
+        key=lambda shape: shape[0] * shape[1],
+    )
+    passes = cast(
+        GeometryPasses,
+        _build_record(
+            GeometryPasses,
+            n_columns_evaluated=int(active.size),
+            n_matvec_sorted_calls=forward,
+            n_rmatvec_sorted_calls=adjoint,
+            n_center_sorted_calls=forward + adjoint,
+            n_bincount_calls=adjoint,
+            max_row_work_shape=(design.structure.n_rows, max(int(active.size), 1)),
+            max_matrix_work_shape=matrix_shape,
+            exact_zero_columns=tuple(sorted(zeros)),
+            eigh_complement_dimensions=(),
+            n_deflated_eigh_calls=0,
+            n_canonical_zero_axes=0,
+            n_eigenvector_lift_values=0,
+            selection=prep,
+        ),
+    )
+    return _selected_record(
+        design,
+        (gram, null),
+        (quotient, quotient_work, columns),
+        (budget, passes),
+        (rtol, gmin, limit, proven[0], proven[1]),
+    )
+
+
 def _selected_record(
     design: CenteredDesign,
-    arrays: tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray],
+    arrays: tuple[
+        FloatStorage | DeferredGramStorage, FloatStorage | DeferredNullStorage
+    ],
     exact: tuple[QuotientRank, WorkLog, IndexArray],
     ledger: tuple[GeometryBudget, GeometryPasses],
-    controls: tuple[float, float, int, SelectedProof, NullProjection | None],
+    controls: tuple[
+        float, float, int, SelectedProof | OperatorProof, NullProjection | None
+    ],
 ) -> NumericalGeometry:
     """Assemble the record of the selected-columns geometry.
 
@@ -629,7 +727,7 @@ def _selected_record(
     (``gap_kind="certified_lower_bound"``, infinite only when the corresponding
     perturbation bound is zero or the kept/discarded spectrum is empty).
     """
-    gram, id_gram, basis, reduction, null_basis = arrays
+    gram, null_basis = arrays
     quotient, work, columns = exact
     rtol, gmin, limit, proof, null_proj = controls
     k, r = design.n_slopes, len(quotient.kept)
@@ -640,20 +738,21 @@ def _selected_record(
     kept_slopes = columns[columns < k]
     omitted = np.setdiff1d(np.arange(k), kept_slopes, assume_unique=True)
     col_map = np.concatenate([kept_slopes, np.full(r, -1, dtype=np.intp)])
-    slope_alias = reduction[: kept_slopes.size, :k].copy()
-    slope_identified = np.sum(null_basis[:k] ** 2, axis=1) <= rtol
+    slope_alias = np.zeros((kept_slopes.size, k))
+    slope_alias[np.arange(kept_slopes.size), kept_slopes] = 1.0
+    if isinstance(null_basis, DeferredNullStorage):
+        slope_identified = np.zeros(k, dtype=bool)
+        slope_identified[kept_slopes] = True
+    else:
+        slope_identified = np.sum(null_basis.view()[:k] ** 2, axis=1) <= rtol
     ann_blocks = np.array([rank == 0 for rank in quotient.block_ranks], dtype=bool)
     ann_levels = tuple(np.array(a, dtype=bool) for a in quotient.annihilated_levels)
     empty = np.zeros(0, dtype=np.float64)
-    stored: tuple[np.ndarray, ...] = (
-        gram,
-        empty,
-        empty,
-        null_basis,
-        basis,
-        reduction,
-        id_gram,
-    )
+    stored: tuple[np.ndarray, ...] = (empty, empty)
+    if isinstance(gram, FloatStorage):
+        stored += (gram.view(),)
+    if isinstance(null_basis, FloatStorage):
+        stored += (null_basis.view(),)
     stored += (kept_slopes, omitted, col_map, slope_alias, slope_identified, columns)
     stored += (ann_blocks, *ann_levels)
     if null_proj is not None:
@@ -675,18 +774,19 @@ def _selected_record(
         if 0 < r < levels
         else float("inf")
     )
+    packed = PackedFloatStorage.pack(gram) if isinstance(gram, FloatStorage) else gram
     return cast(
         NumericalGeometry,
         _build_record(
             NumericalGeometry,
             design=design,
-            _gram=FloatStorage.store(gram),
+            _gram=packed,
             _eigenvalues=FloatStorage.store(empty),
             _retained_eigenvalues=FloatStorage.store(empty),
-            _null_basis=FloatStorage.store(null_basis),
-            _basis_matrix=FloatStorage.store(basis),
-            _reduction_matrix=FloatStorage.store(reduction),
-            _identified_gram=FloatStorage.store(id_gram),
+            _null_basis=null_basis,
+            _basis_matrix=None,
+            _reduction_matrix=None,
+            _identified_gram=None,
             _kept_slope_indices=IndexStorage.store(kept_slopes),
             _omitted_slope_indices=IndexStorage.store(omitted),
             slope_omission_reasons=tuple(
@@ -710,14 +810,26 @@ def _selected_record(
             retained_gap_ratio=float(gap_ret),
             nuisance_basis_kind="exact_selection",
             spectrum_provenance="certified_bounds",
-            threshold_kind="gershgorin_upper_bound",
+            threshold_kind=(
+                "trace_upper_bound"
+                if isinstance(proof, OperatorProof)
+                else "gershgorin_upper_bound"
+            ),
             gap_kind="certified_lower_bound",
             budget=ledger[0],
             passes=ledger[1],
             max_bytes=limit,
-            retained_bytes=int(sum(array.nbytes for array in stored)),
+            retained_bytes=(
+                sum(array.nbytes for array in stored)
+                - (len(gram.data) if isinstance(gram, FloatStorage) else 0)
+                + (len(packed.data) if isinstance(packed, PackedFloatStorage) else 0)
+            ),
             _quotient=(quotient, work.snapshot()),
-            _selected_columns=IndexStorage.store(columns),
+            _selected_columns=(
+                null_basis.columns
+                if isinstance(null_basis, DeferredNullStorage)
+                else IndexStorage.store(columns)
+            ),
             _null_projection=null_proj,
             _selected_proof=proof,
         ),

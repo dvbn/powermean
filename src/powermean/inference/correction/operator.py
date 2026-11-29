@@ -141,11 +141,16 @@ class IdentifiedBiasState:
         forms where ``gathers_apply`` holds, and column by column otherwise.
         """
         n_id = self.geometry.n_identified
-        mat = checked_array(matrix, (n_id, n_id), "matrix").copy()
+        mat = checked_array(matrix, (n_id, n_id), "matrix")
 
         cb = self.cancelled_bias_state
         s = cb.design.structure
-        if gathers_apply(cb, n_id, self.geometry.basis_matrix, mat):
+        extra = (
+            (mat,)
+            if self.geometry.selected_columns is not None
+            else (self.geometry.basis_matrix, mat)
+        )
+        if gathers_apply(cb, n_id, *extra):
             zeta_total = self._zeta_by_groups(mat)
         else:
             zeta_total = self._zeta_by_columns(mat)

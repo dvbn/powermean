@@ -54,6 +54,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
 import numpy as np
@@ -61,6 +62,7 @@ from numpy.typing import NDArray
 
 from powermean.data.inference_requests import MULTIWAY_FORMS, Multiway
 from powermean.inference.convention import _source_average
+from powermean.inference.covariance_range import ExactCovariance, ScoreMap
 from powermean.inference.numeric import symmetric_part
 from powermean.inference.ssc import (
     AppliedConvention,
@@ -68,8 +70,14 @@ from powermean.inference.ssc import (
     ScalarFactor,
     cluster_factor_of,
 )
-from powermean.inference.vcov import CovarianceEstimate, cluster_covariance
+from powermean.inference.vcov import (
+    CovarianceEstimate,
+    RangedEstimate,
+    cluster_covariance,
+    ordinary_cluster_covariance,
+)
 from powermean.model.rows import _immutable
+from powermean.model.order_scale import OrderScale
 from powermean.model.variance import FloatArray, _finite_result
 
 IntegerArray = NDArray[np.integer[Any]]
@@ -121,7 +129,14 @@ def _dimensions(dimensions: Sequence[Dimension], rows: int) -> tuple[str, ...]:
 
 
 def multiway_estimate(
-    influence: FloatArray, dimensions: Sequence[Dimension], *, form: Multiway
+    influence: FloatArray,
+    dimensions: Sequence[Dimension],
+    *,
+    form: Multiway,
+    ordinary: bool = False,
+    applied: AppliedConvention | None = None,
+    order: OrderScale | None = None,
+    score_map: ScoreMap | None = None,
 ) -> CovarianceEstimate:
     """The port's raw multiway estimate of the active rows, every factor off.
 
@@ -160,6 +175,19 @@ def multiway_estimate(
         raise ValueError("a cluster request needs at least two active rows")
     _dimensions(dimensions, influence.shape[0])
     codes = np.column_stack([np.asarray(c, dtype=np.intp) for _, c in dimensions])
+    if ordinary:
+        def multiplier(n_clusters: int) -> float:
+            assert applied is not None
+            factor = applied.factor or cluster_factor_of(
+                applied.convention.values, applied.counts, n_clusters
+            )
+            return factor.value
+
+        return ordinary_cluster_covariance(
+            influence, codes, multiway_method=PORT_METHODS[chosen],
+            multiplier=None if applied is None else multiplier,
+            order=order, score_map=score_map,
+        )
     return cluster_covariance(
         _source_average(influence), codes, multiway_method=PORT_METHODS[chosen]
     )
@@ -224,6 +252,11 @@ class MultiwayCovariance:
     components: tuple[MultiwayComponent, ...]
 
     @property
+    def exact(self) -> ExactCovariance | None:
+        """Wide arithmetic belongs to the ordinary-only record."""
+        return None
+
+    @property
     def signed(self) -> bool:
         """Whether this is a signed multiway estimate: two or more dimensions, CGM."""
         return self.form == "cgm" and len(self.dimensions) >= 2
@@ -252,6 +285,15 @@ def _component_positions(name: str) -> int:
     if not name.startswith(prefix) or not name[len(prefix) :].isdigit():
         raise ValueError("the port names its columns cluster_j")
     return int(name[len(prefix) :])
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class _RangedMultiwayCovariance(MultiwayCovariance):
+    wide: ExactCovariance
+
+    @property
+    def exact(self) -> ExactCovariance:
+        return self.wide
 
 
 def _checked_estimate(
@@ -336,12 +378,18 @@ def multiway_covariance(
     FloatingPointError
         A scaled covariance that is not representable.
     """
-    if type(estimate) is not CovarianceEstimate:
+    if type(estimate) not in (CovarianceEstimate, RangedEstimate):
         raise TypeError("estimate must be a CovarianceEstimate")
     chosen = _form(form)
     names = tuple(dimensions)
     _checked_estimate(estimate, applied, chosen, names)
     components = _components(estimate, applied, names)
+    if estimate.exact is not None:
+        exact = _exact_applied_covariance(estimate, applied, components)
+        return _RangedMultiwayCovariance(
+            _immutable(exact.working()), estimate, applied, chosen, names, components,
+            wide=exact,
+        )
     with np.errstate(over="ignore", invalid="ignore"):
         if applied.factor is not None:
             covariance: FloatArray = applied.factor.value * estimate.covariance
@@ -358,6 +406,22 @@ def multiway_covariance(
         names,
         components,
     )
+
+
+def _exact_applied_covariance(
+    estimate: CovarianceEstimate,
+    applied: AppliedConvention,
+    components: tuple[MultiwayComponent, ...],
+) -> ExactCovariance:
+    assert estimate.exact is not None
+    if applied.factor is not None:
+        return estimate.exact.scaled(applied.factor.numerator, applied.factor.denominator)
+    exact = []
+    for part, scaled in zip(estimate.components, components, strict=True):
+        assert part.exact is not None
+        factor = Fraction(scaled.sign * scaled.factor.numerator, scaled.factor.denominator)
+        exact.append((part.exact, factor))
+    return ExactCovariance.combine(exact)
 
 
 __all__ = [

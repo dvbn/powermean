@@ -463,5 +463,5 @@ def _fit_trigger(history: CandidateHistory) -> TriggerRecord | None:
     candidate = history.candidate
     if type(candidate) is not AbsorbedRootCandidate:
         return history.trigger
-    audit = candidate.initializer.audit
-    return None if audit is None else audit.history.trigger
+    convergence = candidate.initializer.history
+    return None if convergence is None else convergence.trigger

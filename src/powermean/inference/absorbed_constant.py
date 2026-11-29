@@ -51,20 +51,29 @@ unweighted mean: a failed factor or an undefined weight total refuses with its r
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from powermean.fe.absorb_numeric import group_sums
 from powermean.fe.certificate_basis import CertificateBasis, embed, lift
+from powermean.fe.groups import Grouping
+from powermean.inference.bread import (
+    SlopeMap,
+    _expected_slope_rows,
+    _slope_map_and_factor,
+)
 from powermean.model.rows import _immutable
 from powermean.model.variance import FloatArray, _finite_result
-from powermean.solve.absorbed_certificate_factor import (
-    Calls,
-    FactorRecord,
-    factorized,
-)
+from powermean.solve.absorbed_certificate_block import BlockFactor, block_factorized
+from powermean.solve.absorbed_certificate_factor import Calls, FactorRecord, SuperLU
 from powermean.solve.absorbed_certificate_geometry import equilibration, scaled_ordinary
+from powermean.solve.compact_assembly import kept_block
+from powermean.solve.compact_matrix import CompactMatrix
 from powermean.solve.sparse_matrix import SparseMatrix
+
+if TYPE_CHECKING:
+    from powermean.solve.absorbed_certificate_point import InnerControls
 
 
 @dataclass(frozen=True, eq=False)
@@ -85,7 +94,7 @@ class ConstantRow:
         The record of the transient ordinary factor of ``H`` (no live factor is kept).
         ``None`` for fixed-effect log-OLS by absorption, whose row is formed from
         the within regression without a factor of ``H``
-        (:func:`powermean.inference.absorbed_linear.within_constant`); ``functional``
+        (:func:`within_constant`); ``functional``
         and ``map`` are then empty.
     """
 
@@ -141,8 +150,10 @@ def constant_influence(
     design: FloatArray,
     basis: CertificateBasis,
     b: FloatArray,
-    hessian: SparseMatrix,
+    hessian: SparseMatrix | CompactMatrix,
     weights: FloatArray,
+    *,
+    slope_factor: tuple[SlopeMap, SuperLU] | None = None,
 ) -> ConstantRow:
     """The private constant's influence row on every row (module docstring).
 
@@ -154,15 +165,18 @@ def constant_influence(
         The kept nuisance coordinates ``J`` of the same rows.
     b : array
         The raw weighted score multipliers, one per row.
-    hessian : SparseMatrix
-        The full joint bread ``H`` on the same basis, canonical CSC.
+    hessian : SparseMatrix or CompactMatrix
+        The full joint bread ``H`` on the same basis.
     weights : array
         The staged weights of the program at the fitted point, one per row.
+    slope_factor : tuple, optional
+        The slope map and transient factor of this Hessian, if the slope solve
+        left the factor on its original backend.
 
     Raises
     ------
     TypeError
-        ``hessian`` is not a ``SparseMatrix``.
+        ``hessian`` is not a ``SparseMatrix`` or ``CompactMatrix``.
     ValueError
         Shapes that do not match the rows, the slopes and ``J``; a zero row or column
         of ``H`` (no scale); a factor that was refused or failed, with its reason; an
@@ -170,8 +184,8 @@ def constant_influence(
     FloatingPointError
         A map or influence entry that is not representable.
     """
-    if type(hessian) is not SparseMatrix:
-        raise TypeError("hessian must be a SparseMatrix")
+    if type(hessian) not in (SparseMatrix, CompactMatrix):
+        raise TypeError("hessian must be a SparseMatrix or CompactMatrix")
     rows, k = design.shape
     size = k + basis.n_kept
     if b.shape != (rows,) or hessian.shape != (size, size) or not k:
@@ -180,11 +194,21 @@ def constant_influence(
         raise ValueError("the basis belongs to other rows")
     functional = constant_functional(basis, weights)
     total = float(np.sum(np.asarray(weights, dtype=np.float64)))
-    scale = equilibration(hessian)
-    ordinary = scaled_ordinary(hessian, scale)
-    record, factor = factorized(ordinary, "ordinary")
-    if factor is None:
-        raise ValueError(f"the bread has no factor: {record.reason}")
+    if slope_factor is None:
+        scale = equilibration(hessian)
+        ordinary = scaled_ordinary(hessian, scale)
+        record, factor = block_factorized(
+            ordinary,
+            "ordinary",
+            kept_block(basis, k),
+            allowance=None,
+            transpose_only=True,
+        )
+        if factor is None:
+            raise ValueError(f"the bread has no factor: {record.reason}")
+    else:
+        slopes, factor = slope_factor
+        scale, record = slopes.scale, slopes.factor
     rhs = np.concatenate([np.zeros(k), functional])
     with np.errstate(all="ignore"):
         mapped: FloatArray = Calls().solve(factor, rhs / scale, "T") / scale
@@ -202,4 +226,91 @@ def constant_influence(
     )
 
 
-__all__ = ["ConstantRow", "constant_functional", "constant_influence"]
+def within_constant(
+    design: FloatArray,
+    weights: FloatArray,
+    scores: FloatArray,
+    influence: FloatArray,
+) -> ConstantRow:
+    """The private reporting constant's influence row, from the within regression.
+
+    The constant is the weighted
+    mean of the total absorbed effect, ``c = sum_i a_i (E alpha)_i / sum_i a_i``,
+    and its influence row is ``c_i = b_i d_i' H^-1 l`` with ``H = D'AD`` and
+    ``l = D'a / A - (xbar, 0)``, ``A = sum a``, ``xbar = X'a / A``.  The constant
+    vector lies in the span of the indicators, so ``d_i' H^-1 D'a = 1``; and the
+    slope rows of ``H^-1 D'`` are those of the within regression.  Hence
+
+        c_i = b_i / A - xbar' u_i,
+
+    ``u_i`` the slope influence rows of the within regression: no basis and no
+    factor of ``H``.  ``design`` is ``X`` in the coordinates of ``influence``.
+    """
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        total = float(np.sum(weights))
+        mean = (weights @ design) / total
+        row = scores / total - influence @ mean
+    if not (np.isfinite(total) and total > 0 and np.isfinite(row).all()):
+        raise FloatingPointError("the constant influence is not representable")
+    return ConstantRow(
+        functional=_immutable(np.zeros(0)),
+        total=total,
+        map=_immutable(np.zeros(0)),
+        influence=_immutable(row),
+        factor=None,
+    )
+
+
+def _expected_within_rows(
+    design: FloatArray,
+    grouping: Grouping,
+    scores: FloatArray,
+    weights: FloatArray,
+    inner: InnerControls | None,
+    *,
+    legacy_constant: bool,
+) -> tuple[FloatArray, ConstantRow | None] | None:
+    """Share one expected within action between slopes and the reporting constant."""
+    rows = _expected_slope_rows(design, grouping, scores, weights, inner)
+    if rows is None:
+        return None
+    if not legacy_constant:
+        return rows, None
+    try:
+        return rows, within_constant(design, weights, scores, rows)
+    except (FloatingPointError, MemoryError):
+        return None
+
+
+def _expected_slope_map_and_constant(
+    design: FloatArray,
+    basis: CertificateBasis,
+    scores: FloatArray,
+    hessian: SparseMatrix | CompactMatrix,
+    curvature: FloatArray,
+) -> tuple[FloatArray, ConstantRow | None]:
+    """Solve the two expected-bread right-hand sides before releasing their factor."""
+    k = design.shape[1]
+    slopes, factor = _slope_map_and_factor(
+        hessian, k, bread="expected", block=kept_block(basis, k)
+    )
+    # The independent constant would start on the original backend.
+    if isinstance(factor, BlockFactor) and factor.fallback_detail is not None:
+        return slopes.columns, None
+    try:
+        with np.errstate(all="raise"):
+            constant = constant_influence(
+                design, basis, scores, hessian, curvature, slope_factor=(slopes, factor)
+            )
+    except (FloatingPointError, ValueError):
+        # The reporting call site owns the order of range diagnostics.
+        constant = None
+    return slopes.columns, constant
+
+
+__all__ = [
+    "ConstantRow",
+    "constant_functional",
+    "constant_influence",
+    "within_constant",
+]

@@ -39,12 +39,12 @@ strings ``"HC0"`` to ``"HC5"`` and ``"HC4m"``, never beside a cluster; ``ssc`` a
 ``bread`` are then the per-request keywords of that method, validated by their domains
 (a preset name or a custom record; ``"observed"`` or ``"expected"``; an explicit
 ``None`` refused) and recorded with the request
-(:class:`~powermean.data.specs.Inference`).  Beside the robust covariance ``bread``
-stays the later feature of decision D41, refused or accepted by the collector as
-before, and so does ``bread`` beside a cluster covariance.  A ``vcov`` or ``cluster``
-given to a fit replaces the prepared request whole; ``ssc`` or ``bread`` given alone
-apply to a prepared named method, and ``ssc`` alone to a prepared robust or cluster
-request.
+(:class:`~powermean.data.specs.Inference`).  Beside the robust covariance, given or
+by default, and beside a one-way or multiway cluster request, ``ssc`` and ``bread``
+are likewise the per-request keywords of that request, ``bread`` taking
+``"observed"`` or ``"expected"``.  A ``vcov`` or ``cluster`` given to a fit replaces
+the prepared request whole; ``ssc`` or ``bread`` given alone apply to the prepared
+named method, robust or cluster request.
 
 The robust covariance (contract, Sections 3.1 and 6(e); decisions D60 and D65).  The
 keyword ``ssc`` beside ``vcov="robust"``, beside neither ``vcov`` nor ``cluster`` (the
@@ -253,9 +253,11 @@ class LaterOptions(TypedDict, total=False):
         applies once and whose reference is the convention's; omitted, the
         ``"stata"`` convention of the first milestone.
     bread : str, optional
-        The bread of the covariance.  Beside a named HC method, ``"observed"`` (the
-        default) or ``"expected"``; otherwise ``"observed"`` is accepted and
-        ``"expected"`` arrives at milestone M1.
+        The bread of the covariance, ``"observed"`` (the default) or ``"expected"``.
+        Without fixed effects, either is accepted beside the robust covariance, given
+        or by default, a named HC method and a one-way or multiway cluster request.
+        With fixed effects, ``"expected"`` is accepted on a joint fit and refused on
+        cancelled, mixed and WZ-adjusted fits, which require ``"observed"``.
     """
 
     cancel: str | bool | None
@@ -379,6 +381,19 @@ class PreparedFitOptions(LaterOptions, total=False):
     keep_influence : bool, default True
         Whether the influence contributions are kept after the default covariance
         is formed (``design/04``, Section 1).
+    sample_analysis : {"light", "exact"}, default "light"
+        How the sample of a fit with zero outcomes is screened before the solve.
+        ``"light"``: the sample closure and the light separation screens of
+        Stata's ``ppmlhdfe`` (level count, simplex, ReLU) and a check of two-block
+        fixed-effect bridges, which remove the rows they flag; one certificate on
+        the final result.  ``"exact"``: the exact analyses (separation with its
+        dual proof; at ``tau = 2`` the existence analysis after a solve that does
+        not certify).  The same for every estimator.
+    keep_singletons : bool, default False
+        Whether rows alone in a level of a fixed-effect block are kept.  By
+        default they are removed, with the sample closure, on every route with
+        fixed effects (joint, cancelled, mixed), as Stata's ``keepsingletons``
+        option leaves them out by default.
     """
 
     omega: float
@@ -393,6 +408,8 @@ class PreparedFitOptions(LaterOptions, total=False):
     start: ArrayLike
     on_failure: OnFailure
     keep_influence: bool
+    sample_analysis: Literal["light", "exact"]
+    keep_singletons: bool
 
 
 class FitOptions(PrepareOptions, PreparedFitOptions, total=False):
@@ -433,10 +450,10 @@ FE_ACTIVE_FEATURES: frozenset[str] = frozenset(
 )
 # The per-request keywords of a named HC method without fixed effects (6(e)).
 NAMED_HC_FEATURES: frozenset[str] = frozenset({"ssc", "bread"})
-# The per-request keyword of a cluster request without fixed effects (6(e)).
-CLUSTER_FEATURES: frozenset[str] = frozenset({"ssc"})
-# The per-request keyword of the robust covariance without fixed effects (3.1, 6(e)).
-ROBUST_FEATURES: frozenset[str] = frozenset({"ssc"})
+# The per-request keywords of a cluster request without fixed effects (6(e)).
+CLUSTER_FEATURES: frozenset[str] = frozenset({"ssc", "bread"})
+# The per-request keywords of the robust covariance without fixed effects (3.1, 6(e)).
+ROBUST_FEATURES: frozenset[str] = frozenset({"ssc", "bread"})
 # The keys of a cluster mapping of ``vcov`` (6(d)); ``"ssc"`` is not one (6(e)).
 CLUSTER_KEYS: tuple[str, ...] = ("cluster", "multiway", "psd")
 VALID_VCOV = (
@@ -571,12 +588,12 @@ def collect(
         with it, and not later features.
     clustered : bool, default False
         Whether the call requests a cluster covariance (:func:`requests_cluster`):
-        its ``ssc`` is then the keyword of that request, validated with it, and not
-        a later feature; its ``bread`` stays one.
+        its ``ssc`` and ``bread`` are then the keywords of that request, validated
+        with it, and not later features.
     robust : bool, default False
         Whether the call requests the robust covariance (:func:`requests_robust`):
-        its ``ssc`` is then the keyword of that request, validated with it, and not
-        a later feature; its ``bread`` stays one.
+        its ``ssc`` and ``bread`` are then the keywords of that request, validated
+        with it, and not later features.
 
     Returns
     -------
@@ -884,19 +901,15 @@ def ordinary_inference(
     -------
     Inference
         The request of the ``vcov`` and ``cluster`` given, else ``default``, else the
-        robust covariance; a named HC method takes the call's explicit ``ssc`` and
-        ``bread`` over those of the request it keeps, and a cluster or robust request
-        the call's explicit ``ssc`` (:func:`cluster_convention`,
-        :func:`robust_convention`).  For the ``bread`` of a robust or cluster
-        request, the collector accepted the inactive value only, which requests
-        nothing.
+        robust covariance; a named HC, cluster or robust request takes the call's
+        explicit ``ssc`` and ``bread`` over those of the request it keeps
+        (:func:`cluster_convention`, :func:`robust_convention`).
 
     Raises
     ------
     SpecificationError
-        The refusals of :func:`resolve_inference`; an explicit ``ssc`` or ``bread`` of
-        a named method, or an explicit ``ssc`` of a cluster or robust request, outside
-        its domain, ``None`` included (``specification.invalid_value``).
+        The refusals of :func:`resolve_inference`; an explicit ``ssc`` or ``bread``
+        outside its domain, ``None`` included (``specification.invalid_value``).
     """
     if options.get("vcov") is not None or options.get("cluster") is not None:
         found = resolve_inference(options.get("vcov"), options.get("cluster"))
@@ -912,40 +925,46 @@ def ordinary_inference(
 
 
 def cluster_convention(found: Inference, options: Mapping[str, object]) -> Inference:
-    """A cluster request with the explicit ``ssc`` of its call (contract, 6(e)).
+    """A cluster request with the explicit ``ssc`` and ``bread`` of its call.
 
-    The call's ``ssc``, beside its cluster request or alone at a fit of a prepared
-    one, replaces the convention of the request it keeps, validated by its domain
+    The call's ``ssc`` and ``bread``, beside its cluster request or alone at a fit of
+    a prepared one, replace those of the request it keeps, validated by their domains
     (``specification.invalid_value``, ``None`` included) and recorded with the typed
-    request; omitted, the request keeps its own.  An explicit ``"stata"`` is
-    recorded as explicit too (D65 6(e)), even though its factor is unchanged.
+    request; omitted, the request keeps its own.  An explicit ``"stata"`` convention
+    is recorded as explicit too (D65 6(e)), while ``bread="observed"`` without an
+    explicit ``ssc`` on a single cluster keeps the record of the first milestone.
     """
-    if "ssc" not in options:
+    if "ssc" not in options and "bread" not in options:
         return found
-    value = options["ssc"]
+    ssc = explicit_ssc(options["ssc"]) if "ssc" in options else found.ssc
+    bread = explicit_bread(options["bread"]) if "bread" in options else found.bread
     clusters = found.clusters
     if clusters is None:
+        if not given(ssc) and bread == "observed":
+            return found
         if found.cluster is None:
             raise ValueError("a cluster request names its dimensions")
         clusters = ClusterRequest((found.cluster,))
-    return Inference(covariance="cluster", clusters=clusters, ssc=explicit_ssc(value))
+    return Inference(covariance="cluster", clusters=clusters, ssc=ssc, bread=bread)
 
 
 def robust_convention(found: Inference, options: Mapping[str, object]) -> Inference:
-    """The robust request with the explicit ``ssc`` of its call (contract, 3.1, 6(e)).
+    """The robust request with the explicit ``ssc`` and ``bread`` of its call.
 
-    The call's ``ssc``, beside the robust request or alone at a fit of a prepared one,
-    replaces the convention of the request it keeps, validated by its domain
-    (``specification.invalid_value``, ``None`` included) and recorded with the request;
-    omitted, the request keeps its own, none for the robust default of the first
-    milestone.  An explicit ``"stata"`` is recorded as explicit too (D65 6(e)), even
-    though its factor is unchanged.
+    The call's ``ssc`` and ``bread``, beside the robust request or alone at a fit of
+    a prepared one, replace those of the request it keeps, validated by their domains
+    (``specification.invalid_value``, ``None`` included) and recorded with the
+    request; omitted, the request keeps its own.  An explicit ``"stata"`` is recorded
+    as explicit too (D65 6(e)), while ``bread="observed"`` without an explicit ``ssc``
+    keeps the default record of the first milestone.
     """
     if found.covariance != "robust":
         raise ValueError("the request is not the robust covariance")
-    if "ssc" not in options:
+    if "ssc" not in options and "bread" not in options:
         return found
-    return Inference(covariance="robust", ssc=explicit_ssc(options["ssc"]))
+    ssc = explicit_ssc(options["ssc"]) if "ssc" in options else found.ssc
+    bread = explicit_bread(options["bread"]) if "bread" in options else found.bread
+    return Inference(covariance="robust", ssc=ssc, bread=bread)
 
 
 # --------------------------------------------------------------------- the solver
@@ -1195,6 +1214,17 @@ class Specification:
     root_options: RootOptions | None = None
     explicit_cancel: bool = False
     explicit_bias_correction: bool = False
+    # R60, R61, R68: the sample analysis of the routes without fixed effects.
+    sample_analysis: str = "light"
+
+
+def _ordinary_analysis(value: object) -> str:
+    """The ``sample_analysis`` of a fit without fixed effects (R68)."""
+    if value not in ("light", "exact"):
+        raise _invalid(
+            "sample_analysis", value, messages.format_keys(("light", "exact"))
+        )
+    return str(value)
 
 
 def _root_solver_options(
@@ -1358,6 +1388,7 @@ def specification_of(
             if positive_only is None
             else resolve_flag(positive_only, "positive_only"),
             root_options=root_options,
+            sample_analysis=_ordinary_analysis(options.get("sample_analysis", "light")),
         )
     omega = resolve_omega(options.get("omega", DEFAULT_OMEGA))
     prep_vcov, prep_ssc, prep_bread, prep_explicit, prep_cancel = (
@@ -1424,6 +1455,10 @@ def specification_of(
         tol,
         cancel=cancel,
         selected_root=cancel is None and omega != 0 and outside_convex(variance),
+        sample_analysis=options.get("sample_analysis", "light"),
+        keep_singletons=resolve_flag(
+            options.get("keep_singletons", False), "keep_singletons"
+        ),
     )
     return Specification(
         estimator=estimator,

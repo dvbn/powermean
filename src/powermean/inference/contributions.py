@@ -53,18 +53,20 @@ are owned and read-only.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from numpy.typing import ArrayLike
 
-from powermean.inference.influence import moment_influence_map
+from powermean.inference.dense_action import needs_orthogonal_action, orthogonal_rows
+from powermean.inference.influence import influence_values, moment_influence_map
 from powermean.inference.numeric import finite_array
 from powermean.model.rows import _immutable
-from powermean.model.variance import FloatArray
+from powermean.model.variance import FloatArray, _finite_result
 from powermean.solve.linear import LinearCandidate
 from powermean.systems.joint import (
     JointEvaluation,
+    JointSystem,
     SamplingUnits,
     _weighted_contributions,
     _weighted_product,
@@ -116,6 +118,7 @@ class Influence:
     units: SamplingUnits
     frequency: bool
     count: int
+    _direct_rows: FloatArray | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         """Check that the arrays are aligned with the coefficients and the units."""
@@ -126,9 +129,48 @@ class Influence:
             and self.influence_map.shape == (size, size)
             and self.contributions.shape == (rows, size)
             and self.weights.shape == (rows,)
+            and (self._direct_rows is None or self._direct_rows.shape == (rows, size))
         )
         if not aligned:
             raise ValueError("the arrays of an influence record are not aligned")
+
+    def row_values(self, *, scale_replicas: bool = False) -> FloatArray:
+        """Coefficient influences, with one square-root count for a robust meat."""
+        direct = self._direct_rows
+        rows = self.contributions if direct is None else direct
+        if scale_replicas:
+            rows = _replicated_rows(rows, self.weights)
+        return influence_values(rows, self.influence_map) if direct is None else rows
+
+    def covariance_rows(self) -> FloatArray:
+        """The influence rows for an ordinary covariance with its score map.
+
+        As :meth:`row_values` where the rows are representable.  A mapped row
+        beyond the doubles in working units is passed on as non-finite, never
+        rounded: the ordinary estimators then contract the original scores and
+        map exactly (``score_map``), whose reported covariance may be finite.
+        """
+        if self._direct_rows is not None:
+            return self._direct_rows
+        return mapped_rows(self.contributions, self.influence_map)
+
+
+def mapped_rows(contributions: FloatArray, influence_map: FloatArray) -> FloatArray:
+    """``s_i A'`` without the finiteness check of ``influence_values``.
+
+    The same product, bit for bit, where it is representable; an overflow is
+    kept as a non-finite entry for an exact replay from ``(s, A)``.
+    """
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        rows: FloatArray = contributions @ influence_map.T
+    return _immutable(rows)
+
+
+def _replicated_rows(contributions: FloatArray, weights: FloatArray) -> FloatArray:
+    """``s_i / sqrt(f_i)`` for the meat of replicated observations."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        rows: FloatArray = contributions / np.sqrt(weights)[:, None]
+    return _finite_result(rows, "contribution matrix")
 
 
 def statistical_count(weights: FloatArray, *, frequency: bool) -> int:
@@ -172,7 +214,67 @@ def _check_frequency(frequency: object) -> None:
         raise TypeError("frequency must be a bool")
 
 
-def joint_influence(evaluation: JointEvaluation, *, frequency: bool) -> Influence:
+def _verify_system_rows(
+    evaluation: JointEvaluation, system: JointSystem, *, expected: bool
+) -> None:
+    """Bind ``evaluation`` to ``system``'s active rows and requested bread."""
+    target = evaluation.information if expected else evaluation.bread
+    curvature = evaluation.expected_curvature if expected else evaluation.curvature
+    label = "expected information" if expected else "observed bread"
+    if (
+        not np.array_equal(system.active_weights, evaluation.weights)
+        or system.units.nobs != evaluation.units.nobs
+        or not np.array_equal(system.units.identifiers, evaluation.units.identifiers)
+        or not np.array_equal(
+            evaluation.contributions,
+            _weighted_contributions(
+                system.active_design, evaluation.weights, evaluation.residual
+            ),
+        )
+        or not np.array_equal(
+            target,
+            _weighted_product(
+                system.active_design, evaluation.weights, curvature, label
+            ),
+        )
+    ):
+        raise ValueError("the influence evaluation is not on the system's rows")
+
+
+def _joint_influence_record(
+    evaluation: JointEvaluation,
+    *,
+    frequency: bool,
+    expected: bool,
+    system: JointSystem | None = None,
+) -> Influence:
+    """Build an ``Influence`` record under observed or expected bread."""
+    if type(evaluation) is not JointEvaluation:
+        raise TypeError("evaluation must be a JointEvaluation")
+    _check_frequency(frequency)
+    count = statistical_count(evaluation.weights, frequency=frequency)
+    jacobian = evaluation.expected_jacobian if expected else evaluation.jacobian
+    mapping = moment_influence_map(jacobian)
+    direct = None
+    if system is not None and needs_orthogonal_action(jacobian, mapping):
+        _verify_system_rows(evaluation, system, expected=expected)
+        direct = orthogonal_rows(system.active_design, evaluation, expected=expected)
+    return Influence(
+        gamma=evaluation.gamma,
+        jacobian=jacobian,
+        influence_map=mapping,
+        contributions=evaluation.contributions,
+        weights=evaluation.weights,
+        units=evaluation.units,
+        frequency=frequency,
+        count=count,
+        _direct_rows=None if direct is None else _immutable(direct),
+    )
+
+
+def joint_influence(
+    evaluation: JointEvaluation, *, frequency: bool, system: JointSystem | None = None
+) -> Influence:
     """The influence record of an evaluation of the joint system without effects.
 
     Parameters
@@ -181,6 +283,9 @@ def joint_influence(evaluation: JointEvaluation, *, frequency: bool) -> Influenc
         The evaluation at the candidate, as the certificate formed it afresh.
     frequency : bool
         Whether the weights of the system are frequency weights.
+    system : JointSystem, optional
+        The fit's owner of the active design and weights. A continuation
+        evaluation uses the same rows with its own working curvature.
 
     Returns
     -------
@@ -197,20 +302,34 @@ def joint_influence(evaluation: JointEvaluation, *, frequency: bool) -> Influenc
     numpy.linalg.LinAlgError
         ``C`` is not of full rank.
     """
-    if type(evaluation) is not JointEvaluation:
-        raise TypeError("evaluation must be a JointEvaluation")
-    _check_frequency(frequency)
-    count = statistical_count(evaluation.weights, frequency=frequency)
-    jacobian = evaluation.jacobian
-    return Influence(
-        gamma=evaluation.gamma,
-        jacobian=jacobian,
-        influence_map=moment_influence_map(jacobian),
-        contributions=evaluation.contributions,
-        weights=evaluation.weights,
-        units=evaluation.units,
-        frequency=frequency,
-        count=count,
+    return _joint_influence_record(
+        evaluation, frequency=frequency, expected=False, system=system
+    )
+
+
+def expected_joint_influence(
+    evaluation: JointEvaluation, *, frequency: bool, system: JointSystem | None = None
+) -> Influence:
+    """The expected-bread influence record of an evaluation of the joint system.
+
+    Parameters
+    ----------
+    evaluation : JointEvaluation
+        The evaluation at the candidate, as the certificate formed it afresh.
+    frequency : bool
+        Whether the weights of the system are frequency weights.
+    system : JointSystem, optional
+        The fit's owner of the active design and weights, used when an
+        ill-conditioned weighted design requires orthogonal QR action.
+
+    Returns
+    -------
+    Influence
+        ``-H`` from the expected information ``X' diag(a w) X``, its inverse map,
+        the contributions ``a_i r_i x_i``, the raw weights, the units and ``N``.
+    """
+    return _joint_influence_record(
+        evaluation, frequency=frequency, expected=True, system=system
     )
 
 

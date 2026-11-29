@@ -125,6 +125,7 @@ _REDUCED_PRIVATE_ABSORB = _absorb_slopes
 # The names of this module and of the indications that correction A moved from it to
 # solve/profiled_indications.py: their import routes from here are kept.
 __all__ = [
+    "DIVERGENCE_SWEEPS",
     "INDEX_MARGIN",
     "LOG_MEAN_TOLERANCE",
     "REFUSED",
@@ -153,6 +154,7 @@ TIGHTENING = 10.0
 
 ProfileRole = Literal["initial", "trial", "final"]
 AbsorptionRole = Literal["direction", "final"]
+FinalWorkPurpose = Literal["result", "root_initializer"]
 REFUSED = "refused"
 
 
@@ -182,6 +184,44 @@ def next_tolerance(
 
 
 # ----------------------------------------------------------------------- the work
+
+
+# Owner's rulings R1 and R63: the sweeps of a trial profile from a diverging point
+# (ZC, not converged); 5% of the default profile budget of 20,000.  The opening of a
+# retry or of a light resume runs in chunks of this size, continued warm (bitwise the
+# single call), and stops early only by :func:`opening_contracts`.
+DIVERGENCE_SWEEPS = 1000
+# The opening continues while the sweeps its contraction projects to the tolerance are
+# at most this multiple of the sweeps the caller's budget has left (PRESOLVE-2C, D4).
+OPENING_MARGIN = 2.0
+# The fall of the zero rows' least index between accepted points that marks a collapse.
+DIVERGENCE_DROP = 1.0
+
+
+def opening_contracts(
+    before: float | None,
+    now: float | None,
+    tolerance: float,
+    chunk: int,
+    remaining: int,
+) -> bool:
+    """Whether an opening that ran out of a chunk should continue (D4, R1, R63).
+
+    ``before`` and ``now`` are the largest level-equation errors after the previous
+    chunk and this one, ``chunk`` the sweeps of this chunk and ``remaining`` what the
+    caller's ``profile_max_sweeps`` has left.  The opening continues when the errors
+    contract geometrically fast enough that, at the rate of the last chunk, the
+    tolerance is reached within :data:`OPENING_MARGIN` times ``remaining``.  It stops
+    when the errors stall or grow (no profile exists at these slopes: the effects
+    drift with the sweeps) or contract too slowly for the budget.  Without a
+    completed check on either side it continues: the caller's budget bounds it.
+    """
+    if before is None or now is None or not tolerance > 0 or now <= tolerance:
+        return True
+    if not now < before:
+        return False
+    needed = chunk * math.log(tolerance / now) / math.log(now / before)
+    return needed <= OPENING_MARGIN * remaining
 
 
 @dataclass(frozen=True)
@@ -351,6 +391,17 @@ class ProfiledEvaluator:
             None
         )
         self.certify_opening = False
+        # Owner's ruling R39: the deferred existence analysis of the sample, if any.
+        # Owner's rulings R1 and R63 (phase 2b): the ZC indication of the last accepted
+        # point that is not converged, which bounds a trial profile's sweeps.
+        self.diverging: ZeroRowAlarm | None = None
+        # R63: the opening of a retry from a point whose zero rows collapse is
+        # bounded as a trial from such a point is.
+        self.bound_opening = False
+        self.existence: (
+            Callable[[Literal["accepted", "retry", "alarm", "light_alarm"]], bool]
+            | None
+        ) = None
         self.slope_seed: AbsorptionState | None = None
         self.slope_pending: tuple[Bundle | None, AbsorptionState] | None = None
         self.slope_cold_origin: Bundle | None = None
@@ -365,9 +416,52 @@ class ProfiledEvaluator:
         A call refused before the routine counted anything is logged as refused and
         its ``FloatingPointError`` raised again.
         """
+        point = self._logged(theta, role, state, self._sweeps(role))
+        sweeps = point.result.max_sweeps
+        if role == "initial" and self.bound_opening:
+            point, sweeps = self._continued(theta, point)
+        self._bounded(role, point.result.status, sweeps)
+        return point
+
+    def _continued(
+        self, theta: FloatArray, point: PointProfile
+    ) -> tuple[PointProfile, int]:
+        """A bounded opening that ran out, continued warm chunk by chunk (D4).
+
+        Each chunk is one logged profile of at most :data:`DIVERGENCE_SWEEPS` sweeps
+        from the state the previous one returned, which is bitwise the single call
+        of the caller's budget.  The continuation ends when a chunk converges or
+        refuses, when the caller's ``profile_max_sweeps`` is spent (the sweeps then
+        equal it, and the budget stop is the caller's, as without the bound), or
+        when :func:`opening_contracts` says the errors will not reach the tolerance
+        within the budget (the sweeps spent are returned, below the budget).
+        """
+        limit = self.controls.profile_max_sweeps
+        chunk = point.result.max_sweeps
+        used, before = chunk, None
+        while point.result.status == BUDGET and used < limit:
+            now = point.result.maximum
+            if before is not None and not opening_contracts(
+                before, now, self.controls.profile_tol, chunk, limit - used
+            ):
+                return point, used
+            before = now
+            chunk = min(chunk, limit - used)
+            point = self._logged(theta, "initial", point.state, chunk)
+            used += chunk
+        return point, used
+
+    def _logged(
+        self,
+        theta: FloatArray,
+        role: ProfileRole,
+        state: ProfileState | None,
+        sweeps: int,
+    ) -> PointProfile:
+        """One logged profile call at ``theta`` from ``state``, at most ``sweeps``."""
         controls = self.controls
         found = (self.attempt, self.steps, role)
-        limits = (controls.profile_tol, controls.profile_max_sweeps)
+        limits = (controls.profile_tol, sweeps)
         try:
             point = profile_point(
                 self.problem,
@@ -394,6 +488,75 @@ class ProfiledEvaluator:
         )
         self.log.profiles.append(call)
         return point
+
+    def _diverging(self, accepted: Bundle, converged: bool) -> ZeroRowAlarm | None:
+        """ZC at a non-converged accepted point whose zero rows are collapsing (R63).
+
+        The zero rows' least index must have fallen by more than
+        :data:`DIVERGENCE_DROP` (log units of the fitted mean) since the previous
+        accepted point: a low but stable index (a negative offset on the zero rows,
+        the advisory reviewer's reproducer) is not a collapse.
+        """
+        if converged or self.strict_stop is not None or self.previous is None:
+            return None
+        zero = zero_row_alarm(self.problem.z, accepted.point.index, self.positions)
+        if zero is None:
+            return None
+        rows = self.problem.z == 0
+        before = float(np.min(self.previous.index[rows]))
+        now = float(np.min(accepted.point.index[rows]))
+        return zero if now < before - DIVERGENCE_DROP else None
+
+    def _sweeps(self, role: str) -> int:
+        """The sweeps of a profile: the caller's, or the divergence bound (R63).
+
+        A trial profile from an accepted point that is not converged and whose zero
+        rows collapse (ZC, :attr:`diverging`) gets at most :data:`DIVERGENCE_SWEEPS`
+        sweeps; every other profile the caller's ``profile_max_sweeps``.
+        """
+        limit = self.controls.profile_max_sweeps
+        if self._bound(role):
+            return min(limit, DIVERGENCE_SWEEPS)
+        return limit
+
+    def _bound(self, role: str) -> bool:
+        """Whether a profile of ``role`` runs under the divergence bound (R63)."""
+        if role == "initial" and self.bound_opening:
+            return True
+        return role == "trial" and self.diverging is not None
+
+    def _bounded(self, role: str, status: str, sweeps: int) -> None:
+        """The divergence stop: a bounded profile that ran out ends the attempt.
+
+        A trial from a point whose zero rows collapse that ran out of its
+        :data:`DIVERGENCE_SWEEPS`, or an opening whose continuation
+        :func:`opening_contracts` ended before the caller's budget.  Recorded as an
+        alarm at the point (ZC, not converged) when the zero rows collapse, and in
+        the message of the attempt; never on an unbounded profile, and never when
+        the caller's budget itself is spent (that stop is the caller's).
+        """
+        zero = self.diverging
+        if (
+            not self._bound(role)
+            or status != BUDGET
+            or sweeps >= self.controls.profile_max_sweeps
+        ):
+            return
+        what = (
+            f"exceeded {sweeps} sweeps"
+            if role == "trial"
+            else f"does not contract to its tolerance within the budget ({sweeps} "
+            "sweeps spent)"
+        )
+        if zero is None:
+            # The opening of a retry or of a light resume, without an indication.
+            raise InnerLimitError(f"profile: the opening of the retry {what}")
+        where: Where = "accepted" if role == "trial" else "initial"
+        self.alarm = Alarm(where, self.attempt, self.steps, False, zero, None)
+        raise IndicationError(
+            f"existence indication ZC at the {where} point: a {role} profile "
+            f"{what} while the zero rows collapse"
+        )
 
     def _completed(self, theta: FloatArray, role: ProfileRole) -> PointProfile:
         """A converged profile from the warm state, or the attempt's failure.
@@ -643,6 +806,8 @@ class ProfiledEvaluator:
                 (accepted.loss, accepted.index),
             )
         _stop(self._alarm("accepted", accepted.point, chord=chord, converged=converged))
+        _stop(self._deferred(accepted.point, converged))
+        self.diverging = self._diverging(accepted, converged)
         score = float(np.max(np.abs(gradient)))
         self.tolerance = next_tolerance(
             self.tolerance,
@@ -674,6 +839,26 @@ class ProfiledEvaluator:
         self.alarm = Alarm(where, self.attempt, self.steps, converged, zero, chord)
         return self.alarm
 
+    def _deferred(
+        self, point: PointProfile | ConditionalPoint, converged: bool
+    ) -> Alarm | None:
+        """ZC at an accepted point that is not converged, on a deferred sample (R39).
+
+        The solver's own indication (fitted means of zero rows collapsing) read
+        before convergence calls the sample's deferred existence analysis once
+        (:attr:`existence`); only when the analysis does not establish the estimate
+        does the attempt stop here, as an alarm.  Otherwise nothing changes: the
+        indication is not an alarm, the iteration continues as before.
+        """
+        existence = self.existence
+        if existence is None or converged or self.strict_stop is not None:
+            return None
+        zero = zero_row_alarm(self.problem.z, point.index, self.positions)
+        if zero is None or existence("accepted"):
+            return None
+        self.alarm = Alarm("accepted", self.attempt, self.steps, converged, zero, None)
+        return self.alarm
+
 
 def _stop(alarm: Alarm | None) -> None:
     """``IndicationError`` naming the coalesced indications, if there is an alarm."""
@@ -692,11 +877,12 @@ def _stop(alarm: Alarm | None) -> None:
 
 @dataclass(frozen=True, eq=False)
 class FinalWork:
-    """The fresh final work of a native stop, or of a profile without slopes.
+    """The purpose-bound final work of a native stop, or of a profile without slopes.
 
     ``point`` is the fresh final profile; ``equations`` the rows at its index;
-    ``absorbed`` the fresh absorption at ``absorb_tol_final`` (``None`` without a slope
-    column, or when not reached), kept with its work when it completed and its Schur
+    ``absorbed`` the fresh absorption at ``absorb_tol_final`` (``None`` for a root
+    initializer, without a slope column, or when not reached), kept with its work when
+    it completed and its Schur
     matrix then proved not representable; ``alarm`` an indication at the final point;
     ``reason`` is empty when every part completed, else what failed.
     """
@@ -706,10 +892,11 @@ class FinalWork:
     absorbed: Absorbed | None
     alarm: Alarm | None
     reason: str
+    purpose: FinalWorkPurpose = "result"
 
     @property
     def complete(self) -> bool:
-        """Whether the fresh profile, rows and absorption all completed."""
+        """Whether every operation required by this purpose completed."""
         return not self.reason
 
 
@@ -717,6 +904,8 @@ def final_work(
     evaluator: ProfiledEvaluator,
     start: PointProfile | ConditionalPoint,
     loss: float | None,
+    *,
+    purpose: FinalWorkPurpose = "result",
 ) -> FinalWork:
     """Fresh final profile, rows and absorption from the point ``start``.
 
@@ -726,17 +915,23 @@ def final_work(
     accepted ``loss``, GC against ``start``.  A failed part ends the work with its
     reason (operative ``final_failure``), the completed absorption kept when only its
     Schur matrix failed; a cached success is never reused.
+
+    A root initializer keeps the same fresh profile, rows and alarm checks, but
+    does not project slopes or factor their Schur matrix. Its record explicitly
+    names that purpose; it is not complete final work for a reported convex fit.
     """
     point: PointProfile | None = None
     equations: PointEquations | None = None
     absorbed: Absorbed | None = None
     problem, controls = evaluator.problem, evaluator.controls
+    if purpose not in ("result", "root_initializer"):
+        raise ValueError("unknown profiled final-work purpose")
     try:
         point = evaluator._profiled(start.theta, "final", start.state)
         if not point.converged:
-            return FinalWork(point, None, None, None, point.result.reason)
+            return FinalWork(point, None, None, None, point.result.reason, purpose)
         equations = point_equations(problem, point.index)
-        if problem.n_slopes:
+        if problem.n_slopes and purpose == "result":
             observed = evaluator.curvature == "observed"
             weights = equations.curvature if observed else equations.information
             bound = (
@@ -749,9 +944,11 @@ def final_work(
             )
             if not absorbed.result.converged:
                 reason = absorbed.result.reason
-                return FinalWork(point, equations, absorbed, None, reason)
+                return FinalWork(point, equations, absorbed, None, reason, purpose)
             if absorbed.failure:
-                return FinalWork(point, equations, absorbed, None, absorbed.failure)
+                return FinalWork(
+                    point, equations, absorbed, None, absorbed.failure, purpose
+                )
         chord = None
         if evaluator.gpml and loss is not None:
             chord = chord_alarm(
@@ -761,6 +958,6 @@ def final_work(
                 (equations.loss, point.index),
             )
         alarm = evaluator._alarm("final", point, chord=chord, converged=True)
-        return FinalWork(point, equations, absorbed, alarm, "")
+        return FinalWork(point, equations, absorbed, alarm, "", purpose)
     except FloatingPointError as error:
-        return FinalWork(point, equations, absorbed, None, str(error))
+        return FinalWork(point, equations, absorbed, None, str(error), purpose)

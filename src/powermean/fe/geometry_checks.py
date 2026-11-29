@@ -29,10 +29,10 @@ from powermean.data.sample_fe_source import same_bits
 from powermean.fe._cancel_storage import BuilderRecord, IndexArray
 from powermean.fe.admission_incidence import QuotientRank
 from powermean.fe.cancel import center_sorted, to_sorted
-from powermean.fe.geometry import _witness_maps
-from powermean.fe.geometry_design import NumericalGeometry, SelectedProof
+from powermean.fe.geometry_deferred import DeferredGramStorage, DeferredNullStorage
+from powermean.fe.geometry_deferred import selected_null_basis as _selected_null_basis
+from powermean.fe.geometry_design import NumericalGeometry, OperatorProof, SelectedProof
 from powermean.fe.geometry_errors import GeometryAdmissionError
-from powermean.fe.geometry_gram import reserve_geometry
 from powermean.fe.geometry_rank import CLEAR_MARGIN, _original_constants, _spectral_rank
 from powermean.fe.geometry_storage import BoolArray, BoolStorage, _build_record
 from powermean.fe.groups import _positions
@@ -224,7 +224,9 @@ def _quotient_consistent(
     )
 
 
-def _proof_valid(geometry: NumericalGeometry, proof: SelectedProof) -> bool:
+def _proof_valid(
+    geometry: NumericalGeometry, proof: SelectedProof | OperatorProof
+) -> bool:
     """Whether fit-owned :class:`SelectedProof` satisfies separation invariants."""
     scalars = (
         proof.top_high,
@@ -239,6 +241,31 @@ def _proof_valid(geometry: NumericalGeometry, proof: SelectedProof) -> bool:
     if not all(np.isfinite(val) and val >= 0.0 for val in scalars):
         return False
     req_gap = max(geometry.gap_min, CLEAR_MARGIN)
+    if isinstance(proof, OperatorProof):
+        columns = geometry.selected_columns
+        if not (
+            columns is not None
+            and proof.design_identity == id(geometry.design)
+            and proof.columns == tuple(int(c) for c in columns)
+            and proof.controls == (geometry.gram_rtol, geometry.gap_min)
+            and geometry.threshold_kind == "trace_upper_bound"
+            and np.isfinite(proof.top_low)
+            and proof.top_low > 0.0
+            and np.isfinite(proof.retained_top_low)
+            and proof.retained_top_low > 0.0
+            and proof.delta_full <= 0.5 * geometry.gram_rtol * proof.top_low
+            and proof.delta_ret <= 0.5 * geometry.gram_rtol * proof.retained_top_low
+            and min(proof.full_min_low, proof.ret_min_low)
+            >= req_gap * geometry.gram_rtol * proof.top_high
+            # These bounds share one margin in the operator factory. This is a
+            # construction invariant, not an ordering of arbitrary lower bounds.
+            and proof.selected_min_low <= proof.full_min_low <= proof.ret_min_low
+            and (
+                geometry.n_slopes_identified > 0
+                or proof.selected_min_low == proof.full_min_low == proof.ret_min_low
+            )
+        ):
+            return False
     return bool(
         proof.top_high > 0.0
         and proof.full_min_low > 0.0
@@ -253,15 +280,31 @@ def _proof_valid(geometry: NumericalGeometry, proof: SelectedProof) -> bool:
 def _maps_consistent(
     geometry: NumericalGeometry, quotient: QuotientRank, columns: IndexArray
 ) -> bool:
-    """Whether ``geometry``'s stored maps equal those of ``quotient``'s witnesses."""
+    """Verify the null witness and the single source for the other two maps."""
+    if geometry._basis_matrix is not None or geometry._reduction_matrix is not None:
+        return False
+    if isinstance(geometry.selected_proof, OperatorProof):
+        null, gram = geometry._null_basis, geometry._gram
+        return (
+            type(null) is DeferredNullStorage
+            and type(gram) is DeferredGramStorage
+            and null.design is geometry.design
+            and gram.design is geometry.design
+            and null.quotient is quotient
+            and null.n_slopes == geometry.n_slopes_full
+            and null.n_columns == geometry.n_columns_full
+            and null.columns is geometry._selected_columns
+            and null.work is gram.work
+            and null.max_bytes == gram.max_bytes == geometry.max_bytes
+            and np.array_equal(null.columns.view(), columns)
+        )
     try:
-        maps = _witness_maps(
+        expected = _selected_null_basis(
             geometry.n_slopes_full, quotient, columns, geometry.n_columns_full
         )
     except OverflowError:
         return False
-    stored = (geometry.basis_matrix, geometry.reduction_matrix, geometry.null_basis)
-    return all(same_bits(a, b) for a, b in zip(maps, stored, strict=True))
+    return same_bits(expected, geometry.null_basis)
 
 
 def _selected_checks(geometry: NumericalGeometry) -> tuple[float, float]:
@@ -272,13 +315,13 @@ def _selected_checks(geometry: NumericalGeometry) -> tuple[float, float]:
     if (
         held is None
         or columns is None
-        or type(proof) is not SelectedProof
+        or not isinstance(proof, (SelectedProof, OperatorProof))
         or not _quotient_consistent(geometry, held[0], columns)
         or not _proof_valid(geometry, proof)
     ):
         raise GeometryAdmissionError("fresh_rank", "Gram candidate rank disagrees")
-    fresh = geometry.gram[np.ix_(columns, columns)]
-    if not same_bits(fresh, geometry.identified_gram):
+    # The identified Gram is a principal submatrix of the same immutable Gram.
+    if geometry._identified_gram is not None:
         raise GeometryAdmissionError("fresh_rank", "Gram candidate rank disagrees")
     if not _maps_consistent(geometry, held[0], columns):
         raise GeometryAdmissionError(
@@ -318,7 +361,7 @@ def check_geometry(
     """
     if type(geometry) is not NumericalGeometry:
         raise TypeError("geometry must come from numerical_geometry")
-    reserve_geometry(geometry.design, max_bytes)
+    geometry.reserve(max_bytes)
     if type(inputs) is not GeometryInputs:
         raise TypeError("inputs must be a GeometryInputs request")
     selected = geometry.selected_columns is not None

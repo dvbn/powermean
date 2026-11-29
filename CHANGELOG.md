@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+- Fixed-effect Newton fits use absorption in the joint and mixed solve.
+  For powers outside `[1, 2]`, the joint solver can initialize along a path
+  from a Poisson or Gamma fit.
+- Fits with zero outcomes use light separation screens by default. Set
+  `sample_analysis="exact"` to request the exact analysis. Joint, cancelled
+  and mixed fixed-effect fits drop singleton rows by default. Set
+  `keep_singletons=True` to retain them at that step.
+- Ordinary and joint fixed-effect fits accept expected bread for robust,
+  named HC and cluster covariance requests within their supported domains.
+
+- The default covariance of cancelled and mixed fits is unchanged: the cluster
+  on the cancelled block, the form BBP's Proposition 7 establishes. The
+  summary notes it.
+- `vcov="robust"` on a cancelled or mixed fit changed meaning: it is now the
+  observation-level covariance of a joint fit, with the joint fit's `N` and
+  small-sample factor, where it was the cluster sandwich over the cancelled
+  groups. At `tau=1` it equals the joint robust covariance.
+- New `CoverageWarning` `coverage.robust_short_groups`: a robust or `"HC0"`
+  request on a cancelled or mixed fit whose typical group has fewer than 30
+  rows, where the row form understates the variance.
+- New `CoverageWarning` `coverage.few_cancelled_groups`: a certified
+  cancelled fit whose cancelled block has fewer than 30 groups and more than
+  100 rows per group on average.
+
 ## 0.1.1
 
 - Predict fitted power means and response residuals for cancelled and two-way

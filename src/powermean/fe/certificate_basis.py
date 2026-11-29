@@ -78,9 +78,12 @@ from __future__ import annotations
 import heapq
 import importlib
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from fractions import Fraction
+from operator import index
 from types import CodeType, FunctionType, ModuleType
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, cast, overload
 from weakref import ReferenceType, ref
@@ -188,13 +191,18 @@ type _WitnessAudit = tuple[
 
 
 NATIVE_ECHELON_MODULE_NAME = "powermean._native.basis._echelon_cpp"
+# The interface :func:`_native_tails` calls, as the module reports it in
+# ``backend_info()["abi"]`` (``kAdapterAbi`` in ``echelon.cpp``).
+NATIVE_ECHELON_ABI = 1
 
 
 def _resolve_native_echelon() -> ModuleType:
     """Resolve only an explicitly requested compiled backend.
 
-    Absence, broken imports and missing entry points are errors. Only an actual
-    representation/work decline or optional allocation failure runs Python.
+    Absence, broken imports, missing entry points and a module built for another
+    interface (``backend_info()["abi"]`` other than :data:`NATIVE_ECHELON_ABI`, as an
+    extension built from older sources) are errors. Only an actual representation
+    decline or optional allocation failure runs Python.
     """
     module = importlib.import_module(NATIVE_ECHELON_MODULE_NAME)
     if type(module) is not ModuleType:
@@ -202,7 +210,35 @@ def _resolve_native_echelon() -> ModuleType:
     for name in ("attempt_from_mapped", "audit_from_mapped", "backend_info"):
         if not callable(vars(module).get(name)):
             raise ImportError(f"the exact basis backend lacks {name}")
+    try:
+        info = vars(module)["backend_info"]()
+        abi = info.get("abi") if type(info) is dict else None
+    except Exception as error:
+        raise ImportError(
+            "the exact basis backend cannot report its interface"
+        ) from error
+    if type(abi) is not int or abi != NATIVE_ECHELON_ABI:
+        raise ImportError(
+            f"the exact basis backend {getattr(module, '__file__', module.__name__)} "
+            f"is incompatible with this powermean: interface {abi!r}, expected "
+            f"{NATIVE_ECHELON_ABI}; rebuild it from the same sources "
+            "(POWERMEAN_BUILD_BASIS=ON) or use basis_backend='python'"
+        )
     return module
+
+
+def _installed_native_echelon() -> ModuleType | None:
+    """The compiled kernel of the default ``basis_backend="auto"``, when installed.
+
+    An absent, unusable or incompatible build (one that reports another interface
+    than :data:`NATIVE_ECHELON_ABI`) runs the Python kernel, as the Gamma selector of
+    the same module does (``solve.support_gamma_native.selector``); only an explicit
+    ``"cpp"`` makes it an error.
+    """
+    try:
+        return _resolve_native_echelon()
+    except ImportError:
+        return None
 
 
 @dataclass(frozen=True, eq=False)
@@ -340,7 +376,7 @@ def _first_rows(grouping: Grouping) -> IndexArray:
 
 def _row_columns(row: IndexArray, columns: tuple[IndexArray, ...]) -> list[int]:
     """The columns of one code row: each block's column of its level, if any."""
-    found = [int(column[code]) for column, code in zip(columns, row, strict=True)]
+    found = [index(column[code]) for column, code in zip(columns, row, strict=True)]
     return [c for c in found if c >= 0]
 
 
@@ -2202,8 +2238,93 @@ Echelon = tuple[tuple[tuple[int, int], ...], ...]
 Replay = tuple[IndexArray, dict[int, Reduced], Echelon]
 
 
+# The producer's own audited rows (:func:`producer_replay`): per exact input of the
+# row kernel (its count and the bytes of each mapped array), its replay.
+type _ReplayKey = tuple[int, tuple[tuple[str, tuple[int, ...], bytes], ...]]
+_REPLAYS: ContextVar[dict[_ReplayKey, Replay] | None] = ContextVar(
+    "powermean_producer_replays", default=None
+)
+
+
+@contextmanager
+def producer_replay() -> Iterator[None]:
+    """Let the audit of a basis made here take the producer's own pass of the rows.
+
+    Inside this scope the Python route of the fit producer
+    (:func:`_operational_echelon`) runs the row kernel :func:`_operational_rows`
+    with ``audit=True``, which leaves its exact reductions, work and stopping rule
+    unchanged and also freezes the primitive rows, and it keeps that result under
+    the exact input of the audit's own pass (:func:`_keep_replay`: every row, which
+    is the producer's input unless code rows repeat).  The first audit replay
+    (:func:`_audit_echelon`) of that input (the same count and, byte for byte, the
+    same mapped arrays) then takes that result instead of running the kernel; the
+    audit still compares it with the stored heads and tails, and the held values
+    are still admitted only by :func:`_valid`.  Each kept result is used once.
+    Outside this scope, or for any other input, nothing changes.  The scope belongs
+    to the calling context (thread or task).
+    """
+    token = _REPLAYS.set({})
+    try:
+        yield
+    finally:
+        _REPLAYS.reset(token)
+
+
+def _replay_key(mapped: tuple[IndexArray, ...], count: int) -> _ReplayKey:
+    """The exact input of the row kernel, as values."""
+    return count, tuple((a.dtype.str, a.shape, a.tobytes()) for a in mapped)
+
+
+def _keep_replay(
+    replays: dict[_ReplayKey, Replay],
+    grouping: Grouping,
+    columns: tuple[IndexArray, ...],
+    first: IndexArray,
+    mapped: tuple[IndexArray, ...],
+    found: Replay,
+) -> None:
+    """Keep the producer's pass of the distinct rows ``first`` under the audit's input.
+
+    The audit (:func:`_audit_operational`) runs the kernel on every row of the
+    grouping, in row order.  A repeated code row adds no pivot there and changes
+    no row (it is in the span of its first occurrence), so that pass gives the same
+    tails and echelon, and its first row of each head is the original row
+    ``first[first_of]``.  Without repeated rows ``first`` is every row and the two
+    inputs are the same arrays.  Keeping is optional: an allocation failure keeps
+    nothing, and the audit then runs its own pass.
+    """
+    first_of, tails, echelon = found
+    count = columns[0].size
+    try:
+        if first.size == grouping.n_rows and np.array_equal(
+            first, np.arange(first.size, dtype=np.intp)
+        ):
+            replays[_replay_key(mapped, count)] = (first_of.copy(), tails, echelon)
+            return
+        every = tuple(
+            column[block.codes]
+            for column, block in zip(columns, grouping.blocks, strict=True)
+        )
+        replays[_replay_key(every, count)] = (first[first_of], tails, echelon)
+    except MemoryError:
+        return
+
+
 def _audit_echelon(mapped: tuple[IndexArray, ...], count: int) -> Replay | None:
-    """Use the same Python row kernel, freezing primitive rows only on demand."""
+    """Use the same Python row kernel, freezing primitive rows only on demand.
+
+    Within :func:`producer_replay`, the producer's own pass of this exact input.
+    The lookup is optional: an allocation failure while forming its key runs the
+    kernel here, as outside the scope.
+    """
+    replays = _REPLAYS.get()
+    if replays is not None and replays:
+        try:
+            kept = replays.pop(_replay_key(mapped, count), None)
+        except MemoryError:
+            kept = None
+        if kept is not None:
+            return kept
     found = _operational_rows(mapped, count, None, audit=True)
     if found is None or found is False:
         return None
@@ -2542,7 +2663,13 @@ def _operational_rows(
     order, as the array scalars of the rows. ``first_of`` is kept in a list beside
     the array and written back however the loop ends, so that the array holds what
     the row-by-row assignments would have left.
+
+    Without a ``budget`` the same loop keeps each later row reduced only when it is
+    read (:func:`_deferred_rows`): the same results, whatever the order of the
+    blocks.  With a budget the work count, and so the decline, are this loop's.
     """
+    if budget is None:
+        return _deferred_rows(mapped, count, audit=audit, _first=_first)
     first_of = np.full(count, -1, dtype=np.intp) if _first is None else _first
     tails: dict[int, Reduced] = {}
     holders: dict[int, set[int]] = {}
@@ -2600,26 +2727,190 @@ def _operational_rows(
     return first_of, tails, work, echelon
 
 
+def _current_tail(
+    pivot: int,
+    tails: dict[int, Reduced],
+    stamps: dict[int, int],
+    born: dict[int, int],
+) -> int:
+    """Bring the row of the later pivot ``pivot`` up to date; the entry updates.
+
+    A row is exact as of its stamp, the number of later pivots born when it was
+    last brought up to date: it is zero at every one of those pivots.  Every pivot
+    it holds was born since; each is eliminated with that pivot's own row, itself
+    first brought up to date (a held pivot was born after the row's own pivot, so
+    the walk ends).  The row is then the unique row of the current span with a one
+    at ``pivot`` (left implicit) and a zero at every other later pivot: the row
+    :func:`_new_tail` keeps up to date eagerly.
+    """
+    now = len(born)
+    work = 0
+    stack = [pivot]
+    while stack:
+        x = stack[-1]
+        row = tails[x]
+        since = stamps[x]
+        if since == now or not row:
+            stamps[x] = now
+            stack.pop()
+            continue
+        hits = [h for h in row if born.get(h, -1) >= since]
+        stale = [h for h in hits if stamps[h] != now and tails[h]]
+        if stale:
+            stack.extend(stale)
+            continue
+        for h in hits:
+            factor = row.pop(h)
+            tail = tails[h]
+            work += len(tail)
+            for column, value in tail.items():  # _add(row, ., .), inline
+                if new := row.get(column, 0) + -factor * value:
+                    row[column] = new
+                else:
+                    row.pop(column, None)
+        stamps[x] = now
+        stack.pop()
+    return work
+
+
+def _deferred_rows(
+    mapped: tuple[IndexArray, ...],
+    count: int,
+    *,
+    audit: bool = False,
+    _first: IndexArray | None = None,
+) -> tuple[IndexArray, dict[int, Reduced], int, Echelon] | Literal[False]:
+    """:func:`_operational_rows` without a budget, each later row reduced when read.
+
+    The rows are read in the same order and each is reduced exactly as there: the
+    head's first row is its anchor (in audit, that row less the current later rows
+    of its later pivots, primitive); any other row less its head's anchor, less the
+    current later row of every later pivot it holds, gives a new later pivot at its
+    smallest column when nonzero (its primitive row, in audit, and its row over the
+    pivot's entry).  The current later rows are those :func:`_new_tail` keeps: the
+    reduced row echelon form of the span so far is unique, so it is the same exact
+    rows however they are kept (:func:`_current_tail`).  Only the transient fill
+    differs: the eager loop eliminates each new pivot from every row that holds it
+    at once, and that fill grows with the levels of the blocks whose columns come
+    late (the block with the most levels last).  ``work`` counts the entry updates
+    of this loop; no budget reads it.
+    """
+    first_of = np.full(count, -1, dtype=np.intp) if _first is None else _first
+    tails: dict[int, Reduced] = {}
+    stamps: dict[int, int] = {}
+    born: dict[int, int] = {}
+    work = 0
+    heads: dict[int, Row] | None = {} if audit else None
+    later_rows: dict[int, Row] | None = {} if audit else None
+    lists = list(map(np.ndarray.tolist, mapped))
+    others = lists[1:]
+    firsts: list[int] = first_of.tolist()
+    for index, values in enumerate(zip(*lists, strict=True)):
+        head = values[0]
+        if not 0 <= head < count:
+            first_of[:] = firsts
+            return False
+        later = [column for column in values[1:] if column >= 0]
+        previous = firsts[head]
+        work += len(later)
+        if previous < 0:
+            firsts[head] = index
+            if audit:
+                row: Reduced = {head: 1}
+                for column in later:  # _anchor_row(head, later, tails), current
+                    if column in tails:
+                        work += _current_tail(column, tails, stamps, born)
+                        for other, value in tails[column].items():
+                            if new := row.get(other, 0) + -value:
+                                row[other] = new
+                            else:
+                                row.pop(other, None)
+                    elif new := row.get(column, 0) + 1:
+                        row[column] = new
+                    else:
+                        row.pop(column, None)
+                cast("dict[int, Row]", heads)[head] = _primitive(row)
+        else:
+            anchor = [col[previous] for col in others if col[previous] >= 0]
+            found: Reduced = dict.fromkeys(later, 1)
+            for column in anchor:
+                _add(found, column, -1)
+            work += len(anchor)
+            for q in [column for column in found if column in tails]:
+                work += _current_tail(q, tails, stamps, born)
+                factor = found.pop(q)
+                tail = tails[q]
+                work += len(tail)
+                for column, value in tail.items():  # _reduce_by, current rows
+                    if new := found.get(column, 0) + -factor * value:
+                        found[column] = new
+                    else:
+                        found.pop(column, None)
+            if found:
+                pivot = min(found)
+                if audit:
+                    cast("dict[int, Row]", later_rows)[pivot] = _primitive(found)
+                lead = found.pop(pivot)
+                tails[pivot] = {
+                    column: _over(value, lead) for column, value in found.items()
+                }
+                work += len(found)
+                born[pivot] = len(born)
+                stamps[pivot] = len(born)
+    for pivot in tails:
+        work += _current_tail(pivot, tails, stamps, born)
+    first_of[:] = firsts
+    if (first_of < 0).any():
+        return False
+    echelon = (
+        ()
+        if not audit
+        else tuple(
+            tuple(sorted(cast("dict[int, Row]", heads)[h].items()))
+            for h in range(count)
+        )
+        + tuple(
+            tuple(sorted(cast("dict[int, Row]", later_rows)[p].items()))
+            for p in sorted(cast("dict[int, Row]", later_rows))
+        )
+    )
+    return first_of, tails, work, echelon
+
+
 def _native_tails(
     module: ModuleType,
     mapped: tuple[IndexArray, ...],
     count: int,
-    budget: int,
+    budget: int | None,
     trace: _BasisTrace,
-) -> tuple[IndexArray, dict[int, Reduced], int] | None:
-    """A single native attempt; only representational declines replay Python."""
-    if count > 2**63 - 1 or not 0 <= budget <= 2**63 - 1:
+    *,
+    audit: bool = False,
+) -> tuple[IndexArray, dict[int, Reduced], int, Echelon | None] | None:
+    """A single native attempt; only representational declines replay Python.
+
+    ``budget=None`` runs the kernel to the end, as :func:`_deferred_rows` runs.
+    With ``audit`` the kernel also freezes the primitive rows, as the Python route
+    does inside :func:`producer_replay`, so that the audit can take this pass.
+    """
+    if count > 2**63 - 1 or (budget is not None and not 0 <= budget <= 2**63 - 1):
         trace[:] = ["python", None, None, "argument_capacity", False, False]
         return None
     trace[4], trace[5] = True, True
     try:
-        found, work, reason = module.attempt_from_mapped(mapped, count, budget)
+        found, work, reason = module.attempt_from_mapped(
+            mapped, count, -1 if budget is None else budget, audit=audit
+        )
         trace[1], trace[3] = work, reason
         if found is None:
             trace[4] = False
             return None
-        first_of, rows, actual_work = found
-        result = np.asarray(first_of, dtype=np.intp), dict(rows), actual_work
+        first_of, rows, actual_work, *frozen = found
+        result = (
+            np.asarray(first_of, dtype=np.intp),
+            dict(rows),
+            actual_work,
+            frozen[0] if audit else None,
+        )
     except MemoryError:
         trace[0], trace[2], trace[3], trace[4] = "python", None, "allocation", False
         return None
@@ -2632,12 +2923,18 @@ def _operational_echelon(
     grouping: Grouping,
     columns: tuple[IndexArray, ...],
     first: IndexArray,
-    budget: int,
     *,
     _native: ModuleType | None = None,
     _trace: _BasisTrace | None = None,
 ) -> FactoredRows | Literal[False] | None:
-    """The shared exact residual-tail operations; no fit-time historical rows."""
+    """The shared exact residual-tail operations; no fit-time historical rows.
+
+    Both kernels run the deferred reduction without a work budget: the Python one
+    (:func:`_deferred_rows`) and the compiled one, which counts the same work, so a
+    budget would only add declines.  After any decline of the compiled kernel the
+    Python kernel runs the call ``basis_backend="python"`` makes, whatever the
+    backend requested: no canonical construction and no eager loop.
+    """
     count = columns[0].size
     try:
         first_of = np.full(count, -1, dtype=np.intp)
@@ -2649,21 +2946,37 @@ def _operational_echelon(
         return False
     found = None
     if _native is not None and _trace is not None:
-        found = _native_tails(_native, mapped, count, budget, _trace)
+        replays = _REPLAYS.get()
+        found = _native_tails(
+            _native, mapped, count, None, _trace, audit=replays is not None
+        )
+        if found is not None and replays is not None and found[3] is not None:
+            # The compiled pass of the same rows, kept as the Python route keeps it.
+            _keep_replay(
+                replays,
+                grouping,
+                columns,
+                first,
+                mapped,
+                (found[0], found[1], found[3]),
+            )
     if found is None:
-        if _trace is not None and _trace[3] == "work_limit":
-            return None  # Same completed-row budget crossing; canonical fallback only.
-        # The ordinary Python path already performs the exact reductions.
-        # Keep completing them when the optional proposal work estimate is crossed.
-        python_budget = None if _native is None else budget
-        result = _operational_rows(mapped, count, python_budget, _first=first_of)
+        # Python's exact reductions, unbudgeted: the route of basis_backend="python".
+        replays = _REPLAYS.get()
+        result = _operational_rows(
+            mapped, count, None, audit=replays is not None, _first=first_of
+        )
         if result is None or result is False:
             return result
-        first_of, tails, work, _ = result
+        first_of, tails, work, echelon = result
+        if replays is not None:
+            _keep_replay(
+                replays, grouping, columns, first, mapped, (first_of, tails, echelon)
+            )
         if _trace is not None:
             _trace[0], _trace[2] = "python", work
     else:
-        first_of, tails, work = found
+        first_of, tails, work, _frozen = found
     # Required exact reductions have completed. Optional value freezing leaves
     # this helper frame before the old producer can be entered.
     try:
@@ -2698,9 +3011,7 @@ def _reporting_elimination(
     """Build the exact basis for a reporting action, without issuing fit state."""
     columns = _columns(grouping, _references(grouping, parts))
     first = _first_rows(grouping)
-    rows = _operational_echelon(
-        grouping, columns, first, WORK * (first.size * len(columns) + _count(columns))
-    )
+    rows = _operational_echelon(grouping, columns, first)
     return None if rows is None or rows is False else (columns, rows)
 
 
@@ -2719,12 +3030,7 @@ def _operational_basis_prepared(
     """Produce the one fit's numerical layout, not a generic proof graph."""
     count = _count(columns)
     rows = _operational_echelon(
-        grouping,
-        columns,
-        first,
-        WORK * (first.size * len(columns) + count),
-        _native=_native,
-        _trace=_trace,
+        grouping, columns, first, _native=_native, _trace=_trace
     )
     if rows is None or rows is False:
         return rows
@@ -2831,6 +3137,8 @@ _AUDIT_HELPERS = (
     _reference_witness,
     _audit_echelon,
     _audit_operational,
+    _deferred_rows,
+    _current_tail,
 )
 
 
@@ -2848,6 +3156,8 @@ def _audit_helpers_original() -> bool:
         _reference_witness,
         _audit_echelon,
         _audit_operational,
+        _deferred_rows,
+        _current_tail,
     )
     return all(a is b for a, b in zip(current, _AUDIT_HELPERS, strict=True))
 
@@ -2959,6 +3269,8 @@ _FIT_GENERATORS = (
     vars(OperationalBasis).get("retained"),
     _witness_values.HeadRows,
     _witness_values.OperationalBasis,
+    _deferred_rows,
+    _current_tail,
 )
 
 
@@ -3078,6 +3390,8 @@ def _fit_generated() -> bool:
         vars(OperationalBasis).get("retained"),
         _witness_values.HeadRows,
         _witness_values.OperationalBasis,
+        _deferred_rows,
+        _current_tail,
     )
     return all(a is b for a, b in zip(current, _FIT_GENERATORS, strict=True))
 
@@ -3427,6 +3741,147 @@ def _admitted_proposal(grouping: Grouping, content: Content) -> CertificateBasis
     return None
 
 
+# A fit's validated constructions (:func:`validation_memo`): per (held, grouping)
+# identity, the held values, the grouping and the content they were validated on.
+type _Validated = tuple[_Held, Grouping, Content]
+_VALIDATED: ContextVar[dict[tuple[int, int], _Validated] | None] = ContextVar(
+    "powermean_validated_constructions", default=None
+)
+
+
+@contextmanager
+def validation_memo() -> Iterator[None]:
+    """Keep each validation verdict of a held construction for the rest of one fit.
+
+    :func:`_valid` is a pure function of the held values, the grouping's identity
+    and its content (positions, then each block's name, codes and counts, as
+    :func:`_content` reads them afresh on every call).  A held construction is a
+    named tuple of exact built-in values (ints, strings, bytes and tuples of them),
+    immutable once made.  Within this scope :func:`owned_basis` reuses a True
+    verdict for the same held object offered for the same grouping object (both
+    kept alive here) when the content read now equals, byte for byte and name for
+    name, the content it was validated on; anything else is validated as before.
+    A grouping of this fit with equal content and no held construction of its own
+    is offered the validated values bound to its own identity, and they are
+    validated against it in full before use.  The scope belongs to the calling
+    context (thread or task).
+    """
+    token = _VALIDATED.set({})
+    try:
+        yield
+    finally:
+        _VALIDATED.reset(token)
+
+
+def _remember(held: _Held, grouping: Grouping, content: Content) -> None:
+    """Record a True verdict of :func:`_valid` in the fit's memo, if one is open."""
+    memo = _VALIDATED.get()
+    route: object = held.route
+    rows: object = held.rows
+    if memo is not None and type(route) is str and type(rows) is int:
+        memo[(id(held), id(grouping))] = (held, grouping, content)
+
+
+def _valid_in_fit(held: _Held, grouping: Grouping, content: Content) -> bool:
+    """:func:`_valid`, reusing this fit's verdict for the same objects and content."""
+    memo = _VALIDATED.get()
+    if memo is not None:
+        found = memo.get((id(held), id(grouping)))
+        if (
+            found is not None
+            and found[0] is held
+            and found[1] is grouping
+            and found[2] == content
+        ):
+            return True
+    valid = _valid(held, grouping, content)
+    if valid:
+        _remember(held, grouping, content)
+    return valid
+
+
+def _validated_in_fit(grouping: Grouping, content: Content) -> _Held | None:
+    """Validated values for ``grouping``, or ``None`` outside a fit's memo.
+
+    First the values validated in this fit on another grouping of equal content,
+    bound to this grouping's identity; else the proposal's.  Either is admitted only
+    by :func:`_valid` against ``grouping`` itself.
+    """
+    memo = _VALIDATED.get()
+    if memo is None:
+        return None
+    for held, other, validated in tuple(memo.values()):
+        if other is not grouping and validated == content:
+            candidate = held._replace(grouping=id(grouping))
+            try:
+                if _valid(candidate, grouping, content):
+                    return candidate
+            except Exception:  # a failed candidate has no standing at all
+                pass
+            break
+    try:
+        proposal = _proposal(grouping)
+        if proposal is not None:
+            held = _held(proposal, id(grouping), content)
+            if _valid(held, grouping, content):
+                return held
+    except Exception:  # the same refusal as _admitted_proposal
+        return None
+    return None
+
+
+def _held_prepared(basis: CertificateBasis, grouping: int, content: Content) -> _Held:
+    """:func:`_held`, auditing a shared operational record once, not per field.
+
+    A prepared basis may store one :class:`OperationalBasis` as both its witnesses
+    and its echelon; each public read of either field runs the same uncached audit
+    and returns its witnesses or its echelon.  Here it runs once.
+    """
+    stored = object.__getattribute__(basis, "witnesses")
+    if (
+        type(stored) is not _OPERATIONAL_DATA_CLASS
+        or object.__getattribute__(basis, "echelon") is not stored
+    ):
+        return _held(basis, grouping, content)
+    witnesses, echelon = stored.audit(_OPERATIONAL_AUDIT)
+    audited = replace(basis, witnesses=witnesses, echelon=echelon)
+    return _held(audited, grouping, content)
+
+
+def hold_prepared(owner: object, basis: object) -> None:
+    """Hold this fit's freshly produced basis as ``owner``'s construction.
+
+    Only inside :func:`validation_memo`, for an exact :class:`FESample` that holds
+    no construction yet and whose grouping is the basis's own: the basis's values
+    are held when :func:`_valid` proves them the exact canonical construction of
+    that grouping, as :func:`owned_basis` admits a proposal.  Otherwise nothing.
+    """
+    if (
+        _VALIDATED.get() is None
+        or type(owner) is not FESample
+        or type(basis) is not CertificateBasis
+    ):
+        return
+    grouping: object = getattr(owner, "grouping", None)
+    store = getattr(owner, "__dict__", None)
+    content = _content(grouping)
+    if (
+        content is None
+        or type(store) is not dict
+        or store.get(HELD) is not None
+        or basis.grouping is not grouping
+    ):
+        return
+    try:
+        held = _held_prepared(basis, id(grouping), content)
+        valid = _valid(held, grouping, content)
+    except Exception:  # an unreadable basis is simply not held
+        return
+    if valid and _content(grouping) == content:
+        object.__setattr__(owner, HELD, held)
+        _remember(held, grouping, content)
+
+
 def owned_basis(owner: object) -> CertificateBasis:
     """``certificate_basis(owner.grouping)``, constructed once for ``owner``.
 
@@ -3446,11 +3901,23 @@ def owned_basis(owner: object) -> CertificateBasis:
     # Non-None content follows _content's fresh Grouping and storage checks.
     grouping = cast(Grouping, grouping)
     held = store.get(HELD)
-    if type(held) is _Held and _valid(held, grouping, content):
+    if type(held) is _Held and _valid_in_fit(held, grouping, content):
         basis = _rebuilt(held, grouping)
         admitted = True
+    elif (validated := _validated_in_fit(grouping, content)) is not None:
+        # Inside a fit's memo: the same admission, holding the validated values.
+        basis = _rebuilt(validated, grouping)
+        admitted = True
+        if _content(grouping) == content:
+            held = validated
+            object.__setattr__(owner, HELD, held)
+            _remember(held, grouping, content)
+        else:
+            admitted = False
     else:
-        proposed = _admitted_proposal(grouping, content)
+        proposed = (
+            _admitted_proposal(grouping, content) if _VALIDATED.get() is None else None
+        )
         admitted = proposed is not None
         basis = certificate_basis(grouping) if proposed is None else proposed
         if _content(grouping) == content:
@@ -3864,22 +4331,226 @@ def retention_basis(owner: object, supplied: object) -> CertificateBasis:
     return owned_basis(owner)
 
 
+# A fit's checks of positive support (:func:`support_memo`): per basis object, the
+# objects the check reads, the layout of each array read and, per exact mask, its
+# result (at most ``SUPPORT_MASKS`` masks, the oldest dropped first).
+type _Layout = tuple[np.dtype[np.generic], tuple[int, ...], tuple[int, ...], int]
+type _SupportEntry = tuple[
+    CertificateBasis,
+    tuple[object, ...],
+    tuple[_Layout, ...],
+    list[tuple[BoolArray, SupportCheck]],
+]
+# The distinct masks kept per basis.  A fit checks one or two (the rows of positive
+# weight and of positive curvature at successive points); a dropped mask is only
+# checked again.
+SUPPORT_MASKS = 8
+_SUPPORT_MEMO: ContextVar[dict[int, _SupportEntry] | None] = ContextVar(
+    "powermean_support_memo", default=None
+)
+
+
+@contextmanager
+def support_memo() -> Iterator[None]:
+    """Keep each exact positive-support check for the rest of one fit.
+
+    :func:`positive_support` is a pure function of the basis's route, rows, kept
+    count and positions, the grouping's codes and row count, and the mask.  Within
+    this scope a repeated check of the same basis object and the same mask (every
+    element compared) returns the first result, when every array read is frozen
+    (read-only over an immutable ``bytes`` buffer, so its write flag cannot be set
+    again), each object read is still the one first read, and each array read still
+    has the dtype, shape, strides and data address it had then (NumPy lets a holder
+    reassign the first three on a read-only array).  Outside it, or for anything
+    else, the check runs as before.  The scope belongs to the calling context
+    (thread or task): a fit in another thread does not see it.
+    """
+    token = _SUPPORT_MEMO.set({})
+    try:
+        yield
+    finally:
+        _SUPPORT_MEMO.reset(token)
+
+
+def _frozen(array: object) -> bool:
+    """Whether ``array`` is read-only over an immutable ``bytes`` buffer."""
+    if type(array) is not np.ndarray or array.flags.writeable:
+        return False
+    # The NumPy stub omits the immutable buffer owner of frombuffer views.
+    base: object = array.base
+    while type(base) is np.ndarray:
+        if base.flags.writeable:
+            return False
+        base = base.base
+    return type(base) is bytes
+
+
+def _layout(array: IndexArray) -> _Layout:
+    """The metadata of ``array`` that its data does not fix, data address included."""
+    address: int = array.__array_interface__["data"][0]
+    return array.dtype, array.shape, array.strides, address
+
+
+def _support_inputs(
+    basis: CertificateBasis,
+) -> tuple[tuple[object, ...], tuple[_Layout, ...]] | None:
+    """The objects :func:`positive_support` reads and the layout of its arrays.
+
+    ``None`` unless every array read is frozen.
+    """
+    if type(basis) is not CertificateBasis:
+        return None
+    grouping = basis.grouping
+    if type(grouping) not in (Grouping, Derived):
+        return None
+    blocks = grouping.blocks
+    positions = basis.positions
+    route: object = basis.route
+    rows: object = basis.rows
+    if (
+        type(blocks) is not tuple
+        or type(positions) is not tuple
+        or any(type(block) is not Block for block in blocks)
+        or type(route) is not str
+        or type(rows) is not int
+    ):
+        return None
+    arrays = (
+        grouping.positions,
+        basis.selected,
+        *positions,
+        *(block.codes for block in blocks),
+    )
+    if not all(_frozen(array) for array in arrays):
+        return None
+    objects = (grouping, blocks, *blocks, positions, route, rows, *arrays)
+    return objects, tuple(map(_layout, arrays))
+
+
 def positive_support(basis: CertificateBasis, positive: BoolArray) -> SupportCheck:
     """The exact rank of ``E_J`` on the rows where ``positive`` holds.
 
     ``ValueError`` for a mask that is not one boolean per row of the grouping.
+    Within :func:`support_memo` a repeated check returns its first result.
     """
     mask = np.asarray(positive)
     if mask.dtype != np.bool_ or mask.shape != (basis.grouping.n_rows,):
         raise ValueError("positive must be one boolean per row of the grouping")
+    memo = _SUPPORT_MEMO.get()
+    read = None if memo is None else _support_inputs(basis)
+    if memo is None or read is None:
+        return _positive_support(basis, mask)
+    inputs, layouts = read
+    entry = memo.get(id(basis))
+    if (
+        entry is not None
+        and entry[0] is basis
+        and len(entry[1]) == len(inputs)
+        and all(a is b for a, b in zip(entry[1], inputs, strict=True))
+        and entry[2] == layouts
+    ):
+        for stored, found in entry[3]:
+            if np.array_equal(stored, mask):
+                return found
+    else:
+        entry = (basis, inputs, layouts, [])
+        memo[id(basis)] = entry
+    found = _positive_support(basis, mask)
+    checked = entry[3]
+    if len(checked) >= SUPPORT_MASKS:
+        del checked[0]
+    checked.append((mask.copy(), found))
+    return found
+
+
+def _positive_support(basis: CertificateBasis, mask: BoolArray) -> SupportCheck:
+    """:func:`positive_support` on a checked mask."""
     rows, kept = int(np.count_nonzero(mask)), basis.n_kept
     if mask.all():
         return SupportCheck(rows, basis.rows, kept, kept, False)
     if not rows:
         return SupportCheck(0, 0, 0, kept, False)
     distinct = _distinct(basis.grouping, mask)
+    if basis.route == "elimination" and len(basis.positions) >= 3:
+        rank = _anchored_support(
+            basis.positions, distinct, WORK * (distinct.size + kept)
+        )
+        if rank is not None:
+            return SupportCheck(rows, int(distinct.shape[0]), rank, kept, True)
     pivots, _ = eliminate(_row_columns(row, basis.positions) for row in distinct)
     return SupportCheck(rows, int(distinct.shape[0]), len(pivots), kept, True)
+
+
+def _anchored_support(
+    positions: tuple[IndexArray, ...], distinct: IndexArray, budget: int
+) -> int | None:
+    """The exact rank of the rows ``distinct`` of ``E_J``, or ``None`` past ``budget``.
+
+    One anchor row per kept level of a head block: each anchor holds the only entry
+    in its level's coordinate, so the rank is the number of anchors plus the rank of
+    the rest, each row less its level's anchor (rows of a level outside ``J`` as they
+    are), by the existing exact reduction against fully reduced rows.  The head is
+    the block with the most coordinates in ``J`` (the first of equals).  When that is
+    the first block and it keeps every level, the existing loop runs (where the
+    first block normally retains every level in an elimination basis).  A head of
+    fewer coordinates leaves more and longer difference rows, which is what made the
+    rank depend on the order of the terms: the first block alone was anchored.
+    """
+    kept = [int(np.count_nonzero(column >= 0)) for column in positions]
+    k = kept.index(max(kept))
+    first = positions[0]
+    try:
+        mapped = tuple(
+            column[codes] for column, codes in zip(positions, distinct.T, strict=True)
+        )
+        if k == 0 and np.array_equal(first, np.arange(first.size, dtype=np.intp)):
+            factored = _operational_rows(mapped, first.size, budget)
+            if factored is None:
+                return None
+            if factored is not False:
+                return first.size + len(factored[1])
+            # A level without a row here: the anchors below need none per level.
+        return _anchored_rank(mapped[k], mapped[:k] + mapped[k + 1 :], budget)
+    except MemoryError:
+        return None
+
+
+def _anchored_rank(
+    head: IndexArray, others: tuple[IndexArray, ...], budget: int
+) -> int | None:
+    """The rank of 0/1 rows anchored on ``head`` (``-1``: no coordinate); see above.
+
+    ``others`` are the coordinates of the other blocks (``-1``: none), one per row.
+    ``None`` once the entry updates exceed ``budget``.
+    """
+    anchors: dict[int, list[int]] = {}
+    tails: dict[int, Reduced] = {}
+    holders: dict[int, set[int]] = {}
+    work = 0
+    lists = list(map(np.ndarray.tolist, others))
+    for h, values in zip(head.tolist(), zip(*lists, strict=True), strict=True):
+        later = [column for column in values if column >= 0]
+        work += len(later)
+        found: Reduced = dict.fromkeys(later, 1)
+        if h >= 0:
+            anchor = anchors.get(h)
+            if anchor is None:
+                anchors[h] = later
+                if work > budget:
+                    return None
+                continue
+            for column in anchor:
+                _add(found, column, -1)
+            work += len(anchor)
+        work += _reduce_by(found, tails)
+        if found:
+            pivot = min(found)
+            lead = found.pop(pivot)
+            tail = {column: _over(value, lead) for column, value in found.items()}
+            work += len(found) + _new_tail(pivot, tail, tails, holders)
+        if work > budget:
+            return None
+    return len(anchors) + len(tails)
 
 
 # ------------------------------------------------------------------------ maps

@@ -7,7 +7,7 @@ Row identity is positional, independent of those labels. No row is deleted.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -204,6 +204,27 @@ def pair_positions(structure: CancelStructure) -> tuple[IndexArray, IndexArray]:
     first = np.repeat(np.cumsum(size) - size, size)
     offset = np.arange(left.size, dtype=np.intp) - first
     return left, structure.starts[codes][left] + offset
+
+
+PAIR_TILE_SIZE = 1 << 17
+
+
+def pair_position_tiles(
+    structure: CancelStructure,
+) -> Iterator[tuple[IndexArray, IndexArray]]:
+    """Yield the same ordered row pairs in bounded contiguous ranges."""
+    codes = structure.sorted_codes
+    sizes = structure.counts[codes]
+    starts = structure.starts[codes]
+    ends = np.cumsum(sizes)
+    first = ends - sizes
+    n_pairs = int(ends[-1]) if ends.size else 0
+    for lo in range(0, n_pairs, PAIR_TILE_SIZE):
+        index = np.arange(lo, min(lo + PAIR_TILE_SIZE, n_pairs), dtype=np.intp)
+        left = np.searchsorted(ends, index, side="right")
+        right = index - first[left]
+        right += starts[left]
+        yield left, right
 
 
 def center_sorted(structure: CancelStructure, values: FloatArray) -> FloatArray:

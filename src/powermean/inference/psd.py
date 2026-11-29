@@ -83,8 +83,9 @@ When the adjustment is inactive the reported matrix is the raw one, bit for bit.
 diagonal congruence preserves inertia, so the final reported matrix is indefinite
 exactly when the final frame matrix is, and no final diagonal is negative in either
 sequence (each diagonal comes from one projection).  The caller prints the approved
-note ``covariance.psd_adjusted`` whenever the adjustment is active (rule 2 on the frame
-matrix, the private constant included for the legacy sequence) and
+note ``covariance.psd_adjusted`` whenever the adjustment is active (naming ``reghdfe``
+for the ``"modern"`` sequence, the route's reference ``ppmlhdfe`` or ``reghdfe`` for
+the ``"legacy"`` sequence, and ``fixest`` for ``"fixest"``) and
 ``covariance.indefinite`` when the final reported matrix is not positive semidefinite;
 neither is issued here.  Diagnostics are recorded truthfully for the FINAL matrices as
 well as the raw and frame ones, with the port's indefiniteness tolerance

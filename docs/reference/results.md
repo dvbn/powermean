@@ -11,7 +11,7 @@ fewer rows than you supplied, [inspect the estimation sample](#inspect-the-estim
 | `coef()` | Coefficients as a pandas Series indexed by term. |
 | `se()` | Standard errors of the active covariance: the one requested at the fit, unless `with_vcov` selected another. |
 | `vcov()` | Covariance DataFrame, with convention metadata in `attrs`. |
-| `vcov(spec)` | A requested covariance matrix from retained information. In no-FE fits, `ssc` selects the convention and `bread` selects the bread for a named HC method. |
+| `vcov(spec)` | A requested covariance matrix from retained information. In no-FE fits, `ssc` selects the convention and `bread` selects `"observed"` or `"expected"` bread across robust, cluster and named HC requests. |
 | `with_vcov(spec)` | A separate result view whose uncertainty uses the requested covariance. Both calls reuse the fitted point. [Recompute uncertainty](#recompute-uncertainty-from-stored-information) |
 | `confint(level=0.95)` | A DataFrame with `lower` and `upper`. |
 | `tidy(level=0.95)` | Coefficients and uncertainty in one table. |
@@ -290,6 +290,9 @@ request metadata in `.attrs`. Use
 `robust = fit.with_vcov("robust")` for a separate result view whose
 `se()`, `tidy()`, `confint()`, effects and tests use the robust covariance.
 The certificate still describes the covariance requested at fitting.
+On a cancelled or mixed fit, `"robust"` is the observation-level covariance
+with the joint fit's counts, and `{"cluster": "<cancelled block>"}` is the
+group-level sandwich that the fit uses without a request.
 Report the view with `pm.etable(robust, uncertainty="ci")`.
 [Worked covariance example](../examples/reuse-a-fit.md#inspect-a-fit-and-change-its-covariance)
 
@@ -299,12 +302,22 @@ dimensions, with optional `"multiway"` and `"psd"` keys. `with_vcov(None)`
 selects the fit's own request. `vcov()` or `vcov(None)` without per-request
 keywords returns the active covariance, which may be a view's; with such
 keywords, `None` uses the fit's request as the base. `ssc=` gives the request's
-convention; omitted, the fit's
-convention is inherited. `bread="expected"` is accepted only for a named HC
-method. The fit's own request is answered from its stored record, even after
-`keep_influence=False`; another request needs the stored contributions and
-is refused once they are discarded. FE results refuse the `ssc=` and `bread=`
-keywords. [Inference](../methods/inference.md#other-covariance-methods-and-their-availability)
+convention; omitted, the fit's convention is inherited. `bread=` selects
+`"observed"` or `"expected"` bread for robust, one-way or multiway cluster and
+named HC requests on ordinary (no-FE) fits (on joint FE fits, pass `"bread"` in
+the `spec` mapping; cancelled, mixed and WZ-adjusted FE covariances require
+`"observed"`). When a signed multiway covariance is adjusted,
+`covariance.psd_adjusted` names the sequence actually applied (`reghdfe` for the
+modern full-plus-slope-block rule under `ssc="regression"`, `ssc="none"` with
+`psd="cgm"` or custom `pm.ssc(..., psd="cgm")`; `ppmlhdfe` or `reghdfe` for the
+legacy full-frame rule under `ssc="stata"`; `fixest` under `psd="fixest"`), and
+`covariance.indefinite` is issued if the modern slope-block replacement leaves
+the final reported matrix indefinite. With `psd="none"`, negative diagonal
+entries leave the corresponding standard errors `NaN`. The fit's own request is
+answered from its stored record, even after `keep_influence=False`; another
+request needs the stored contributions and is refused once they are discarded.
+FE results refuse the `ssc=` and `bread=` keywords.
+[Inference](../methods/inference.md#other-covariance-methods-and-their-availability)
 shows call recipes.
 
 ## Proportional effects, contrasts and tests

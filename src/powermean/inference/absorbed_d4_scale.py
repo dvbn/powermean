@@ -33,42 +33,49 @@ class D4Input:
     pre: AbsorbedPreflight
     active_rows: FloatArray
     exp_curv: FloatArray | None
-    exp_hess: SparseMatrix | None
+    exp_hess: SparseMatrix | CompactMatrix | None
     form: Multiway
     cov_err: str | None
+    constant: ConstantRow | None = None
+
+
+def _constant_at_point(info: D4Input) -> ConstantRow:
+    """Use the prepared row or perform the independent reporting-stage solve."""
+    if info.constant is not None:
+        return info.constant
+    geometry = info.scale_input.geometry
+    point, rows = (geometry.point, geometry.rows)
+    if info.exp_curv is not None:
+        weights = info.exp_curv
+    elif point.variance is None:
+        weights = np.array(rows.weights, dtype=np.float64)
+    else:
+        eval_res = evaluate_rows(
+            point.sample.problem.response, point.q, variance=point.variance
+        )
+        weights = checked_product(
+            rows.weights, eval_res.fisher_curvature, "expected curvature"
+        )
+    matrix = (
+        geometry.hessian
+        if info.scale_input.request.bread == "observed"
+        else info.exp_hess
+    )
+    assert matrix is not None
+    return constant_influence(geometry.design, geometry.basis, rows.b, matrix, weights)
 
 
 def _legacy_constant(
     info: D4Input, held_warnings: list[warnings.WarningMessage]
 ) -> tuple[FloatArray | None, ConstantRow | None, tuple[str, ...]]:
     """The existing same-point private reporting-constant covariance row."""
-    scale_input, pre = (info.scale_input, info.pre)
-    geometry = scale_input.geometry
-    point, sample, rows = (geometry.point, geometry.point.sample, geometry.rows)
-    basis, design, order = (geometry.basis, geometry.design, scale_input.order)
-    request, applied = (scale_input.request, pre.applied)
+    order, pre, form = (info.scale_input.order, info.pre, info.form)
     active, active_rows = (pre.units.identifiers, info.active_rows)
-    exp_curv, exp_hess, form = (info.exp_curv, info.exp_hess, info.form)
-    if exp_curv is not None:
-        staged_w = exp_curv
-    elif point.variance is None:
-        staged_w = np.array(rows.weights, dtype=np.float64)
-    else:
-        eval_res = evaluate_rows(
-            sample.problem.response, point.q, variance=point.variance
-        )
-        staged_w = checked_product(
-            rows.weights, eval_res.fisher_curvature, "expected curvature"
-        )
-    h_const = geometry.hessian if request.bread == "observed" else exp_hess
-    assert h_const is not None
-    if isinstance(h_const, CompactMatrix):
-        h_const = h_const.materialize()
-    const_row = constant_influence(design, basis, rows.b, h_const, staged_w)
+    const_row = _constant_at_point(info)
     augmented = np.column_stack([active_rows, const_row.influence[active]])
     aug_est, _ = _raw_multiway(augmented, pre.active_clusters, form)
     aug_scaled = multiway_covariance(
-        aug_est, applied, form=form, dimensions=[n for n, _ in pre.active_clusters]
+        aug_est, pre.applied, form=form, dimensions=[n for n, _ in pre.active_clusters]
     )
     full_order = OrderScale(order.omega, np.append(order.scale, 1.0))
     try:

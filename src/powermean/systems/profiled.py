@@ -50,18 +50,33 @@ coefficients of :func:`_slope_state`, bound to the grouping and the ordered slop
 columns), it starts that absorption there: the absorber checks the binding, rebuilds
 ``X - lift(a)`` and checks it afresh with the weights this call prepared, at this call's
 tolerance.  The public :func:`absorb_slopes` and :func:`absorb_design` stay cold.
+
+The cold handoff (:func:`absorption_handoff`).  Inside that scope, entered by the
+convex start of a root-selected fit only, the latest cold slope absorption of
+:func:`_absorb_slopes` is kept under its exact input: the bytes of the values, of the
+prepared weights and level totals, of the grouping's positions and of each block's
+name, codes and counts, the column names and the three controls.  A certificate's
+cold auxiliary absorption whose own freshly prepared input is equal in every one of
+those bytes takes it once (:func:`taken_absorption`), rebound to its own grouping, in
+place of a second call of the same absorber on the same input; any difference, a
+replaced absorber, a record of another type or the end of the scope gives the
+original call.  The certificate still rebuilds and checks the residual itself.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import ArrayLike
 
 from powermean.data.numeric_fit import NumericFit
+from powermean.data.sample_fe_source import Derived
 from powermean.fe.absorb import AbsorptionResult, AbsorptionState, absorb
 from powermean.fe.absorb_numeric import (
     PreparedWeights,
@@ -71,7 +86,7 @@ from powermean.fe.absorb_numeric import (
 from powermean.fe.absorb_numeric import (
     prepare_weights as _prepare_profile_weights,
 )
-from powermean.fe.groups import Grouping
+from powermean.fe.groups import Block, Grouping
 from powermean.fe.profile import ProfileResult, ProfileState
 from powermean.fe.profile import profile as _power_profile
 from powermean.fe.profile_arithmetic import (
@@ -466,6 +481,138 @@ def curvature_totals(problem: ProfiledProblem, weights: ArrayLike) -> FloatArray
 _ACCEPTED_CURVATURE_TOTALS = curvature_totals
 
 
+# ------------------------------------------------------------- the cold handoff
+
+type _ArrayKey = tuple[str, tuple[int, ...], bytes]
+type _AbsorptionKey = tuple[object, ...]
+
+# Within :func:`absorption_handoff`, the latest cold absorption of
+# :func:`_absorb_slopes` under its exact input; nothing outside the scope.
+_COLD: ContextVar[list[tuple[_AbsorptionKey, AbsorptionResult]] | None] = ContextVar(
+    "powermean_cold_absorption", default=None
+)
+_ACCEPTED_ABSORB = absorb
+# The exact grouping records whose reads by the absorber are the base record's
+# fields (a derived grouping only adds its source and level ordinals).
+_GROUPINGS = (Grouping, Derived)
+
+
+@contextmanager
+def absorption_handoff() -> Iterator[None]:
+    """Let a certificate's cold auxiliary absorption take an identical one made here.
+
+    Inside this scope :func:`_absorb_slopes` keeps its latest cold absorption under
+    its exact input, and :func:`taken_absorption` hands it, once, to a call of the
+    same absorber on an input equal in every byte (module docstring).  The scope is
+    a ``ContextVar``: another thread or context sees none of it.
+    """
+    token = _COLD.set([])
+    try:
+        yield
+    finally:
+        _COLD.reset(token)
+
+
+def _array_key(values: object) -> _ArrayKey:
+    """An array as values: its dtype, its shape and its bytes in C order."""
+    found = np.asarray(values)
+    return found.dtype.str, found.shape, found.tobytes()
+
+
+def _absorption_key(
+    values: object,
+    prepared: object,
+    columns: object,
+    controls: tuple[object, object, object],
+) -> _AbsorptionKey | None:
+    """Everything :func:`~powermean.fe.absorb.absorb` reads of a cold call, as values.
+
+    ``None`` for an input outside the exact types of the accepted records (a
+    subclass, a value of another type or a non-double array), which is never handed
+    over.
+    """
+    tolerance, max_sweeps, acceleration = controls
+    if not (
+        type(prepared) is PreparedWeights
+        and type(prepared.grouping) in _GROUPINGS
+        and all(type(block) is Block for block in prepared.grouping.blocks)
+        and type(values) is np.ndarray
+        and values.dtype == np.float64
+        and type(columns) is tuple
+        and all(type(name) is str for name in columns)
+        and type(tolerance) is float
+        and type(max_sweeps) is int
+        and type(acceleration) is bool
+    ):
+        return None
+    grouping = prepared.grouping
+    return (
+        _array_key(values),
+        _array_key(prepared.weights),
+        tuple(_array_key(total) for total in prepared.totals),
+        _array_key(grouping.positions),
+        tuple(
+            (block.name, _array_key(block.codes), _array_key(block.counts))
+            for block in grouping.blocks
+        ),
+        columns,
+        (tolerance, max_sweeps, acceleration),
+    )
+
+
+def _keep_cold(
+    values: object,
+    prepared: PreparedWeights,
+    columns: tuple[str, ...],
+    controls: tuple[object, object, object],
+    result: AbsorptionResult,
+) -> None:
+    """Keep ``result`` under its exact input inside the scope, replacing the last."""
+    kept = _COLD.get()
+    if kept is None:
+        return
+    kept.clear()
+    if absorb is not _ACCEPTED_ABSORB or type(result) is not AbsorptionResult:
+        return
+    try:
+        key = _absorption_key(values, prepared, columns, controls)
+    except MemoryError:
+        return  # Optional handoff only; the certificate runs its own call.
+    if key is not None:
+        kept.append((key, result))
+
+
+def taken_absorption(
+    values: object,
+    prepared: PreparedWeights,
+    columns: tuple[str, ...],
+    *,
+    tolerance: float,
+    max_sweeps: int,
+    acceleration: bool,
+) -> AbsorptionResult | None:
+    """The kept cold absorption of exactly this input, bound to ``prepared``'s grouping.
+
+    Taken once: the kept entry is dropped whether or not it matches.  ``None``
+    outside the scope, without a kept entry, or for any difference of input; the
+    caller then makes its own call.
+    """
+    kept = _COLD.get()
+    if not kept:
+        return None
+    key, result = kept.pop()
+    try:
+        mine = _absorption_key(
+            values, prepared, columns, (tolerance, max_sweeps, acceleration)
+        )
+        if mine is None or mine != key:
+            return None
+        state = AbsorptionState(prepared.grouping, columns, result.state.coefficients)
+        return replace(result, state=state)
+    except MemoryError:
+        return None
+
+
 def absorb_slopes(
     problem: ProfiledProblem,
     weights: ArrayLike,
@@ -542,6 +689,9 @@ def _absorb_slopes(
             max_sweeps=max_sweeps,
             acceleration=acceleration,
         )
+        if _COLD.get() is not None:
+            controls = (tolerance, max_sweeps, acceleration)
+            _keep_cold(problem.design, prepared, problem.columns, controls, result)
     else:
         result = absorb(
             problem.design,

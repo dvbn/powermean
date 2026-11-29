@@ -87,7 +87,7 @@ from powermean.data.collinearity import PIVOT_TOL
 from powermean.data.inference_requests import HCMethod
 from powermean.errors import CovarianceWarning, SpecificationError
 from powermean.inference.absorbed_block_hc import BlockPreflight, singleton_rows
-from powermean.inference.absorbed_constant import ConstantRow
+from powermean.inference.absorbed_constant import within_constant
 from powermean.inference.absorbed_rank import (
     AbsorbedCount,
     BlockCount,
@@ -340,41 +340,6 @@ def within_influence(
     if not (np.isfinite(influence).all() and np.isfinite(slope_map).all()):
         raise FloatingPointError("the slope influence is not representable in float64")
     return influence, slope_map
-
-
-def within_constant(
-    design: FloatArray,
-    weights: FloatArray,
-    scores: FloatArray,
-    influence: FloatArray,
-) -> ConstantRow:
-    """The private reporting constant's influence row, from the within regression.
-
-    The constant of :mod:`powermean.inference.absorbed_constant` is the weighted
-    mean of the total absorbed effect, ``c = sum_i a_i (E alpha)_i / sum_i a_i``,
-    and its influence row is ``c_i = b_i d_i' H^-1 l`` with ``H = D'AD`` and
-    ``l = D'a / A - (xbar, 0)``, ``A = sum a``, ``xbar = X'a / A``.  The constant
-    vector lies in the span of the indicators, so ``d_i' H^-1 D'a = 1``; and the
-    slope rows of ``H^-1 D'`` are those of the within regression.  Hence
-
-        c_i = b_i / A - xbar' u_i,
-
-    ``u_i`` the slope influence rows of :func:`within_influence`: no basis and no
-    factor of ``H``.  ``design`` is ``X`` in the coordinates of ``influence``.
-    """
-    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        total = float(np.sum(weights))
-        mean = (weights @ design) / total
-        row = scores / total - influence @ mean
-    if not (np.isfinite(total) and total > 0 and np.isfinite(row).all()):
-        raise FloatingPointError("the constant influence is not representable")
-    return ConstantRow(
-        functional=_immutable(np.zeros(0)),
-        total=total,
-        map=_immutable(np.zeros(0)),
-        influence=_immutable(row),
-        factor=None,
-    )
 
 
 def exact_coordinates(

@@ -381,6 +381,34 @@ REGISTRY: Mapping[str, Message] = _catalog(
             "regressors or the fixed effects on the estimation sample; it has no "
             "coefficient.",
         ),
+        # CoverageWarning: rows flagged by the light separation screens that the
+        # bounded exact analysis did not confirm, removed as Stata removes them (R85).
+        (
+            "coverage.separation_unconfirmed",
+            "The light separation screens flagged {rows} zero-outcome rows that the "
+            "exact separation analysis could not confirm within its default effort; "
+            "they are removed, as Stata removes them, and the fit uses the remaining "
+            'rows. Pass sample_analysis="exact" to run the full analysis.',
+        ),
+        # CoverageWarning: a cancelled block of few, large groups (issue #52; owner's
+        # ruling of 27 November 2026: warn, no change to the computation).
+        (
+            "coverage.few_cancelled_groups",
+            "The cancelled block {block!r} has {groups} groups of {size} rows on "
+            "average. Cancellation is designed for many small groups and lies outside "
+            "the results proved in BBP here; such a fit can also be slow. Consider "
+            "{alternative}.",
+        ),
+        # CoverageWarning: an observation-level covariance of a cancelled fit with
+        # short groups (owner's ruling R30).
+        (
+            "coverage.robust_short_groups",
+            "The {method} covariance of this fit, which cancels {block!r} with typical "
+            "groups of {size} rows, does not account for the dependence that centering "
+            "creates within a cancelled group; it understates the variance when groups "
+            "are short (by one half at two rows per group). The cluster on {block!r}, "
+            "the default, is the form with a validity result (BBP, Proposition 7).",
+        ),
         (
             "numerical.small_mean_order",
             "At omega={omega}, rounding in the power transformation can affect "
@@ -403,6 +431,13 @@ REGISTRY: Mapping[str, Message] = _catalog(
         # NumericalWarning: a merit metric that the caller stated, replaced at the zero
         # start of a cancelled root solve (solve_cancelled_root), once per fit.
         (
+            "numerical.recovered_se_precision",
+            "The recovered root has status {status!r}. A local sensitivity "
+            "estimate suggests fewer than about four reliable digits in its "
+            "standard errors (estimated relative uncertainty "
+            "{relative_uncertainty:.3g}). The reported covariance is unchanged.",
+        ),
+        (
             "numerical.merit_metric_replaced",
             "The cancelled root solve started from zero, as the Gamma (tau = 2) fit "
             "certified no root on this sample, and used merit_metric='gram' in place "
@@ -421,12 +456,10 @@ REGISTRY: Mapping[str, Message] = _catalog(
         ),
         # CovarianceWarning (decision D65): the eigenvalue adjustment of decision D4
         # applied to a signed multiway estimate, and an indefinite covariance whose
-        # dependent inference is withheld (decision D62).  No covariance issues them
-        # yet.
-        # ``reference``: the Stata command of the same estimator that applies the
-        # same adjustment, ``ppmlhdfe``, or ``reghdfe`` for fixed-effect log-OLS
-        # ("VCV matrix was non-positive semi-definite; adjustment from Cameron,
-        # Gelbach & Miller applied").
+        # dependent inference is withheld (decision D62).
+        # ``reference``: ``reghdfe`` for the modern full-plus-slope-block sequence or
+        # fixed-effect log-OLS, ``ppmlhdfe`` for the legacy full-frame sequence on
+        # nonlinear absorbed fits, and ``fixest`` for the 1e-12 eigenvalue floor.
         (
             "covariance.psd_adjusted",
             "The signed multiway covariance was not positive semidefinite; {count} "

@@ -11,32 +11,30 @@ from __future__ import annotations
 
 import importlib
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol, cast
 
 import numpy as np
 
 from powermean.fe._cancel_storage import FloatStorage, IndexArray, IndexStorage
 from powermean.fe.admission_incidence import QuotientRank
+from powermean.fe.admission_records import WorkLog
 from powermean.fe.certificate_basis import Witness
-from powermean.fe.geometry_design import NullProjection, SelectedProof
+from powermean.fe.geometry_design import NullProjection, SelectedProof, SparseUnitTerms
 from powermean.fe.geometry_eigh import witnessed_eigh
 from powermean.fe.geometry_errors import GeometryRankError
 from powermean.fe.geometry_gram import symmetric_gram
-from powermean.fe.geometry_storage import BoolArray, _build_record
+from powermean.fe.geometry_storage import (
+    BoolArray,
+    _build_record,
+    _normalize_column_sign,
+)
 from powermean.fe.retained import CenteredDesign
+from powermean.model.compensated import _accurate_matmul, _pairwise_twosum
 from powermean.model.variance import FloatArray
 
 _VALID_BASIS_KINDS = ("gram_eigh",)
 _FLOAT64_MAX = float(np.finfo(np.float64).max)
-
-
-def _normalize_column_sign(vector: FloatArray) -> FloatArray:
-    peak = float(np.abs(vector).max(initial=0.0))
-    if peak == 0.0:
-        return vector.copy()
-    first = int(np.argmax(np.abs(vector)))
-    return (-vector).copy() if vector[first] < 0.0 else vector.copy()
 
 
 def _gap_ratio(smallest_retained: float, largest_discarded: float) -> float:
@@ -313,8 +311,6 @@ def _block_diagnostics(
 # boundary; a closer value is left to the spectral construction, which decides.
 CLEAR_MARGIN = 2.0
 CHOLESKY_LIMIT = 1e290
-_DEKKER_SPLIT = 134217729.0
-_DEKKER_SAFE = 1e140
 _UNIT = float(np.finfo(np.float64).eps) / 2.0
 
 
@@ -333,6 +329,15 @@ _solve_triangular = cast(
 )
 
 
+class _Potrf(Protocol):
+    def __call__(
+        self, a: FloatArray, /, *, lower: bool, clean: bool, overwrite_a: bool
+    ) -> tuple[FloatArray, int]: ...
+
+
+_potrf = cast(_Potrf, importlib.import_module("scipy.linalg.lapack").dpotrf)
+
+
 @dataclass(slots=True)
 class SelectionTracker:
     """Mutable fit-local counter for attempted proof and compensated passes."""
@@ -346,76 +351,22 @@ class SelectionTracker:
     n_proof_attempts: int = 0
     n_residual_bound_passes: int = 0
     n_split_products: int = 0
+    operator_work: WorkLog = field(default_factory=WorkLog)
 
 
-def _pairwise_twosum(
-    values: FloatArray,
-    comp: FloatArray,
-    tracker: SelectionTracker | None = None,
-) -> tuple[FloatArray, FloatArray]:
-    """Sum rows of ``values + comp`` by tree ``TwoSum`` with rigorous error bound."""
-    if tracker is not None:
-        tracker.n_compensated_twosum_calls += 1
-    n_rows, width = values.shape
-    if width == 0:
-        zeros = np.zeros(n_rows, dtype=np.float64)
-        return zeros, zeros
-    abs_sum = np.abs(values).sum(axis=1) * (1.0 + float(width) * _UNIT)
-    s, e = values, comp
-    levels = 0
-    while s.shape[1] > 1:
-        levels += 1
-        half = s.shape[1] // 2
-        left, right = s[:, :half], s[:, half : 2 * half]
-        total = left + right
-        virtual = total - left
-        err = (left - (total - virtual)) + (right - virtual)
-        e_next = err + (e[:, :half] + e[:, half : 2 * half])
-        if s.shape[1] & 1:
-            s = np.concatenate((total, s[:, -1:]), axis=1)
-            e = np.concatenate((e_next, e[:, -1:]), axis=1)
-        else:
-            s, e = total, e_next
-    out = s[:, 0] + e[:, 0]
-    underflow = float(width) * (2.0**-1020)
-    bound = (
-        _UNIT * np.abs(out)
-        + 4.0 * float(levels + 1) * (_UNIT * _UNIT) * abs_sum
-        + underflow
-    )
-    return out, bound
+def _abs_max(values: FloatArray) -> float:
+    """Largest absolute entry without a full temporary matrix."""
+    return float(np.maximum(-values.min(initial=0.0), values.max(initial=0.0)))
 
 
-def _accurate_matmul(
-    left: FloatArray,
-    right: FloatArray,
-    tracker: SelectionTracker | None = None,
-) -> tuple[FloatArray, FloatArray] | None:
-    """Evaluate ``left @ right`` via Dekker ``TwoProd`` and tree ``TwoSum``."""
-    with np.errstate(all="ignore"):
-        l_max = float(np.abs(left).max(initial=0.0))
-        r_max = float(np.abs(right).max(initial=0.0))
-    if not (np.isfinite(l_max) and np.isfinite(r_max)):
-        return None
-    if l_max > _DEKKER_SAFE or r_max > _DEKKER_SAFE:
-        return None
-    n_rows, n_cols = left.shape[0], right.shape[1]
-    if tracker is not None:
-        tracker.n_compensated_matmul_cols += n_cols
-    out = np.zeros((n_rows, n_cols), dtype=np.float64)
-    err = np.zeros((n_rows, n_cols), dtype=np.float64)
-    cx = _DEKKER_SPLIT * left
-    hx = cx - (cx - left)
-    tx = left - hx
-    for col in range(n_cols):
-        vec = right[:, col]
-        prod = left * vec
-        cy = _DEKKER_SPLIT * vec
-        hy = cy - (cy - vec)
-        ty = vec - hy
-        comp = ((hx * hy - prod) + hx * ty + tx * hy) + tx * ty
-        out[:, col], err[:, col] = _pairwise_twosum(prod, comp, tracker)
-    return out, err
+def _abs_row_max(matrix: FloatArray) -> float:
+    """Maximum absolute row sum in original column order."""
+    per_panel = max(1, (1 << 20) // max(8, 8 * matrix.shape[1]))
+    found = 0.0
+    for first in range(0, matrix.shape[0], per_panel):
+        panel = matrix[first : first + per_panel]
+        found = float(np.maximum(found, np.abs(panel).sum(axis=1).max(initial=0.0)))
+    return found
 
 
 def _split_residual(
@@ -439,7 +390,7 @@ def _split_residual(
     with np.errstate(all="ignore"):
         w_abs = np.abs(witnesses)
         w_max = float(w_abs.max(initial=0.0))
-        l_max = float(np.abs(left).max(initial=0.0))
+        l_max = _abs_max(left)
         if not (np.isfinite(w_max) and np.isfinite(l_max)):
             return None
         if not np.array_equal(witnesses, np.rint(witnesses)):
@@ -448,21 +399,28 @@ def _split_residual(
             return target.copy(), np.zeros_like(target)
         if (width + 8) * _UNIT >= 0.25 or w_max * float(width) > 2.0**50:
             return None
-        bulk = (
-            w_max * float(np.abs(left).sum(axis=1).max()) * (1.0 + 4.0 * width * _UNIT)
-        )
+        bulk = w_max * _abs_row_max(left) * (1.0 + 4.0 * width * _UNIT)
         if not (0.0 < bulk <= CHOLESKY_LIMIT):
             return None
         exponent = math.frexp(bulk)[1] - 51
         if exponent < -1000:
             return None
         step = math.ldexp(1.0, exponent)
-        high = np.rint(left / step) * step
-        low = left - high
-        # Exact partial sums need w_max * sum_j |high_ij| < 2**53 * step.
-        high_bulk = w_max * float(np.abs(high).sum(axis=1).max())
-        if not high_bulk <= 2.0**52 * step:
-            return None
+        first, residual = np.empty_like(target), np.empty_like(target)
+        panel_rows = max(1, (4 << 20) // max(8, 8 * width))
+        for low in range(0, left.shape[0], panel_rows):
+            rows = slice(low, low + panel_rows)
+            source = left[rows]
+            split = source / step
+            np.rint(split, out=split)
+            split *= step
+            # Every partial sum in this tile satisfies the same global bound.
+            high_bulk = w_max * _abs_row_max(split)
+            if not high_bulk <= 2.0**52 * step:
+                return None
+            first[rows] = target[rows] - split @ witnesses
+            np.subtract(source, split, out=split)
+            residual[rows] = first[rows] - split @ witnesses
         if tracker is not None:
             tracker.n_split_products += 1
         counts = np.count_nonzero(witnesses, axis=0).astype(np.float64)
@@ -470,8 +428,6 @@ def _split_residual(
         low_err = (
             gamma_w * (0.5 * step) * w_abs.sum(axis=0) + (counts + 2.0) * 2.0**-1060
         )
-        first = target - high @ witnesses
-        residual = first - low @ witnesses
         err = (_UNIT * (np.abs(first) + np.abs(residual)) + low_err[None, :]) * (
             1.0 + 8.0 * _UNIT
         )
@@ -511,7 +467,7 @@ def _block_majorant(norm_off: float, norm_diag: float) -> float:
 def _frobenius_upper(values: FloatArray) -> float:
     """Scaled Frobenius upper bound, including dimension-dependent reduction error."""
     guard = (2 * values.size + 8) * _UNIT
-    scale = float(np.abs(values).max(initial=0.0))
+    scale = _abs_max(values)
     if not np.isfinite(scale) or guard >= 0.25:
         return float("inf")
     if scale == 0.0:
@@ -602,6 +558,7 @@ def _gram_null_defects(
     *,
     rtol: float,
     tracker: SelectionTracker,
+    identified: FloatArray | None = None,
 ) -> tuple[float, float] | None:
     """Upper bounds on full and retained float64 Gram null-subspace perturbations."""
     held = set(quotient.kept)
@@ -623,8 +580,13 @@ def _gram_null_defects(
     kept_r = k + np.asarray(quotient.kept, dtype=np.intp)
     columns = np.concatenate([np.arange(k, dtype=np.intp), kept_r])
     dep_cols = k + dep_r
+    selected_nuisance = (
+        identified[:, k:]
+        if identified is not None and identified.shape[0] == columns.size
+        else gram[np.ix_(columns, kept_r)]
+    )
     blocks = (
-        gram[np.ix_(columns, kept_r)],
+        selected_nuisance,
         gram[np.ix_(columns, dep_cols)],
         gram[np.ix_(dep_cols, kept_r)],
         gram[np.ix_(dep_cols, dep_cols)],
@@ -969,16 +931,25 @@ def _retained_min_bound(
     if fast_mu > 8.0 * delta_ord:
         return fast_mu
     r = l_rr.shape[0]
-    tracker.n_triangular_solve_calls += 1
+    l_frob_sq = float(np.einsum("ij,ij->", l_rr, l_rr))
+    lower = np.asfortranarray(l_rr)
+    panels: list[float] = []
     try:
-        l_inv = np.asarray(
-            _solve_triangular(l_rr, np.eye(r, dtype=np.float64), lower=True),
-            dtype=np.float64,
-        )
+        for first in range(0, r, 128):
+            last = min(first + 128, r)
+            rhs = np.zeros((r, last - first), order="F")
+            rhs[np.arange(first, last), np.arange(last - first)] = 1.0
+            tracker.n_triangular_solve_calls += 1
+            inverse = _solve_triangular(lower, rhs, lower=True)
+            panels.append(_frobenius_upper(inverse))
     except np.linalg.LinAlgError:
         return None
-    l_frob_sq = float(np.einsum("ij,ij->", l_rr, l_rr))
-    inv_frob = _frobenius_upper(l_inv)
+    # The Euclidean norm of the panel bounds also bounds the full inverse.
+    inv_frob = (
+        panels[0]
+        if len(panels) == 1
+        else _frobenius_upper(np.asarray(panels, dtype=np.float64))
+    )
     gamma_r = r * _UNIT / (1.0 - r * _UNIT)
     gamma_r1 = (r + 1) * _UNIT / (1.0 - (r + 1) * _UNIT)
     err_inv = gamma_r * np.sqrt(l_frob_sq) * inv_frob
@@ -1018,9 +989,14 @@ def _slopes_proven(
         return False
     order = np.concatenate([kept_r, active])
     tracker.n_cholesky_calls += 1
-    try:
-        factor = np.linalg.cholesky(gram[np.ix_(order, order)])
-    except np.linalg.LinAlgError:
+    side = order.size
+    buffer = np.empty((side, side), order="F")
+    for first in range(0, side, 128):
+        columns = order[first : first + 128]
+        buffer[:, first : first + columns.size] = gram[np.ix_(order, columns)]
+    factor, info = _potrf(buffer, lower=True, clean=True, overwrite_a=True)
+    del buffer
+    if info:
         return False
     with np.errstate(all="ignore"):
         l_rr, l_xx = factor[:r, :r], factor[r:, r:]
@@ -1032,14 +1008,14 @@ def _slopes_proven(
         mu_r = _retained_min_bound(l_rr, c_req, w_norm_sq, delta_ord, tracker)
         if mu_r is None:
             return False
+        lxx_sq = float(np.einsum("ij,ij->", l_xx, l_xx))
+        del l_rr, l_xx, factor
         mu_spec = max(mu_r - delta_full, c_req)
         rho_ord = delta_ord / (0.75 * mu_r)
         rho_spec = delta_full / (0.75 * mu_spec)
         levels = gram.shape[0] - n_slopes
         gamma_l = levels * _UNIT / (1.0 - levels * _UNIT)
-        r_inf = float(
-            np.abs(gram[n_slopes:, n_slopes:]).sum(axis=1).max(initial=0.0)
-        ) / (1.0 - gamma_l)
+        r_inf = _abs_row_max(gram[n_slopes:, n_slopes:]) / (1.0 - gamma_l)
         g_xr = gram[:k, k:] if k == n_slopes else gram[active, n_slopes:]
         scaled_xr = _frobenius_upper(g_xr / np.sqrt(diag_xx)[:, None])
         eps_proj = 2.0 * gamma_l * np.sqrt(float(r)) * scaled_xr / np.sqrt(
@@ -1048,7 +1024,7 @@ def _slopes_proven(
         eigh_err = 16.0 * float(levels) * _UNIT * r_inf / (0.75 * mu_spec)
         gamma_r = r * _UNIT / (1.0 - r * _UNIT)
         gamma_k = k * _UNIT / (1.0 - k * _UNIT)
-        lxx_err = gamma_k * float(np.einsum("ij,ij->", l_xx, l_xx))
+        lxx_err = gamma_k * lxx_sq
         eta_rel = (
             rho_ord
             + rho_spec
@@ -1073,7 +1049,7 @@ def _lower_bound_proven(
     if (size + 1) * _UNIT >= 0.25:
         return None
     with np.errstate(all="ignore"):
-        bound = float(np.abs(matrix).sum(axis=1).max(initial=0.0))
+        bound = _abs_row_max(matrix)
         diagonal = float(np.abs(np.diag(matrix)).max(initial=0.0))
         trace = float(np.trace(matrix))
     if not (0.0 < bound <= CHOLESKY_LIMIT and 0.0 < floor <= CHOLESKY_LIMIT):
@@ -1083,11 +1059,11 @@ def _lower_bound_proven(
     shift += 8.0 * _UNIT * (diagonal + floor)
     if not np.isfinite(shift) or shift > diagonal:
         return None
-    shifted = matrix - shift * np.eye(size, dtype=np.float64)
+    shifted = np.array(matrix, dtype=np.float64, copy=True, order="F")
+    shifted[np.diag_indices_from(shifted)] -= shift
     tracker.n_cholesky_calls += 1
-    try:
-        factor = np.linalg.cholesky(shifted)
-    except np.linalg.LinAlgError:
+    factor, info = _potrf(shifted, lower=True, clean=True, overwrite_a=True)
+    if info:
         return None
     frobenius = 2.0 * float(np.einsum("ij,ij->", factor, factor))
     lower = shift - growth * frobenius - 4.0 * _UNIT * (diagonal + shift)
@@ -1122,6 +1098,10 @@ def _build_null_projection(
         return None
     if not np.all(np.isfinite(chol)):
         return None
+    try:
+        unit_terms = SparseUnitTerms.build(witnesses)
+    except MemoryError:
+        unit_terms = None
     return cast(
         NullProjection,
         _build_record(
@@ -1130,7 +1110,10 @@ def _build_null_projection(
             _dep_indices=IndexStorage.store(dep_cols),
             _witnesses=FloatStorage.store(witnesses),
             _chol=FloatStorage.store(chol),
+            _unit_terms=unit_terms,
             r_side=r_side,
+            unit_column=m == 1
+            and bool(np.all((witnesses == 0.0) | (np.abs(witnesses) == 1.0))),
         ),
     )
 
@@ -1183,7 +1166,9 @@ def _woodbury_gram(
         y_frob = _frobenius_upper(solved)
         solve_err = 2.0 * gamma_m * l_frob * y_frob
         raw_n = solved.T @ solved
-        found = 0.5 * (raw_n + raw_n.T)
+        found = raw_n + raw_n.T
+        found *= 0.5
+        del raw_n
         eps = solve_err * (2.0 * y_frob + solve_err) + 2.0 * gamma_m * y_frob * y_frob
         eps *= 1.0 + 16.0 * _UNIT
     if not (np.all(np.isfinite(found)) and np.isfinite(eps)):
@@ -1221,9 +1206,6 @@ def _pencil_proven(
         return None
     found, eps = woodbury
     with np.errstate(all="ignore"):
-        matrix = id_gram.copy()
-        matrix[k:, k:] += floor * found
-        matrix[np.diag_indices_from(matrix)] -= floor
         form_err = (
             8.0
             * _UNIT
@@ -1233,6 +1215,11 @@ def _pencil_proven(
             )
         )
         slack = (floor * eps + form_err) * (1.0 + 2.0**-20)
+        found *= floor
+        matrix = id_gram.copy()
+        matrix[k:, k:] += found
+        matrix[np.diag_indices_from(matrix)] -= floor
+    del found, woodbury
     if not (np.all(np.isfinite(matrix)) and np.isfinite(slack) and slack > 0.0):
         return None
     excess = _lower_bound_proven(matrix, slack, tracker)
@@ -1450,7 +1437,7 @@ def _retained_bounds(g_rr: FloatArray) -> tuple[float, float, float] | None:
         return None
     gamma_l = levels * _UNIT / (1.0 - levels * _UNIT)
     with np.errstate(all="ignore"):
-        r_inf = float(np.abs(g_rr).sum(axis=1).max(initial=0.0))
+        r_inf = _abs_row_max(g_rr)
         r_diag = float(np.diag(g_rr).max(initial=0.0))
     r_low = r_diag - gamma_l * r_inf
     return gamma_l, r_low, r_inf / (1.0 - gamma_l)
@@ -1475,7 +1462,7 @@ def _candidate_spectrum_proven(
         return None
     gamma_p = p * _UNIT / (1.0 - p * _UNIT)
     with np.errstate(all="ignore"):
-        top = float(np.abs(gram).sum(axis=1).max(initial=0.0))
+        top = _abs_row_max(gram)
         d_max = float(np.diag(gram).max(initial=0.0))
     top_low = d_max - gamma_p * top
     top_high = float(np.nextafter(top / (1.0 - gamma_p), np.inf))
@@ -1485,7 +1472,9 @@ def _candidate_spectrum_proven(
     dep = _dependent_witnesses(quotient) if op_bounds is not None else None
     if op_bounds is None or dep is None:
         return None
-    defects = _gram_null_defects(gram, k, quotient, dep, rtol=rtol, tracker=prep)
+    defects = _gram_null_defects(
+        gram, k, quotient, dep, rtol=rtol, tracker=prep, identified=id_gram
+    )
     if defects is None or defects[0] > 0.5 * rtol * top_low:
         return None
     delta_full, delta_ret = defects

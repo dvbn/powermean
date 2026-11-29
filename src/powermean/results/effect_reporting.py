@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+from fractions import Fraction
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import cast
@@ -17,6 +18,7 @@ import pandas as pd
 
 from powermean.data.request_values import invalid
 from powermean.effects.targets import (
+    CovarianceProjection,
     IntervalKind,
     LinearTarget,
     ReportingContext,
@@ -34,6 +36,7 @@ from powermean.results.effect_design import coefficient_target, simple_columns
 from powermean.results.naming import mean_label, order_text
 
 InfluenceProvider = Callable[[], pd.DataFrame]
+TargetInfluenceProvider = Callable[[FloatArray], "pd.Series[float]"]
 
 
 def context_snapshot(
@@ -45,6 +48,8 @@ def context_snapshot(
     *,
     point: ReportingPoint,
     metadata: Mapping[str, object],
+    exact_beta: tuple[Fraction, ...] = (),
+    beta_radius: tuple[Fraction, ...] = (),
 ) -> ReportingContext:
     """Bind already reported numeric coordinates and small metadata exactly once."""
     return ReportingContext(
@@ -55,6 +60,8 @@ def context_snapshot(
         omega,
         point,
         json.dumps(dict(metadata), sort_keys=True, separators=(",", ":")),
+        exact_beta,
+        beta_radius,
     )
 
 
@@ -99,6 +106,7 @@ class EffectResult:
     level: float
     ci: IntervalKind
     _influence_provider: InfluenceProvider | None = field(default=None, repr=False)
+    _target_influence: TargetInfluenceProvider | None = field(default=None, repr=False)
 
     @property
     def estimate(self) -> float:
@@ -177,6 +185,8 @@ class EffectResult:
         Raises the existing discarded-state/certification refusal from the provider.
         Ordinary target output never calls this method or reconstructs primitives.
         """
+        if self._target_influence is not None:
+            return self._target_influence(self.gradient).rename(self.term)
         if self._influence_provider is None:
             raise SpecificationError(
                 "specification.influence_discarded", {"request": "target influence"}
@@ -203,14 +213,16 @@ def effect_result(
     level: float = 0.95,
     ci: IntervalKind = "transform",
     influence_provider: InfluenceProvider | None = None,
+    projection: CovarianceProjection | None = None,
+    target_influence: TargetInfluenceProvider | None = None,
 ) -> EffectResult:
     """Build one settled simple-regressor target through the common engine."""
     if ci not in ("transform", "delta"):
         raise invalid("ci", ci, "'transform' or 'delta'")
     target, endpoints = coefficient_target(context, columns, term, contrast)
-    numeric = evaluate(context, target, level=level, ci=ci)
+    numeric = evaluate(context, target, level=level, ci=ci, projection=projection)
     return EffectResult(
-        context, numeric, term, endpoints, level, ci, influence_provider
+        context, numeric, term, endpoints, level, ci, influence_provider, target_influence,
     )
 
 

@@ -57,7 +57,7 @@ from powermean.inference.hc import (
     _joint_composition,
     linear_hc,
 )
-from powermean.inference.ssc import AppliedConvention, ResolvedConvention, direct_errors
+from powermean.inference.ssc import AppliedConvention, ResolvedConvention
 from powermean.model.order_scale import OrderScale
 from powermean.model.rows import _immutable
 from powermean.model.variance import FloatArray, _finite_array
@@ -165,6 +165,7 @@ class HCScale:
             self.applied,
             frequency=self.frequency,
             bread=self.bread,
+            order=self.order,
         )
 
     def __call__(self, evaluation: JointEvaluation, /) -> ReportedScale:
@@ -172,7 +173,7 @@ class HCScale:
         found = self.covariance(evaluation)
         return ReportedScale(
             gamma=evaluation.gamma,
-            standard_errors=direct_errors(found.gate_covariance, self.order),
+            standard_errors=found.gate_errors(self.order),
             order=self.order,
         )
 
@@ -240,15 +241,16 @@ class LinearHCScale:
             and _same(evaluation.units.identifiers, candidate.units.identifiers)
         ):
             raise ValueError(NOT_POINT)
-        return linear_hc(self.solved, self.method, self.convention)
+        return linear_hc(self.solved, self.method, self.convention, order=self.order)
 
     def __call__(self, evaluation: LinearEvaluation, /) -> ReportedScale:
         """The record at ``evaluation.gamma``, from the captured solve at that point."""
         found = self.covariance(evaluation)
         return ReportedScale(
             gamma=evaluation.gamma,
-            standard_errors=direct_errors(found.gate_covariance, self.order),
+            standard_errors=found.gate_errors(self.order),
             order=self.order,
+            covariance_rank=found.estimate.rank,
         )
 
 

@@ -47,9 +47,9 @@ intervals.
 
 A later covariance (``vcov``) is formed again from the retained primitives by the
 convention of the fit, for ``"robust"`` or one classification retained with the fit, or,
-for the exact string of a named HC method with the explicit ``ssc`` and ``bread`` of its
-call, and for a typed cluster request of retained dimensions (``{"cluster": "a + b"}``
-with ``"multiway"`` and ``"psd"``) with the explicit ``ssc`` of its call, by the
+for the exact string of a named HC method, ``"robust"`` or a typed cluster request of
+retained dimensions (``{"cluster": "a + b"}`` with ``"multiway"`` and ``"psd"``) with
+the explicit ``ssc`` and ``bread`` of its call, by the
 retained adapters at the certified point (:mod:`powermean.results.active_covariance`);
 the covariance requested at the fit is cached and served without them, so that
 ``keep_influence=False`` keeps the default available while a request that needs the
@@ -76,6 +76,7 @@ import math
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Literal, Unpack, overload
 
 import numpy as np
@@ -85,8 +86,12 @@ from powermean import messages
 from powermean._prepare.compose import _owned_index
 from powermean.data.request_values import OMITTED, choice, given
 from powermean.data.specs import Estimator
-from powermean.effects.targets import IntervalKind, ReportingContext, ReportingPoint
+from powermean.effects.targets import (
+    CovarianceProjection, IntervalKind, ReportingContext, ReportingPoint, rounded_coordinate,
+)
 from powermean.errors import ConvergenceError, SpecificationError
+from powermean.model.log_affine import AffinePoint
+from powermean.model.represented_point import response_residuals
 from powermean.model.variance import FloatArray
 from powermean.results import covariance, naming, prediction
 from powermean.results.absorbed_owned import RetainedCertificateSnapshot
@@ -100,6 +105,7 @@ from powermean.results.contrast_reporting import ContrastResult, contrast_result
 from powermean.results.effect_design import simple_columns
 from powermean.results.effect_reporting import (
     EffectResult,
+    TargetInfluenceProvider,
     context_snapshot,
     effect_result,
     effects_table,
@@ -128,6 +134,7 @@ from powermean.results.retained_gamma import RetainedGammaResult
 from powermean.results.sample import SampleView
 from powermean.results.summary import render
 from powermean.solve.cancelled_records import CancelledCertificate
+from powermean.solve.certificate import Certificate
 from powermean.solve.iols.normalization import IolsScaleFailure
 
 if TYPE_CHECKING:
@@ -378,8 +385,18 @@ class Result:
 
     # ---------------------------------------------------------------- reports
 
+    def _affine_point(self) -> AffinePoint | None:
+        chart = self._retained.linear_chart
+        if chart is not None:
+            return chart.point(self._theta())
+        precise = self._retained.represented_point
+        return None if precise is None else precise.reported(self._retained.sample)
+
     def _beta(self) -> FloatArray:
         """The reported coefficients ``theta / d / omega``."""
+        point = self._affine_point()
+        if point is not None:
+            return point.high
         return self._retained.sample.order_scale.coefficients(self._theta())
 
     def coef(self) -> pd.Series[float]:
@@ -424,6 +441,13 @@ class Result:
         if self._fe is not None:
             return self._fe._reporting_context()
         record = self._active("a coefficient target")
+        chart = self._retained.linear_chart
+        precise = self._retained.represented_point
+        if chart is not None:
+            radius = () if chart.exact_origin is None else chart.exact_origin.radius
+        else:
+            radius = () if precise is None else precise.reporting_radius
+        point = self._affine_point()
         return context_snapshot(
             self._retained.names,
             self._beta(),
@@ -432,7 +456,34 @@ class Result:
             self.estimator.mean.omega,
             point=ReportingPoint(str(self._retained.status)),
             metadata=record.to_dict(),
+            exact_beta=() if point is None else point.exact,
+            beta_radius=radius,
         )
+
+    def _covariance_projection(self) -> CovarianceProjection | None:
+        """Keep the target action at the selected point when covariance terms cancel."""
+        if self._fe is not None:
+            return None
+        chart = self._retained.linear_chart
+        precise = self._retained.represented_point
+        if (chart is None or chart.normal is None) and (precise is None or precise.basis is None):
+            return None
+        record = self._active("a coefficient target")
+        if not isinstance(record, CovarianceRecord):
+            return None
+        from powermean.results.log_contrast import projector
+
+        return projector(self._retained, record)
+
+    def _target_influence(self, gradient: FloatArray) -> pd.Series[float]:
+        """Apply the gradient before the coefficient influence rows are rounded."""
+        retained = self._retained
+        chart, influence = retained.linear_chart, retained.influence
+        assert chart is not None and chart.normal is not None and influence is not None
+        active = influence.units.identifiers
+        values, _ = chart.normal.projected(gradient[None, :], active)
+        positions = retained.sample.positions[active]
+        return pd.Series(values[:, 0], index=pd.Index(positions.tolist(), name="position"))
 
     def effect(
         self,
@@ -472,6 +523,8 @@ class Result:
             level=level,
             ci=ci,
             influence_provider=self.influence,
+            projection=self._covariance_projection(),
+            target_influence=self._precision_influence(),
         )
 
     def contrast(
@@ -517,7 +570,15 @@ class Result:
             level=level,
             ci=ci,
             influence_provider=self.influence,
+            projection=self._covariance_projection(),
+            target_influence=self._precision_influence(),
         )
+
+    def _precision_influence(self) -> TargetInfluenceProvider | None:
+        if self._fe is not None or self._retained.influence is None:
+            return None
+        chart = self._retained.linear_chart
+        return self._target_influence if chart is not None and chart.normal is not None else None
 
     def effects(
         self,
@@ -562,7 +623,7 @@ class Result:
         degenerate; negative or undefined covariance is missing. Empty or inconsistent
         requests refuse.
         """
-        return restriction_result(self._reporting_context(), r, q)
+        return restriction_result(self._reporting_context(), r, q, projection=self._covariance_projection())
 
     def test(self, expression: str) -> RestrictionResult:
         """Test one affine coefficient equality, for example ``"x1 = x2"``.
@@ -571,7 +632,7 @@ class Result:
         name reported coefficients; arithmetic and real constants are allowed.
         Multi-equation strings and Python evaluation are not supported.
         """
-        return equality_result(self._reporting_context(), expression)
+        return equality_result(self._reporting_context(), expression, projection=self._covariance_projection())
 
     def lincom(self, expression: str, *, level: float = 0.95) -> CombinationResult:
         """Report an affine combination, for example ``"x1 + 2*x2"``.
@@ -580,7 +641,8 @@ class Result:
         p-value, ordinary interval, full gradient, table and active metadata.
         Variance is the full c'Vc; normal/t inference uses the active reference.
         """
-        return linear_result(self._reporting_context(), expression, level=level)
+        return linear_result(self._reporting_context(), expression, level=level,
+                             projection=self._covariance_projection())
 
     def nlcom(self, expression: str, *, level: float = 0.95) -> CombinationResult:
         """Report smooth coefficient algebra by the analytic delta method.
@@ -590,7 +652,8 @@ class Result:
         coefficients. The active full covariance is used once. Identifiers name
         reported coefficients; arbitrary Python evaluation is never used.
         """
-        return nonlinear_result(self._reporting_context(), expression, level=level)
+        return nonlinear_result(self._reporting_context(), expression, level=level,
+                                projection=self._covariance_projection())
 
     def with_vcov(
         self, spec: object, *, ssc: object = OMITTED, bread: object = OMITTED
@@ -653,8 +716,15 @@ class Result:
             reference and ``psd`` treatment, with no second scaling; never a
             key of the mapping.
         bread : {"observed", "expected"}, optional
-            The bread of a named HC method; omitted, the observed bread.  Beside
-            ``"robust"`` or a cluster only ``"observed"`` is accepted.
+            The bread of a named HC method, ``"robust"`` or a one-way or multiway
+            cluster request.  Omitted, the bread of the fit's request for
+            ``spec=None`` and the observed bread for any other ``spec``.  A request
+            other than the fit's own needs the influence contributions and is
+            refused after ``keep_influence=False``.
+            :meth:`influence` keeps the observed bread whatever the request.  With
+            fixed effects the keyword is refused: a joint fit takes ``"bread"`` as a
+            key of the ``spec`` mapping, and cancelled, mixed and WZ-adjusted
+            covariances require ``"observed"``.
 
         Returns
         -------
@@ -743,6 +813,12 @@ class Result:
             quantile, p_values = t_columns(reference, level, statistic)
         with np.errstate(over="ignore", invalid="ignore"):
             half = np.where(usable, quantile * errors, np.nan)
+        lower, upper = estimate-half, estimate+half
+        point = self._affine_point()
+        if point is not None:
+            for j in np.flatnonzero(usable & np.isfinite(half)):
+                lower[j] = rounded_coordinate(point.exact[j] - Fraction(half[j]))
+                upper[j] = rounded_coordinate(point.exact[j] + Fraction(half[j]))
         status = np.where(usable, "ok", np.where(errors == 0, "degenerate", "missing"))
         return pd.DataFrame(
             {
@@ -751,8 +827,8 @@ class Result:
                 "std_error": errors,
                 "statistic": statistic,
                 "p_value": p_values,
-                "conf_low": estimate - half,
-                "conf_high": estimate + half,
+                "conf_low": lower,
+                "conf_high": upper,
                 "inference": status.astype(object),
             }
         )
@@ -870,8 +946,22 @@ class Result:
             raise self._linear_refusal("a prediction")
         if not retained.certified:
             raise self._withheld()
-        beta = self._beta()
+        point = self._affine_point()
+        beta = self._beta() if point is None else point.high
         sample = retained.sample
+        precise = retained.represented_point
+        if kind == "residual" and precise is not None:
+            assert isinstance(retained.certificate, Certificate)
+            evaluation = retained.certificate.evaluation
+            assert evaluation is not None
+            residual = response_residuals(sample, evaluation, precise, self.estimator.variance)
+            return prediction.residual_values(residual, self._sample.labels, sample.omega)
+        if kind == "residual" and (retained.linear_offset_resolved or retained.linear_chart is not None):
+            assert retained.certificate is not None and retained.certificate.evaluation is not None
+            residual = retained.certificate.evaluation.residual
+            return prediction.residual_series(
+                np.zeros_like(residual), residual, self._sample.labels, 0.0
+            )
         if kind == "residual":
             omega = retained.estimator.mean.omega
             with np.errstate(over="raise", invalid="raise"):
@@ -880,8 +970,12 @@ class Result:
             return prediction.residual_series(
                 q, sample.problem.response, self._sample.labels, omega
             )
+        precise_log = retained.linear_offset_resolved or point is not None
+        raw_exposure = precise_log and retained.columns.exposure is not None
         if data is None:
-            fitted = prediction.power_mean(sample.data.design, beta, sample.data.offset)
+            matrix = sample.data.design
+            offset = sample.data.offset if not raw_exposure else sample.data.exposure
+            assert offset is not None
             index: pd.Index[Any] = self._sample.labels
         else:
             if not isinstance(data, pd.DataFrame):
@@ -890,23 +984,31 @@ class Result:
             columns, names = retained.design.columns, sample.data.column_names
             if len(names) != len(columns):  # a collinear regressor was omitted
                 matrix = matrix[:, [columns.index(name) for name in names]]
-            offset = self._prediction_offset(data)
-            fitted = prediction.power_mean(matrix, beta, offset)
+            offset = self._prediction_offset(data, raw_exposure=raw_exposure)
             index = _owned_index(data.index)
+        if precise_log:
+            from powermean.model.log_affine import fitted_means
+
+            fitted = fitted_means(
+                matrix, np.zeros_like(offset) if raw_exposure else offset, beta, point=point,
+                exposure=offset if raw_exposure else None,
+            )
+        else:
+            fitted = prediction.power_mean(matrix, beta, offset)
         series = pd.Series(fitted, index=index, name=kind)
         series.attrs["label"] = naming.prediction_label(retained.estimator.mean.omega)
         series.attrs["omega"] = retained.estimator.mean.omega
         return series
 
-    def _prediction_offset(self, data: pd.DataFrame) -> FloatArray:
+    def _prediction_offset(self, data: pd.DataFrame, *, raw_exposure: bool = False) -> FloatArray:
         """The raw offset of the prediction rows: a column read, or an expression."""
         retained = self._retained
         columns = retained.columns
         design = retained.offset_design
         if design is not None:
             return prediction.expression_offset(
-                design, data, exposure=columns.exposure is not None
+                design, data, exposure=columns.exposure is not None, raw_exposure=raw_exposure,
             )
         return prediction.offset_of(
-            data, offset=columns.offset, exposure=columns.exposure
+            data, offset=columns.offset, exposure=columns.exposure, raw_exposure=raw_exposure,
         )

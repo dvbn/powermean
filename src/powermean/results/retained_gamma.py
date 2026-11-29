@@ -37,6 +37,7 @@ from powermean.results.retained_gamma_witnesses import (
 from powermean.results.retained_input_values import ProblemKey
 from powermean.results.retained_inputs import ProblemIdentityMap
 from powermean.solve.support_gamma import STATUS, GammaResult, Solve, Status
+from powermean.solve.support_gamma_overlap import GammaOverlap
 from powermean.solve.support_gamma_lp import LPReport, Stage
 from powermean.solve.support_lp import LPControls
 
@@ -179,6 +180,7 @@ class RetainedGammaResult:
     controls: LPControls
     solves: tuple[RetainedGammaSolve, ...]
     reason: str
+    overlap: GammaOverlap | None = None
 
     @property
     def status(self) -> Status:
@@ -228,6 +230,9 @@ def snapshot_gamma_result(
     """Detach an admitted ``GammaResult`` into a :class:`RetainedGammaResult`."""
     if type(result) is not GammaResult:
         raise TypeError("result must be a concrete GammaResult")
+    if result.overlap is not None:
+        # The exact loadings follow the live problem's positive row order.
+        problem_snapshot = None
     if problem_map is None and problem_snapshot is None:
         problem_map = ProblemIdentityMap()
     if partition_map is None and problem_snapshot is None:
@@ -255,7 +260,7 @@ def snapshot_gamma_result(
         for s in result.solves
     )
     return RetainedGammaResult(
-        prob.key, prob, result.controls, solves, str(result.reason)
+        prob.key, prob, result.controls, solves, str(result.reason), result.overlap
     )
 
 

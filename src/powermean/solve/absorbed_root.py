@@ -32,12 +32,14 @@ The steps of :func:`solve_absorbed_root`, in order:
    caller start); it is not certified, and no continuation leaves from it.
    Otherwise the nearest convex member of the family is fitted on the SAME sample
    object, by the organization the fit requested, with its unchanged solver, start,
-   options, trigger and audit (the caller's ``convex`` callable); nothing selects,
-   drops or adds a row for it.  Its point enters the full coordinates with the slopes
-   it holds and ``alpha = sum_d w_d e_d`` over every original level ``d``, the exact
-   rational witnesses ``D_d = E_J w_d`` of the basis applied to its effects (the
-   normalized recovery of a fitted-index point, the profile state of a profiled
-   one); the start's index gap to the convex index is recorded, not gated.
+   convergence controls and trigger (the caller's ``convex`` callable). R41 removes
+   the initializer certificate and its assessment-driven polish retry; its native
+   convergence and completed final work decide whether a root stage may open.
+   Nothing selects, drops or adds a row for it. Its point enters the full coordinates
+   with the slopes it holds and ``alpha = sum_d w_d e_d`` over every original level
+   ``d``. The exact rational witnesses ``D_d = E_J w_d`` of the basis act on its
+   effects: the normalized recovery of a fitted-index point or the profile state.
+   The start's index gap to the convex index is recorded, not gated.
 2. The merit metric, formed once at the start: ``"gamma"`` (the default), the
    observed bread of the Gamma equation of the same rows at the start,
    ``B' diag(a c_Gamma) B``; or ``"gram"``, ``B'B`` on the rows of positive weight;
@@ -65,10 +67,10 @@ The steps of :func:`solve_absorbed_root`, in order:
 4. The conclusion.  The point of the target stage, whose certificate is the fresh
    certificate on the target equation (the stage of the target variance is always
    the one retained); where no root stage opened (the automatic initializer was not
-   certified, its point had no representable effects, or the metric could not be
+   converged, its point had no representable effects, or the metric could not be
    formed) no point is selected and the operative reason is the initializer's or the
    metric's: no inference is formed at an initializer, and the convex fit's own
-   audit stays in its record.
+   convergence history stays in its record.
 
 No absorption, profile, dense indicator, ridge, pseudoinverse, weight floor, metric
 swap or second optimizer is used by the root stages.  Budgets: the convex
@@ -83,7 +85,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Literal
 
@@ -96,7 +98,7 @@ from powermean.fe.admission_records import WorkLog
 from powermean.fe.certificate_basis import CertificateBasis, embed, owned_basis
 from powermean.fe.certificate_coordinates import coordinates
 from powermean.fe.reductions import immutable_array
-from powermean.model.rows import evaluate_rows
+from powermean.model.rows import evaluate_criterion, evaluate_rows
 from powermean.model.variance import (
     CancelledFamily,
     FloatArray,
@@ -104,39 +106,62 @@ from powermean.model.variance import (
     score_unit,
 )
 from powermean.solve.absorbed_certificate import (
-    CandidateAudit,
+    FE_GATES,
     FEPointCertificate,
     certify_point,
 )
 from powermean.solve.absorbed_certificate import assessment as fe_assessment
+from powermean.solve.absorbed_certificate_block import BlockFactor, block_factorized
 from powermean.solve.absorbed_certificate_factor import (
     Calls,
+    FactorRecord,
     SuperLU,
     factor_side,
-    factorized,
 )
 from powermean.solve.absorbed_certificate_geometry import (
+    compact_hessian,
     equilibration,
-    hessian,
     moment,
     one_norm,
     scaled_curvature,
     scaled_ordinary,
 )
+from powermean.solve.absorbed_certificate_history import (
+    CandidateHistory,
+    convex_convergence,
+)
 from powermean.solve.absorbed_certificate_point import root_base
 from powermean.solve.absorbed_certificate_scale import FEScaleProvider
-from powermean.solve.absorbed_certificate_sparse import conditioning, merit_whitened
+from powermean.solve.absorbed_certificate_sparse import (
+    conditioning,
+    merit_bytes,
+    merit_whitened,
+)
+from powermean.solve.absorbed_dense_factor import (
+    SCHUR_WORKSPACE_BYTES,
+    DenseCholesky,
+    live_siblings,
+)
 from powermean.solve.absorbed_direction import IndexPoint, normalize
 from powermean.solve.absorbed_root_records import (
+    LIGHT_ACCEPTED,
+    LIGHT_KEY,
     OPERATION,
     AbsorbedRootCandidate,
     AbsorbedRootInitializer,
     AbsorbedRootStage,
     AbsorbedRootWork,
+    BlockMerit,
     MeritFactor,
     RootDirectionRecord,
     RootPoint,
     RootStageSummary,
+)
+from powermean.solve.absorbed_root_step import (
+    AbsorbedStep,
+    AbsorptionFailedError,
+    StepControls,
+    absorbed_step,
 )
 from powermean.solve.assessment import (
     Assessment,
@@ -145,6 +170,8 @@ from powermean.solve.assessment import (
 )
 from powermean.solve.cancelled_records import MeritMetric, RootOptions
 from powermean.solve.certificate import outside_convex
+from powermean.solve.compact_assembly import JointLayout, kept_block
+from powermean.solve.compact_matrix import CompactMatrix
 from powermean.solve.factorization import SingularJacobianError
 from powermean.solve.joint_root import GAMMA, NOT_ROOT, nearest_convex
 from powermean.solve.m1_options import AbsorbedOptions
@@ -154,6 +181,7 @@ from powermean.solve.newton_trace import NativeReason, Timing
 from powermean.solve.options import SolverOptions
 from powermean.solve.profiled_trigger import WholePoint
 from powermean.solve.quantities import euclidean_norm
+from powermean.solve.reduced_nonlinear import ConditionalPoint
 from powermean.solve.root_kernel import (
     RootBudget,
     RootKernel,
@@ -161,15 +189,20 @@ from powermean.solve.root_kernel import (
     StageOutcome,
     Whitened,
     run_continuation,
+    run_path,
     run_root_stage,
 )
+from powermean.solve.sparse_matrix import SparseMatrix
 from powermean.solve.status import NATIVE_STATUS, Status
+from powermean.solve.warm_joint_native import NativeProjection
+from powermean.systems.joint import _weighted_criterion
 from powermean.systems.profiled import PointProfile
 
-ConvexFit = tuple[IndexCandidate | ProfiledCandidate, CandidateAudit]
+ConvexFit = tuple[IndexCandidate | ProfiledCandidate, CandidateHistory]
 # The caller's same-sample convex fit of the requested organization at a variance.
 ConvexRunner = Callable[[PowerVariance], ConvexFit]
 NOT_REPRESENTABLE = "the root point is not representable in float64"
+KINDS = ("newton", "newton_limit", "irls")
 
 
 # ------------------------------------------------------------------- the points
@@ -233,11 +266,17 @@ class _Fit:
     scale: FEScaleProvider
     basis: CertificateBasis
     design: FloatArray
+    layout: JointLayout
     controls: CertificateControls
     work: WorkLog
     clock: tuple[float, float]
+    native: NativeProjection | None
     directions: list[RootDirectionRecord] = field(default_factory=list)
     merit_calls: Calls = field(default_factory=Calls)
+    absorbed_root: bool = False
+    absorbed_steps: list[AbsorbedStep] = field(default_factory=list)
+    fallback: list[str] = field(default_factory=list)
+    path_end: list[str] = field(default_factory=list)
 
     def timing(self) -> Timing:
         """The time since the solve began."""
@@ -253,6 +292,8 @@ class _State:
     variance: PowerVariance
     score: FloatArray
     curvature: FloatArray
+    rows: tuple[FloatArray, FloatArray] | None = None
+    criterion: float = math.nan
 
     @property
     def theta(self) -> FloatArray:
@@ -281,7 +322,12 @@ def _equations(fit: _Fit) -> Callable[[FloatArray, CancelledFamily], _State]:
         if not (np.isfinite(b).all() and np.isfinite(c).all()):
             raise FloatingPointError("the fresh rows are not representable")
         score = moment(fit.design, b, fit.basis)
-        return _State(point, stage, score, immutable_array(c))
+        if not fit.absorbed_root:
+            return _State(point, stage, score, immutable_array(c))
+        terms = evaluate_criterion(response, point.index, variance=stage)
+        value = _weighted_criterion(weights, terms)
+        found = (rows.score, rows.fisher_curvature)
+        return _State(point, stage, score, immutable_array(c), found, value)
 
     return equations
 
@@ -346,7 +392,10 @@ def _solved(
     """
     work = fit.work
     matrix = work.run(
-        "root_hessian", lambda: hessian(fit.design, state.curvature, fit.basis)
+        "root_hessian",
+        lambda: compact_hessian(
+            fit.design, state.curvature, fit.basis, layout=fit.layout
+        ),
     )
     try:
         scale = equilibration(matrix)
@@ -354,7 +403,15 @@ def _solved(
         raise _RefusedError(str(error)) from error
     ordinary = scaled_ordinary(matrix, scale)
     norm = one_norm(ordinary)
-    record, factor = work.run("root_lu", lambda: factorized(ordinary, "ordinary"))
+    record, factor = work.run(
+        "root_lu",
+        lambda: block_factorized(
+            ordinary,
+            "ordinary",
+            fit.layout.block,
+            allowance=SCHUR_WORKSPACE_BYTES,
+        ),
+    )
     nonzeros = (record.l_nnz, record.u_nnz)
     if factor is None:
         raise _RefusedError(record.reason or "the ordinary factor failed", nonzeros)
@@ -375,11 +432,78 @@ def _solved(
     return immutable_array(delta), nonzeros, (estimate, rcond)
 
 
+class _AbandonedError(Exception):
+    """The absorbed iteration failed its own check: the factored fallback runs now.
+
+    Not one of the kernel's caught errors, so it leaves the attempt, the stage and
+    the path at once (D3: the fallback does not wait for the absorbed run to end).
+    """
+
+
+def _absorbed_direction(
+    fit: _Fit, *, newton_only: bool = False
+) -> Callable[[_State], FloatArray]:
+    """The step of the absorbed iteration (R48, R73): :func:`absorbed_step`.
+
+    An absorption that does not converge marks the fit for the factored fallback
+    (``fit.fallback``) and abandons the absorbed iteration at once
+    (:class:`_AbandonedError`).
+    """
+    native = fit.native
+    assert native is not None
+    weights = fit.sample.data.weight_values
+    response, tol = fit.sample.problem.response, fit.options.gradient_tol
+
+    def floor(state: _State) -> float:
+        """The forcing floor of the step: ``0.5 tol / r`` short of the native test."""
+        unit = score_unit(response, weights, state.variance)
+        with np.errstate(all="ignore"):
+            r = float(np.max(np.abs(state.score))) / unit if state.score.size else 0.0
+        return 0.5 * tol / r if math.isfinite(r) and r > tol else 0.0
+
+    def direction(state: _State) -> FloatArray:
+        assert state.rows is not None
+        score_rows, fisher = state.rows
+        b = checked_product(weights, score_rows, "weighted score")
+        expected = checked_product(weights, fisher, "weighted information")
+        rows = (b, np.asarray(state.curvature), expected)
+        try:
+            delta, record = fit.work.run(
+                "absorbed_step",
+                lambda: absorbed_step(
+                    fit.design,
+                    fit.basis,
+                    rows,
+                    fit.absorbed,
+                    StepControls(
+                        state.criterion,
+                        state.variance.tau,
+                        newton_only,
+                        fit.absorbed_steps[-1] if fit.absorbed_steps else None,
+                        floor(state),
+                    ),
+                    native=native,
+                ),
+            )
+        except AbsorptionFailedError as error:
+            fit.fallback.append(str(error))
+            raise _AbandonedError(str(error)) from error
+        steps = fit.absorbed_steps
+        if steps:
+            # Only the latest step's slope coefficients start the next demeaning.
+            steps[-1] = replace(steps[-1], slopes=None)
+        steps.append(record)
+        return immutable_array(delta)
+
+    return direction
+
+
 def _direction(fit: _Fit) -> Callable[[_State], FloatArray]:
     """The root-Newton step ``H delta = S`` by the sparse factor of the actual ``H``.
 
     Every outcome is recorded before it reaches the attempt: a refusal stops it with
     ``factorization_failure``, a value out of range with ``numerical_breakdown``.
+    The factored root stage: the fallback of the absorbed iteration (R76).
     """
 
     def direction(state: _State) -> FloatArray:
@@ -438,28 +562,118 @@ def _metric_curvature(
     return immutable_array(found)
 
 
+def _block_merit_factor(
+    metric: MeritMetric,
+    matrices: tuple[
+        SparseMatrix | CompactMatrix,
+        FloatArray,
+        SparseMatrix | CompactMatrix,
+    ],
+    record: FactorRecord,
+    factor: BlockFactor,
+) -> MeritFactor:
+    """Validate and detach a block-eliminated merit factor."""
+    reason = factor.curvature_reason(kind="merit")
+    if reason:
+        raise np.linalg.LinAlgError(reason)
+    perm_r, perm_c, diagonal = record.perm_r, record.perm_c, record.diagonal
+    if perm_r is None or perm_c is None or diagonal is None:
+        raise np.linalg.LinAlgError("the merit factor holds no permutation or pivots")
+    matrix, scale, symmetric = matrices
+    dense_lower: FloatArray | None = None
+    reduced_perm_r = None
+    reduced_diagonal = None
+    l_indptr = np.zeros(1, dtype=np.intp)
+    l_indices = np.zeros(0, dtype=np.intp)
+    l_data = np.zeros(0, dtype=np.float64)
+    if isinstance(factor.reduced, DenseCholesky):
+        dense_lower = factor.reduced.values
+    elif factor.reduced is not None:
+        reduced_record = factor.reduced_record
+        assert reduced_record is not None
+        lower = factor_side(factor.reduced, "L")
+        l_indptr = np.asarray(lower.indptr)
+        l_indices = np.asarray(lower.indices)
+        l_data = np.asarray(lower.data, dtype=np.float64)
+        reduced_perm_r = reduced_record.perm_r
+        reduced_diagonal = reduced_record.diagonal
+    bm = BlockMerit(
+        factor.block,
+        factor.remaining,
+        factor.diagonal,
+        factor.left.shape,
+        np.asarray(factor.left.indptr),
+        np.asarray(factor.left.indices),
+        np.asarray(factor.left.data, dtype=np.float64),
+        dense_lower=dense_lower,
+        reduced_perm_r=reduced_perm_r,
+        reduced_diagonal=reduced_diagonal,
+        # The dense factor was formed for this merit alone; hand it over.
+        transfer=True,
+    )
+    return MeritFactor(
+        metric,
+        matrix,
+        scale,
+        symmetric,
+        record,
+        l_indptr,
+        l_indices,
+        l_data,
+        diagonal,
+        perm_r,
+        block_merit=bm,
+    )
+
+
 def merit_factor(
-    sample: FESample, start: RootPoint, metric: MeritMetric, *, work: WorkLog
+    sample: FESample,
+    start: RootPoint,
+    metric: MeritMetric,
+    *,
+    work: WorkLog,
+    layout: JointLayout | None = None,
+    allowance: int | None = None,
 ) -> MeritFactor:
     """The fixed merit metric at ``start`` (module docstring, step 2).
 
     ``LinAlgError`` where the metric is not positive definite (a zero row or column,
     a failed factor, an off-diagonal pivot, a factor value that is not finite or a
     nonpositive pivot); ``FloatingPointError`` where it cannot be formed in range.
+    ``allowance`` replaces the routing allowance of the merit's batched producer
+    (root history binding only, :func:`merit_at_start`).
     """
     curvature = _metric_curvature(sample, start, metric, work)
-    basis = owned_basis(sample)
+    basis = owned_basis(sample) if layout is None else layout.basis
+    if basis.grouping is not sample.grouping:
+        raise ValueError("the joint layout belongs to another sample grouping")
     design = sample.design
     slopes = np.zeros((sample.count, 0)) if design is None else design.matrix
-    matrix = work.run("merit_assembly", lambda: hessian(slopes, curvature, basis))
+    block = kept_block(basis, int(slopes.shape[1])) if layout is None else layout.block
+    matrix = work.run(
+        "merit_assembly",
+        lambda: compact_hessian(slopes, curvature, basis, layout=layout),
+    )
     try:
         scale = equilibration(matrix)
     except ValueError as error:
         raise np.linalg.LinAlgError(str(error)) from error
     symmetric = scaled_curvature(matrix, scale)
-    record, factor = work.run("merit_factor", lambda: factorized(symmetric, "merit"))
+    record, factor = work.run(
+        "merit_factor",
+        lambda: block_factorized(
+            symmetric,
+            "merit",
+            block,
+            allowance=SCHUR_WORKSPACE_BYTES if allowance is None else allowance,
+        ),
+    )
+    if isinstance(symmetric, CompactMatrix):
+        symmetric = symmetric.detached()
     if factor is None:
         raise np.linalg.LinAlgError(record.reason or "the merit factor failed")
+    if isinstance(factor, BlockFactor):
+        return _block_merit_factor(metric, (matrix, scale, symmetric), record, factor)
     lower, upper = factor_side(factor, "L"), factor_side(factor, "U")
     perm_r, perm_c, diagonal = record.perm_r, record.perm_c, record.diagonal
     if perm_r is None or perm_c is None or diagonal is None:
@@ -500,7 +714,32 @@ class _Unformed:
     reason: str
 
 
-Certified = FEPointCertificate | _Unformed
+@dataclass(frozen=True, eq=False)
+class _Light:
+    """A stage before the target of the path, with the light check only (R43).
+
+    Its attempt ended by the native test (``native_stop``, accepted) or did not;
+    no certificate is formed there: the full certificate is for the final result.
+    """
+
+    gamma: FloatArray
+    native: NativeReason
+
+    @property
+    def accepted(self) -> bool:
+        """Whether the attempt ended by the native test."""
+        return self.native == "native_stop"
+
+
+Certified = FEPointCertificate | _Unformed | _Light
+
+
+def _light(
+    variance: CancelledFamily, point: FloatArray, native: NativeReason
+) -> tuple[Certified, Status]:
+    """The light record of a stage before the target, and its native status."""
+    del variance
+    return _Light(immutable_array(np.asarray(point)), native), NATIVE_STATUS[native]
 
 
 def stage_status(certified: Certified, native: NativeReason) -> Status:
@@ -511,6 +750,8 @@ def stage_status(certified: Certified, native: NativeReason) -> Status:
     or conditioning gate), then the native reason (:data:`~powermean.solve.status.
     NATIVE_STATUS`); an unformed point is ``nonfinite``.
     """
+    if isinstance(certified, _Light):
+        return NATIVE_STATUS[certified.native]
     if not isinstance(certified, FEPointCertificate):
         return "nonfinite"
     if certified.level == "strict":
@@ -552,7 +793,9 @@ class _StageCertifier:
         )
 
     def accepted(self, certified: Certified) -> bool:
-        """Whether the certificate passes at either level."""
+        """Whether the certificate passes at either level (a light stage: R43)."""
+        if isinstance(certified, _Light):
+            return certified.accepted
         return isinstance(certified, FEPointCertificate) and certified.accepted
 
     def assessment(self, certified: Certified) -> Assessment:
@@ -576,6 +819,26 @@ class _StageCertifier:
 
 def summary_of(certified: Certified) -> RootStageSummary:
     """The gates and quantities of a stage certificate, without its evaluation."""
+    if isinstance(certified, _Light):
+        nan = math.nan
+        text = (
+            "stage before the target of the path: the native test only, no "
+            f"certificate (R43); native {certified.native}"
+        )
+        return RootStageSummary(
+            None,
+            (),
+            (),
+            FE_GATES,
+            nan,
+            nan,
+            nan,
+            False,
+            False,
+            "none",
+            nan,
+            MappingProxyType({LIGHT_KEY: text}),
+        )
     if isinstance(certified, _Unformed):
         nan = math.nan
         errors = MappingProxyType({"evaluation": certified.reason})
@@ -613,21 +876,17 @@ def summary_of(certified: Certified) -> RootStageSummary:
 # ------------------------------------------------------------------- the start
 
 
-def _convex_effects(audit: CandidateAudit) -> tuple[FloatArray, ...] | None:
-    """The effects of a convex point as its certificate holds them, if formed.
+def _convex_effects(history: CandidateHistory) -> tuple[FloatArray, ...] | None:
+    """The effects held by the admitted native convex point, when formed.
 
-    A fitted-index point's normalized recovery (the certificate's own, checked); a
-    profiled point's profile state.  ``None`` where none was formed.
+    A fitted-index point's completed recovery or a profiled point's state.
+    ``None`` where none was formed.
     """
-    certificate = audit.certificate
-    if certificate is None:
-        return None
-    record = certificate.point.record
-    if isinstance(record, PointProfile):
+    record = history.point
+    if isinstance(record, PointProfile | ConditionalPoint):
         return tuple(record.state.coefficients)
     if isinstance(record, IndexPoint):
-        inner = certificate.inner
-        recovery = None if inner is None else inner.recovery
+        recovery = record.recovered
         if recovery is None or not recovery.complete:
             return None
         normalization = recovery.normalization
@@ -636,29 +895,24 @@ def _convex_effects(audit: CandidateAudit) -> tuple[FloatArray, ...] | None:
 
 
 def convex_start(
-    sample: FESample, basis: CertificateBasis, audit: CandidateAudit
+    sample: FESample, basis: CertificateBasis, history: CandidateHistory
 ) -> tuple[RootPoint | None, float | None]:
     """The convex point in the full coordinates, and its index gap, if formed."""
-    certificate = audit.certificate
-    effects = _convex_effects(audit)
-    if certificate is None or effects is None:
+    record = history.point
+    effects = _convex_effects(history)
+    if (
+        not isinstance(record, PointProfile | ConditionalPoint | IndexPoint)
+        or effects is None
+    ):
         return None, None
     try:
         alpha = coordinates(basis, effects)
-        gamma = np.concatenate([certificate.point.theta, alpha])
+        gamma = np.concatenate([record.theta, alpha])
         start = point_at(sample, basis, gamma)
-        gap = checked_difference(start.index, certificate.point.q, "start gap")
+        gap = checked_difference(start.index, record.index, "start gap")
     except FloatingPointError:
         return None, None
     return start, float(np.max(np.abs(gap))) if gap.size else 0.0
-
-
-def _convex_status(audit: CandidateAudit) -> tuple[bool, str]:
-    """Whether the convex audit accepted its point, and its FE status."""
-    certificate, reason = audit.certificate, audit.history.reason
-    if certificate is None or not certificate.accepted:
-        return False, reason
-    return True, "verified" if certificate.level == "strict" else "verified_secondary"
 
 
 def _initializer(
@@ -678,19 +932,19 @@ def _initializer(
     if convex is None:
         raise ValueError("an automatic start needs the same-sample convex fit")
     kind, variance = nearest_convex(fit.variance)
-    candidate, audit = convex(variance)
-    if candidate.sample is not fit.sample or audit.history.sample is not fit.sample:
+    candidate, history = convex(variance)
+    if candidate.sample is not fit.sample or history.sample is not fit.sample:
         raise ValueError("the convex initializer must solve the same sample")
-    certified, status = _convex_status(audit)
-    point, gap = convex_start(fit.sample, fit.basis, audit)
+    converged, status = convex_convergence(history)
+    point, gap = convex_start(fit.sample, fit.basis, history)
     return AbsorbedRootInitializer(
         kind,
         variance,
-        certified,
+        converged,
         status,
-        audit.history.reason,
+        history.reason,
         candidate,
-        audit,
+        history,
         point,
         gap,
     )
@@ -702,28 +956,35 @@ def merit_at_start(
     initializer: AbsorbedRootInitializer,
     *,
     work: WorkLog,
+    layout: JointLayout | None = None,
+    allowance: int | None = None,
 ) -> tuple[MeritFactor | None, str, str]:
     """The fixed merit at the start, or the reason and text of its absence.
 
-    An uncertified automatic initializer, or one whose point has no representable
-    effects, runs no root solve: its own operative reason.
+    An unconverged automatic initializer, or one whose point has no representable
+    effects, runs no root solve: its own operative reason. ``allowance``, when
+    given, is the routing allowance of the merit's batched producer: root history
+    binding passes the allowance that keeps its replay on the solve's producer.
     """
     point = initializer.point
-    if initializer.kind != "user_start" and not initializer.certified:
+    if initializer.kind != "user_start" and not initializer.converged:
         reason = initializer.reason or "native_stop"
-        text = f"the nearest convex initializer was not certified ({reason})"
+        text = f"the nearest convex initializer did not converge ({reason})"
         return None, reason, text
     if point is None:
         what = (
             "the caller's start"
             if initializer.kind == "user_start"
-            else "the certified convex point"
+            else "the convex point"
         )
         text = f"{what} has no representable full joint coordinates"
         return None, "numerical_breakdown", text
     metric = root_options.merit_metric
+    routing = {} if allowance is None else {"allowance": allowance}
     try:
-        factor = merit_factor(sample, point, metric, work=work)
+        factor = merit_factor(
+            sample, point, metric, work=work, layout=layout, **routing
+        )
     except np.linalg.LinAlgError as error:
         return None, "factorization_failure", f"merit {metric!r}: {error}"
     except (FloatingPointError, ValueError) as error:
@@ -732,6 +993,42 @@ def merit_at_start(
 
 
 # ------------------------------------------------------------------- the solve
+
+# The runaway stop above tau = 2 with zero outcomes (R48 study, Question 3): the
+# criterion is unbounded below there, and a fit ends once some zero row's index is
+# more than this many units below its value at the start of the root solve.
+RUNAWAY_DROP = 12.0
+
+
+def runaway_stop(
+    response: FloatArray,
+    weights: FloatArray,
+    variance: PowerVariance,
+    opening: FloatArray,
+) -> Callable[[_State], str] | None:
+    """The runaway stop of the rows of zero outcome above ``tau = 2``, or ``None``.
+
+    ``opening`` is the index at the start of the root solve (the Gamma fit, or a
+    caller's start).  Below ``tau = 1`` and without zero outcomes on rows of
+    positive weight there is no stop.
+    """
+    zero = (response == 0) & (weights > 0)
+    if not (variance.tau > 2.0 and zero.any()):
+        return None
+    start = np.array(opening[zero], dtype=np.float64)
+
+    def stop(state: _State) -> str:
+        with np.errstate(all="ignore"):
+            drop = float(np.min(state.point.index[zero] - start))
+        if not drop < -RUNAWAY_DROP:
+            return ""
+        return (
+            f"runaway stop: the index of a zero-outcome row fell {-drop:.3g} below "
+            f"its value at the start (limit {RUNAWAY_DROP:g}); the criterion is "
+            "unbounded below on this sample"
+        )
+
+    return stop
 
 
 def _check(
@@ -766,12 +1063,16 @@ def _check(
 def _stage(outcome: StageOutcome[Certified]) -> AbsorbedRootStage:
     """The record of one stage outcome, with the summary of its retained point."""
     variance = _stage_variance(outcome.variance)
+    certified = outcome.certified
+    status = str(outcome.status)
+    if isinstance(certified, _Light) and certified.accepted:
+        status = LIGHT_ACCEPTED
     return AbsorbedRootStage(
         variance,
         outcome.attempts,
         outcome.retained,
-        summary_of(outcome.certified),
-        str(outcome.status),
+        summary_of(certified),
+        status,
         outcome.iterations,
         outcome.evaluations,
     )
@@ -790,9 +1091,10 @@ def _root(
     def unit(variance: CancelledFamily) -> float:
         return score_unit(response, weights, variance)
 
+    absorbed = fit.absorbed_root
     kernel: RootKernel[_State] = RootKernel(
         _equations(fit),
-        _direction(fit),
+        _absorbed_direction(fit) if absorbed else _direction(fit),
         _whitener(fit, merit),
         options,
         fit.root_options,
@@ -800,16 +1102,66 @@ def _root(
         fit.work,
         unit,
         certified_stop=True,
+        criterion=_criterion if absorbed else None,
+        runaway=(
+            runaway_stop(response, weights, fit.variance, start.index)
+            if absorbed
+            else None
+        ),
     )
     iterations = RootBudget(max(0, options.max_iter - initializer.iterations))
-    run = RootRun(kernel, iterations, certifier, initializer.certified)
-    direct = run_root_stage(run, fit.variance, start.gamma)
+    run = RootRun(kernel, iterations, certifier, initializer.converged)
     _, origin = nearest_convex(fit.variance)
-    stages, final, used = run_continuation(
-        run, fit.variance, start.gamma, direct, origin=origin.tau
-    )
+    if absorbed:
+        # D1 (R41, R67): the path in the power is the outer algorithm; the direct
+        # stage at the target runs only where the path ends before it.
+        newton = _absorbed_direction(fit, newton_only=True)
+        corrector = replace(run, kernel=replace(kernel, direction=newton), light=_light)
+        stages, final, ended = run_path(
+            run, fit.variance, start.gamma, origin=origin.tau, corrector=corrector
+        )
+        fit.path_end.append(ended)
+        used = len(stages) > 1
+    else:
+        # The factored root stage keeps the base's order: direct, then continuation.
+        direct = run_root_stage(run, fit.variance, start.gamma)
+        stages, final, used = run_continuation(
+            run, fit.variance, start.gamma, direct, origin=origin.tau
+        )
     index = next(position for position, stage in enumerate(stages) if stage is final)
     return stages, index, used
+
+
+def _criterion(state: _State) -> float:
+    """``L = sum a l`` of the state, the measure of progress (R48)."""
+    return state.criterion
+
+
+# The trace's words for how the path ended (:data:`~powermean.solve.root_kernel.
+# PathEnd`).
+PATH_WORDS = {
+    "path": "the path in the power reached the target",
+    "runaway": "the path ended on the runaway stop",
+    "direct after path": (
+        "the path ended before the target; the direct stage at the target ran"
+    ),
+    "direct": "no path applies; the direct stage at the target ran",
+}
+
+
+def _absorbed_summary(steps: list[AbsorbedStep], ended: str) -> str:
+    """The trace line of the absorbed iteration: how it ended, its steps and work."""
+    kinds = {kind: sum(s.kind == kind for s in steps) for kind in KINDS}
+    cg = sum(s.cg for s in steps)
+    demeanings = sum(s.demeanings for s in steps)
+    sweeps = sum(s.sweeps for s in steps)
+    lsmr = sum(s.lsmr for s in steps)
+    counted = ", ".join(f"{kind} {count}" for kind, count in kinds.items())
+    return (
+        f"absorbed iteration ({PATH_WORDS.get(ended, ended)}): {len(steps)} steps "
+        f"({counted}), {cg} CG iterations, {demeanings} demeaned columns, "
+        f"{lsmr} LSMR iterations, {sweeps} absorber sweeps"
+    )
 
 
 def _work(fit: _Fit) -> AbsorbedRootWork:
@@ -907,18 +1259,47 @@ def solve_absorbed_root(
         scale,
         basis,
         immutable_array(matrix),
+        JointLayout(basis, int(matrix.shape[1])),
         certificate_controls(options),
         WorkLog(),
         clock,
+        native=NativeProjection(basis.grouping, sample.active_names),
+        absorbed_root=True,
     )
     caller = None if start is None else immutable_array(np.asarray(start))
     initializer = _initializer(fit, caller, convex)
     merit, reason, text = merit_at_start(
-        sample, root_options, initializer, work=fit.work
+        sample, root_options, initializer, work=fit.work, layout=fit.layout
     )
     if merit is None:
         return _without_root(fit, initializer, caller, (reason, text))
-    stages, index, used = _root(fit, initializer, merit)
+    # The fixed merit stays live through every stage, its certificates (their
+    # curvature, ordinary and bread factors) and the returned candidate.
+    with live_siblings(merit_bytes(merit)):
+        try:
+            stages, index, used = _root(fit, initializer, merit)
+        except _AbandonedError:
+            # The absorbed iteration failed its own check; ``fit.fallback`` holds why.
+            assert fit.fallback
+        if fit.fallback:
+            # R76: the factored root stage, from the same start with fresh budgets
+            # and records, where the absorbed iteration failed its own check.
+            reason_absorbed = fit.fallback[0]
+            fit = replace(
+                fit,
+                work=WorkLog(),
+                native=None,
+                directions=[],
+                merit_calls=Calls(),
+                absorbed_root=False,
+                absorbed_steps=[],
+                fallback=[],
+                path_end=[],
+            )
+            stages, index, used = _root(fit, initializer, merit)
+            route = f"factored root stage (fallback: {reason_absorbed})"
+        else:
+            route = _absorbed_summary(fit.absorbed_steps, "".join(fit.path_end))
     final = stages[index]
     native = final.attempts[final.retained].native
     certified = final.certified
@@ -928,11 +1309,15 @@ def solve_absorbed_root(
         f"{OPERATION} from the {initializer.kind} start: stage {index} of "
         f"{len(stages)} on tau = {variance.tau!r}, native {native}"
     )
+    if final.attempts[final.retained].message.startswith("runaway stop"):
+        message = f"{message}; {final.attempts[final.retained].message}"
     if isinstance(certified, FEPointCertificate):
         record = certified.point.record
         assert isinstance(record, RootPoint)
         point, certificate = record, certified
     else:
+        # The target stage is never a light one (R43 keeps the full certificate).
+        assert isinstance(certified, _Unformed)
         message = f"{message}; the point is not representable: {certified.reason}"
     return AbsorbedRootCandidate(
         sample=sample,
@@ -954,4 +1339,6 @@ def solve_absorbed_root(
         native=native,
         work=_work(fit),
         timing=fit.timing(),
+        route=route,
+        path_end="".join(fit.path_end),
     )

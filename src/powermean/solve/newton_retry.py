@@ -19,6 +19,10 @@ facts of the source and not options:
 The assessments are those of :mod:`powermean.solve.assessment`, made only where the
 rule reads one: the first attempt's after a native stop, the start's when the score
 must be compared, the second attempt's after it.  With ``retry`` 0 none is made.
+
+When the caller supplies its strict ``tol``, a point accepted at the secondary level
+only is retried under the same conditions. That retry is kept only if it is accepted
+with smaller common error, as in the absorbed and profiled Newton solvers.
 """
 
 from __future__ import annotations
@@ -111,6 +115,8 @@ def run_attempts(
     retry: int,
     max_iter: int,
     evaluations_remain: Callable[[], bool],
+    retry_run: Callable[[NewtonAttempt, int], NewtonAttempt | None] | None = None,
+    tol: float | None = None,
 ) -> Attempts:
     """The first attempt and, if the rule of S1 allows it, the second.
 
@@ -130,6 +136,12 @@ def run_attempts(
         The iterations allowed to the whole solve.
     evaluations_remain : callable
         Whether the budget of evaluations has a call left.
+    retry_run : callable, optional
+        The same method on the remaining allowance using a represented point.
+        It can decline or return an attempt with its fresh assessment.
+    tol : float, optional
+        The caller's strict certificate tolerance. When supplied, a secondary-only
+        native stop can use the retry to seek a smaller accepted common error.
 
     Returns
     -------
@@ -146,16 +158,32 @@ def run_attempts(
     first = run(start, max_iter)
     if assess is None or retry == 0 or first.reason != "native_stop":
         return Attempts((first,), 0, None, False)
-    assessed = assess(first.state.coefficients)
+    assessed = (
+        first.assessment
+        if first.state.represented_point is not None and first.assessment is not None
+        else assess(first.state.coefficients)
+    )
     first = replace(first, assessment=assessed)
     budgets_remain = first.iterations < max_iter and evaluations_remain()
-    if assessed.accepted or not assessed.finite_error or not budgets_remain:
+    polish = tol is not None and short_of_strict(assessed, tol)
+    settled = assessed.accepted and not polish
+    if settled or not assessed.finite_error or not budgets_remain:
         return Attempts((first,), 0, None, False)
     initial = assess(start)
     if not improved(assessed, initial):
         return Attempts((first,), 0, initial, False)
-    second = run(first.state.coefficients, max_iter - first.iterations)
-    reassessed = assess(second.state.coefficients)
+    remaining = max_iter - first.iterations
+    second = None if retry_run is None else retry_run(first, remaining)
+    if second is None:
+        second = run(first.state.coefficients, remaining)
+    if second.state.represented_point is not None:
+        reassessed = second.assessment
+        if reassessed is None:
+            raise ValueError(
+                "a represented retry must carry its original-row assessment"
+            )
+    else:
+        reassessed = assess(second.state.coefficients)
     second = replace(second, assessment=reassessed)
-    no_progress, keep_first = verdict(assessed, reassessed)
+    no_progress, keep_first = (kept if polish else verdict)(assessed, reassessed)
     return Attempts((first, second), 0 if keep_first else 1, initial, no_progress)

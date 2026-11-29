@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import Protocol
+from functools import cache
+from typing import Literal, Protocol
 
 import numpy as np
 
@@ -15,6 +16,7 @@ from powermean.fe.geometry_design import NumericalGeometry
 from powermean.model.variance import (
     CancelledFamily,
     FloatArray,
+    NB2Variance,
     PowerVariance,
     cancelled_score_unit,
 )
@@ -24,10 +26,14 @@ from powermean.solve.assessment import (
     certificate_controls,
 )
 from powermean.solve.cancelled_attempt import run_cancelled_attempts
+from powermean.solve.cancelled_gamma_certificate import CertificateTrial
+from powermean.solve.cancelled_gamma_certificate import offer as operator_certificate
+from powermean.solve.cancelled_gamma_support import GammaSupport
+from powermean.solve.cancelled_loss import GammaAttemptControls
 from powermean.solve.cancelled_operator import (
     AttemptBounds,
     cancelled_problem,
-    coordinate_map,
+    coordinate_geometry,
 )
 from powermean.solve.cancelled_records import (
     CancelledCertificate,
@@ -40,6 +46,14 @@ from powermean.solve.cancelled_records import (
     ScoreMetricKind,
     has_convex_criterion,
     reserve_certificate,
+    resolve_absorbed_options,
+)
+from powermean.solve.cancelled_signed_certificate import offer as signed_certificate
+from powermean.solve.cancelled_sparse import (
+    dense_copy,
+    sparse_curvature,
+    sparse_factorize,
+    state_route,
 )
 from powermean.solve.certificate import GateName, failed_gates
 from powermean.solve.factorization import (
@@ -57,11 +71,13 @@ from powermean.solve.quantities import (
     root_mean_square,
 )
 from powermean.solve.reported import ReportedScale, coefficient_check, saturated
+from powermean.solve.sparse_matrix import SparseMatrix
 from powermean.solve.status import Status
 from powermean.systems.admitted import CapturedFit
 from powermean.systems.identified import IdentifiedState
 
 _DEFAULT_VARIANCE = PowerVariance(2.0)
+type MeritLower = FloatArray | Callable[[], FloatArray]
 
 
 class CancelledScaleProvider(Protocol):
@@ -91,6 +107,7 @@ class _PointWork:
     correction: FloatStorage | None
     errors: dict[GateName, str]
     lower: FloatArray | None = None
+    sparse: SparseMatrix | None = None
 
 
 def certified_again(
@@ -139,6 +156,50 @@ def materialize_hessian(
     result = finite_product(hessian)
     work.complete(label)
     return result
+
+
+def sparse_hessian(
+    state: IdentifiedState, work: WorkLog, label: str
+) -> SparseMatrix | None:
+    """The sparse ``H`` of ``state`` where the sparse producer applies, else None.
+
+    Where it applies, its assembly is charged under ``label`` as the ``d``
+    ``jac_vec`` columns that it stands for, as a dense assembly is.
+    """
+    found = state_route(state)
+    if found is None:
+        return None
+    d = state.theta.size
+    work.begin(label)
+    work.begin("jac_vec", d)
+    work.complete("jac_vec", d)
+    work.complete(label)
+    return found
+
+
+def newton_factor(
+    state: IdentifiedState,
+    work: WorkLog,
+    rcond_min: float,
+    *,
+    materialization: str = "root_hessian_materialization",
+    label: str = "root_lu",
+) -> Factor:
+    """The factor of the actual ``H`` of ``state`` for a root-Newton direction.
+
+    The sparse producer's factor where it applies and does not decline; otherwise
+    the dense route: the materialized ``H`` and :func:`factorize`, which decides and
+    raises as before (on a decline, of the same sparse-assembled ``H``).
+    """
+    found = sparse_hessian(state, work, materialization)
+    if found is None:
+        hessian = materialize_hessian(state, work, materialization)
+        return work.run(label, lambda: factorize(hessian, rcond_min))
+    factor = work.run(label, lambda: sparse_factorize(found, rcond_min))
+    if factor is not None:
+        return factor
+    dense = dense_copy(found)
+    return work.run(label, lambda: factorize(dense, rcond_min))
 
 
 def build_merit_cholesky(
@@ -233,12 +294,43 @@ def _evaluate(
         result.score = work.run(
             "sum_score_snapshot", lambda: FloatStorage.store(state.score)
         )
-        hessian = materialize_hessian(state, work, "hessian_materialization")
-        result.hessian = FloatStorage.store(hessian)
         result.measures = replace(result.measures, evaluated=True)
     except (FloatingPointError, ValueError) as error:
         result.errors["evaluation"] = f"{type(error).__name__}: {error}"
     return result
+
+
+def _materialize(result: _PointWork, work: WorkLog) -> None:
+    """Attach the original Hessian to an already evaluated factored fallback."""
+    state = result.state
+    assert state is not None
+    try:
+        found = sparse_hessian(state, work, "hessian_materialization")
+        if found is None:
+            hessian = materialize_hessian(state, work, "hessian_materialization")
+            result.hessian = FloatStorage.store(hessian)
+        else:
+            result.sparse = found
+    except (FloatingPointError, ValueError) as error:
+        result.measures = replace(result.measures, evaluated=False)
+        result.errors["evaluation"] = f"{type(error).__name__}: {error}"
+
+
+def _copy_sparse_hessian(matrix: SparseMatrix, work: WorkLog) -> FloatArray:
+    return work.run("sparse_densify", lambda: dense_copy(matrix))
+
+
+def _dense_hessian(result: _PointWork, work: WorkLog) -> FloatArray | None:
+    if result.hessian is None:
+        sparse = result.sparse
+        assert sparse is not None
+        try:
+            result.hessian = FloatStorage.store(_copy_sparse_hessian(sparse, work))
+        except (FloatingPointError, ValueError) as error:
+            result.measures = replace(result.measures, evaluated=False)
+            result.errors["evaluation"] = f"{type(error).__name__}: {error}"
+            return None
+    return result.hessian.view()
 
 
 def _curvature(
@@ -270,25 +362,44 @@ def _factor(
     controls: CertificateControls,
     work: WorkLog,
     *,
-    merit_cholesky: FloatArray | None,
+    merit_cholesky: MeritLower | None,
     merit_metric: MeritMetric,
     require_pd: bool,
     unit: float,
+    retain_lower: bool = True,
 ) -> Factor | None:
     assert result.score is not None
-    assert result.hessian is not None
-    score, hessian = result.score.view(), result.hessian.view()
-    checked, result.lower = work.run(
-        "cholesky_gate", lambda: _curvature(score, hessian)
-    )
+    score = result.score.view()
+    hessian = None
+    sparse_factor = None
+    if result.sparse is not None:
+        held = result.sparse
+        sparse_factor = work.run(
+            "sparse_lu", lambda: sparse_factorize(held, controls.rcond_min)
+        )
+    checked: Curvature | None = None
+    if sparse_factor is not None:
+        sparse_held = sparse_factor
+        checked = work.run(
+            "cholesky_gate", lambda: sparse_curvature(sparse_held, score)
+        )
+    if checked is None:
+        hessian = _dense_hessian(result, work)
+        if hessian is None:
+            return None
+        dense = hessian
+        checked, lower = work.run("cholesky_gate", lambda: _curvature(score, dense))
+        result.lower = lower if retain_lower else None
+        del lower
     scaled = checked.scaled_score
     metric_kind: ScoreMetricKind = (
         "current_symmetric_hessian" if checked.positive_definite else "none"
     )
     if not checked.positive_definite and merit_cholesky is not None:
+        lower = merit_cholesky() if callable(merit_cholesky) else merit_cholesky
         with np.errstate(over="ignore", invalid="ignore"):
             whitened = work.run(
-                "merit_scaled_score", lambda: forward_solve(merit_cholesky, score)
+                "merit_scaled_score", lambda: forward_solve(lower, score)
             )
         scaled, metric_kind = euclidean_norm(whitened), "fixed_merit"
     # The Gamma metric is the tau = 2 Jacobian, linear in the outcome as S is; the
@@ -307,8 +418,15 @@ def _factor(
     )
     if checked.error and (require_pd or merit_cholesky is None):
         result.errors["curvature"] = checked.error
+    if sparse_factor is not None:
+        result.measures = replace(
+            result.measures, conditioned=True, rcond=sparse_factor.rcond
+        )
+        return sparse_factor
+    assert hessian is not None
+    lu_input = hessian
     try:
-        factor = work.run("actual_lu", lambda: factorize(hessian, controls.rcond_min))
+        factor = work.run("actual_lu", lambda: factorize(lu_input, controls.rcond_min))
     except SingularJacobianError as error:
         result.measures = replace(result.measures, rcond=error.rcond)
         result.errors["conditioning"] = str(error)
@@ -375,6 +493,85 @@ def _route_failed_gates(
     return gates
 
 
+type _OperatorFamily = Literal["gamma", "ppml", "nb2", "interior", "signed"]
+
+
+def _operator_family(variance: CancelledFamily) -> _OperatorFamily:
+    if isinstance(variance, NB2Variance):
+        return "nb2" if variance.kappa > 0.0 else "ppml"
+    if variance.tau == 1.0:
+        return "ppml"
+    if variance == _DEFAULT_VARIANCE:
+        return "gamma"
+    return "interior" if 1.0 < variance.tau < 2.0 else "signed"
+
+
+def _try_operator_certificate(
+    result: _PointWork,
+    capture: CapturedFit,
+    controls: CertificateControls,
+    reported: CancelledScaleProvider,
+    work: WorkLog,
+    *,
+    sweeps: int,
+    family: _OperatorFamily,
+) -> bool:
+    state = result.state
+    assert state is not None
+    trial: CertificateTrial = "group_mean"
+    if family == "ppml":
+        trial = "ppml_symmetric"
+    elif family in ("interior", "nb2"):
+        trial = "observed"
+    factor = work.run(
+        f"{family}_certificate_offer",
+        lambda: (
+            signed_certificate(state, controls.rcond_min, sweeps)
+            if family == "signed"
+            else operator_certificate(
+                state, controls.rcond_min, sweeps, family != "gamma", trial
+            )
+        ),
+    )
+    if factor is None:
+        return False
+    original = result.measures
+    result.measures = replace(
+        original,
+        positive_definite=True,
+        scaled_score=relative_score(
+            factor.scaled_score,
+            cancelled_score_unit(capture.z, capture.obs_weights),
+            unit_free_metric=False,
+        ),
+        score_metric="current_symmetric_hessian",
+        conditioned=True,
+        rcond=factor.rcond,
+        conditioning_method="operator_lower_bound",
+    )
+    _correct(result, factor, controls, reported, work)
+    check = result.measures.coefficients
+    near = check is not None and not check.largest_ratio < 0.5 * controls.coef_tol
+    if not near and not _route_failed_gates(result.measures, 0.5 * controls.tol):
+        return True
+    result.measures, result.correction = original, None
+    result.errors.clear()
+    reset = getattr(reported, "reset", None)
+    if callable(reset):
+        reset()
+    return False
+
+
+def _deferred_hessian(build: Callable[[], FloatArray]) -> Callable[[], FloatArray]:
+    """Keep the full original Jacobian available for an explicit diagnostic read."""
+
+    @cache
+    def stored() -> FloatStorage:
+        return FloatStorage.store(build())
+
+    return lambda: stored().view()
+
+
 def certify_cancelled(
     capture: CapturedFit,
     point: FloatArray,
@@ -384,7 +581,7 @@ def certify_cancelled(
     reported: CancelledScaleProvider,
     work: WorkLog,
     variance: CancelledFamily = _DEFAULT_VARIANCE,
-    merit_cholesky: FloatArray | None = None,
+    merit_cholesky: MeritLower | None = None,
     merit_metric: MeritMetric = "gamma",
 ) -> CertifiedCancelledPoint:
     """Fresh original sum moments, actual H, correction, RMS and D49 at one point."""
@@ -398,6 +595,7 @@ def certify_cancelled(
         variance=variance,
         merit_cholesky=merit_cholesky,
         merit_metric=merit_metric,
+        retain_lower=False,
     )
     return certified
 
@@ -411,8 +609,9 @@ def _certify(
     reported: CancelledScaleProvider,
     work: WorkLog,
     variance: CancelledFamily = _DEFAULT_VARIANCE,
-    merit_cholesky: FloatArray | None = None,
+    merit_cholesky: MeritLower | None = None,
     merit_metric: MeritMetric = "gamma",
+    retain_lower: bool = True,
 ) -> tuple[CertifiedCancelledPoint, FloatArray | None]:
     """:func:`certify_cancelled`, with the curvature gate's Cholesky factor, if any."""
     reserve_certificate(capture.admission.geometry, bounds)
@@ -429,7 +628,30 @@ def _certify(
     result = _evaluate(capture, candidate.view(), variance, work, require_pd=require_pd)
     if saturated_geometry(capture.admission.geometry):
         result.measures = replace(result.measures, saturated=True)
+    deferred = None
     if result.measures.evaluated:
+        sweeps = getattr(reported, "certificate_absorb_sweeps", 0)
+        weights = capture.obs_weights
+        family = _operator_family(variance)
+        if (
+            sweeps >= 2
+            and (weights is None or (weights == 1.0).all())
+            and _try_operator_certificate(
+                result,
+                capture,
+                controls,
+                reported,
+                work,
+                sweeps=sweeps,
+                family=family,
+            )
+        ):
+            state = result.state
+            assert state is not None
+            deferred = _deferred_hessian(lambda: materialize_hessian(state, work))
+        else:
+            _materialize(result, work)
+    if result.measures.evaluated and deferred is None:
         factor = _factor(
             result,
             controls,
@@ -438,9 +660,13 @@ def _certify(
             merit_metric=merit_metric,
             require_pd=require_pd,
             unit=cancelled_score_unit(capture.z, capture.obs_weights),
+            retain_lower=retain_lower,
         )
         if factor is not None:
             _correct(result, factor, controls, reported, work)
+        sparse = result.sparse
+        if result.measures.evaluated and result.hessian is None and sparse is not None:
+            deferred = _deferred_hessian(lambda: _copy_sparse_hessian(sparse, work))
     strict = _route_failed_gates(result.measures, controls.tol)
     secondary = _route_failed_gates(result.measures, controls.tol_secondary)
     certificate = CancelledCertificate(
@@ -448,7 +674,7 @@ def _certify(
         controls,
         result.measures,
         result.score,
-        result.hessian,
+        result.hessian if deferred is None else deferred,
         result.correction,
         result.errors,
         strict,
@@ -490,6 +716,7 @@ def root_initializer(
     work: WorkLog,
     history: list[CancelledCertificate],
     start: FloatArray | None,
+    support: GammaSupport | None = None,
 ) -> tuple[RootInitializerRecord, FloatArray | None]:
     """:func:`prepare_root_initializer`, with its certificate's curvature factor.
 
@@ -504,11 +731,18 @@ def root_initializer(
         return record, None
     controls, bounds = certificate_controls(options), exec_bounds.certificate
     att_bounds = bounds if exec_bounds.attempt is None else exec_bounds.attempt
+    if support is None and geometry.design.structure.block_sizes:
+        support = GammaSupport(geometry, capture.z, att_bounds, work)
+    gamma = (
+        GammaAttemptControls(
+            resolve_absorbed_options(exec_bounds.absorbed), work, support
+        )
+        if support is not None
+        else None
+    )
     zero_start = np.zeros(geometry.n_identified, dtype=np.float64)
-    operator = coordinate_map(
-        geometry.design,
-        geometry.basis_matrix,
-        geometry.reduction_matrix,
+    operator = coordinate_geometry(
+        geometry,
         identity_atol=exec_bounds.identity_atol,
         bounds=att_bounds,
     )
@@ -538,7 +772,11 @@ def root_initializer(
     attempts = work.run(
         "init_tau2_attempts",
         lambda: run_cancelled_attempts(
-            problem, zero_start, options, assess=assess_tau2
+            problem,
+            zero_start,
+            options,
+            assess=assess_tau2,
+            gamma=gamma,
         ),
     )
     retained = attempts.attempts[attempts.retained]
