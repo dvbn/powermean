@@ -2439,13 +2439,13 @@ pre, tr { break-inside: avoid; }
 <h1>Get started</h1>
 <section id="install" class="level2">
 <h2 class="anchored" data-anchor-id="install">Install Powermean</h2>
-<p>Use Python 3.12 or later. The examples in this guide require Powermean 0.1.1 or later. This guide also describes changes in the development checkout. The <a href="../CHANGELOG.md#unreleased">Unreleased changelog</a> lists those changes.</p>
+<p>Use Python 3.12 or later. This guide describes Powermean 0.2.0. See the <a href="../CHANGELOG.md#020">changelog</a> for changes since 0.1.1.</p>
 <section id="install--install-in-your-analysis-environment" class="level3">
 <h3 class="anchored" data-anchor-id="install--install-in-your-analysis-environment">Install in your analysis environment</h3>
 <p>Install the package from PyPI in the environment where you run your analysis.</p>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode bash code-with-copy"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pip install <span class="st">&quot;powermean&gt;=0.1.1&quot;</span></span>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode bash code-with-copy"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> pip install <span class="at">--upgrade</span> <span class="st">&quot;powermean&gt;=0.2.0&quot;</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-c</span> <span class="st">&quot;from importlib.metadata import version; print(version(&#39;powermean&#39;))&quot;</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p>A local wheel or source archive installs with <code>python -m pip install</code> followed by the filename. To try the unreleased changes, clone the repository and run <code>python -m pip install .</code> from its root. A wheel name gives its Python version and platform. <a href="#iols-installation">IOLS installation</a> explains the compiled and NumPy-only wheels.</p>
+<p>A local wheel or source archive installs with <code>python -m pip install</code> followed by the filename. To install from a source checkout, run <code>python -m pip install .</code> from its root. A wheel name gives its Python version and platform. <a href="#iols-installation">IOLS installation</a> explains the compiled and NumPy-only wheels.</p>
 <p>The release workflow builds separate wheels for CPython 3.12, 3.13 and 3.14 on Linux, macOS and Windows for x86-64 and ARM64. The macOS wheels target macOS 15 or later.</p>
 <p>The second command prints the installed version. Keep that version with your analysis.</p>
 </section>

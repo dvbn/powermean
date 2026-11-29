@@ -14,9 +14,6 @@ Install from PyPI with Python 3.12 or later. [Installation and platform requirem
 python -m pip install powermean
 ```
 
-The repository guide includes unreleased changes. To use them, clone
-this repository and run `python -m pip install .` from its root.
-
 ## A first fit
 
 Suppose `x` is strictly exogenous and the arithmetic conditional mean is $E[Y\mid x]=\exp(\alpha+\beta x)$. Fit that mean by Poisson pseudo-maximum likelihood (PPML). Zero outcomes stay in the fit.

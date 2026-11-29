@@ -1,21 +1,20 @@
 # Install Powermean
 
-Use Python 3.12 or later. The examples in this guide require Powermean 0.1.1 or
-later. This guide also describes changes in the development checkout. The
-[Unreleased changelog](../CHANGELOG.md#unreleased) lists those changes.
+Use Python 3.12 or later. This guide describes Powermean 0.2.0. See the
+[changelog](../CHANGELOG.md#020) for changes since 0.1.1.
 
 ## Install in your analysis environment
 
 Install the package from PyPI in the environment where you run your analysis.
 
 ```bash
-python -m pip install "powermean>=0.1.1"
+python -m pip install --upgrade "powermean>=0.2.0"
 python -c "from importlib.metadata import version; print(version('powermean'))"
 ```
 
 A local wheel or source archive installs with `python -m pip install`
-followed by the filename. To try the unreleased changes, clone the repository
-and run `python -m pip install .` from its root.
+followed by the filename. To install from a source checkout, run
+`python -m pip install .` from its root.
 A wheel name gives its Python version and platform.
 [IOLS installation](iols_installation.md) explains the compiled and NumPy-only wheels.
 

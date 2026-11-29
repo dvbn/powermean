@@ -8,7 +8,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "powermean"
-version = "0.2.0.dev0"
+version = "0.2.0"
 description = "Power-mean regression: logs, zeros, fixed effects and proportional effects"
 authors = [{ name = "David Benatia" }]
 license = "BSD-3-Clause"  # the package only, by the author's statement (decision D2)
@@ -73,7 +73,7 @@ power means, log-linear regression, and models with several fixed effects.
 Install with Python 3.12 or later.
 
 ```bash
-python -m pip install "powermean>=0.1.1"
+python -m pip install "powermean>=0.2.0"
 ```
 
 Start with the [worked regression](https://github.com/dvbn/powermean/blob/main/docs/methods/model.md#fit-one-conditional-mean-three-ways).

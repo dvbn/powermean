@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Fixed-effect Newton fits use absorption in the joint and mixed solve.
   For powers outside `[1, 2]`, the joint solver can initialize along a path
