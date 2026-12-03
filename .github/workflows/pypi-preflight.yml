@@ -40,7 +40,7 @@ jobs:
       CIBW_ENVIRONMENT: 'CMAKE_ARGS="-DPOWERMEAN_BUILD_BASIS=ON" CMAKE_BUILD_PARALLEL_LEVEL=2'
       CIBW_ENVIRONMENT_MACOS: 'CMAKE_ARGS="-DPOWERMEAN_BUILD_BASIS=ON" CMAKE_BUILD_PARALLEL_LEVEL=2 MACOSX_DEPLOYMENT_TARGET=15.0'
       CIBW_TEST_SOURCES: ".github/check-installed.py examples docs/examples/iols_first_fit.py"
-      CIBW_TEST_COMMAND: "python -I .github/check-installed.py"
+      CIBW_TEST_COMMAND: "python -X utf8 -I .github/check-installed.py"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -94,7 +94,7 @@ jobs:
           cp -R examples "$RUNNER_TEMP/"
           cp docs/examples/iols_first_fit.py "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
-          python -I check-installed.py
+          python -X utf8 -I check-installed.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: source-distribution

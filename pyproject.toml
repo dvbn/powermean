@@ -9,7 +9,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "powermean"
 version = "0.3.0"
-description = "Power-mean regression: logs, zeros, fixed effects and proportional effects"
+description = "Proportional effects, power-mean regression, gravity models, exponential regression, high-dimensional fixed effects and incidental parameter bias correction"
 readme = "README.md"
 authors = [{ name = "David Benatia" }]
 license = "BSD-3-Clause"  # the package only, by the author's statement (decision D2)
