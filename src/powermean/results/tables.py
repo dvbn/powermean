@@ -37,6 +37,8 @@ from typing import Literal
 import pandas as pd
 
 from powermean.results import table_writers
+from powermean.results.citations import BBP_TABLE_NOTE
+from powermean.results.table_frame import cite_frame
 
 Align = Literal["l", "c", "r"]
 RowKind = Literal["data", "group"]
@@ -81,6 +83,8 @@ class Table:
         either may be empty.
     columns : tuple of Cell
         The header row; the first cell heads the row labels.
+    column_groups : tuple of (Cell, int)
+        Optional heading cells and their consecutive column spans.
     sections : tuple of tuple of Row
         The body.  Every data row has as many cells as ``columns``.
     notes : tuple of str
@@ -98,13 +102,24 @@ class Table:
     notes: tuple[str, ...]
     align: tuple[Align, ...]
     frame: pd.DataFrame = field(repr=False, compare=False)
+    _citation: str = field(default=BBP_TABLE_NOTE, repr=False)
+    column_groups: tuple[tuple[Cell, int], ...] = ()
 
     def __post_init__(self) -> None:
         """Check that the grid is rectangular; an internal error otherwise."""
         object.__setattr__(self, "frame", deepcopy(self.frame))
+        notes = tuple(
+            note for note in self.notes if note not in (BBP_TABLE_NOTE, self._citation)
+        )
+        object.__setattr__(self, "notes", (*notes, self._citation))
         width = len(self.columns)
         if len(self.align) != width:
             raise ValueError("one alignment per column is required")
+        if self.column_groups and (
+            any(span < 1 for _, span in self.column_groups)
+            or sum(span for _, span in self.column_groups) != width
+        ):
+            raise ValueError("column groups must cover the header with positive spans")
         for section in self.sections:
             for row in section:
                 expected = 1 if row.kind == "group" else width
@@ -120,18 +135,19 @@ class Table:
             ``False`` returns the unrounded numbers, with the metadata of the table
             in ``attrs``.  ``True`` returns the printed cells as strings, one row
             per data row and one column per printed column; a group heading fills
-            the column ``group``.
+            the column ``group``. Column-group headings prefix the column names
+            when the table uses grouped headings.
         """
         if not formatted:
-            return deepcopy(self.frame)
-        return table_writers.to_strings(self)
+            return cite_frame(deepcopy(self.frame))
+        return cite_frame(table_writers.to_strings(self))
 
     def to_text(self) -> str:
         """The table as fixed-width text."""
         return table_writers.to_text(self)
 
     def to_markdown(self) -> str:
-        """The table as a GitHub-flavored Markdown pipe table, with its notes."""
+        """GitHub-flavored Markdown, with HTML for tables with spanning headings."""
         return table_writers.to_markdown(self)
 
     def to_latex(
@@ -202,7 +218,12 @@ def percent(value: float, digits: int = PERCENT_DECIMALS) -> Cell:
     """A share or a proportional difference ``value`` printed as ``100 value %``."""
     if not math.isfinite(value):
         return EMPTY
-    printed = f"{100.0 * value:,.{digits}f}%"
+    scaled = 100.0 * value
+    if math.isfinite(scaled):
+        printed = f"{scaled:,.{digits}f}%"
+    else:
+        mantissa, exponent = f"{value:.{max(digits, 2)}e}".split("e")
+        printed = f"{mantissa}e{int(exponent) + 2:+d}%"
     latex = printed.replace("-", "$-$").replace("%", r"\%")
     return Cell(printed, latex)
 

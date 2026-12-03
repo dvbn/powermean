@@ -56,7 +56,7 @@ import math
 from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, cached_property
 from typing import Protocol, runtime_checkable
 
 import numpy as np
@@ -300,6 +300,68 @@ class JointEvaluation:
         return _negative(self.information)
 
 
+@dataclass(frozen=True, eq=False)
+class JointReplay:
+    """One fresh original score; form same-point inference products on demand.
+
+    Only owned, read-only rows enter this internal route. Its scalar replay
+    neither factors nor requires the range of an unrequested bread.
+    """
+
+    gamma: FloatArray
+    log_mean: FloatArray
+    residual: FloatArray
+    curvature: FloatArray
+    expected_curvature: FloatArray
+    weights: FloatArray
+    units: SamplingUnits
+    design: FloatArray = field(repr=False)
+    compensated: bool
+
+    @cached_property
+    def moment(self) -> FloatArray:
+        """The sum moment, using the signed exterior accumulation where applicable."""
+        return _weighted_moment(self.design, self.weights, self.residual, compensated=self.compensated)
+
+    def averaged_score(self, *, represented: bool) -> FloatArray:
+        """The native average, with the operations of the provider that solved it."""
+        with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+            total = np.sum(self.weights)
+            if represented:
+                # The compensated original-row Newton chart sums before scaling.
+                value = self.moment / total
+            else:
+                # LinearModelLoss weights and normalizes each row before X'.
+                value = self.design.T @ ((self.weights * self.residual) / total)
+        return _finite_result(value, "averaged original score")
+
+
+    @cached_property
+    def bread(self) -> FloatArray:
+        """The observed sum-moment bread."""
+        return _weighted_product(self.design, self.weights, self.curvature, "observed bread")
+
+    @cached_property
+    def information(self) -> FloatArray:
+        """The expected sum-moment information."""
+        return _weighted_product(self.design, self.weights, self.expected_curvature, "expected information")
+
+    @cached_property
+    def contributions(self) -> FloatArray:
+        """The original row contributions in the solver's coordinates."""
+        return _weighted_contributions(self.design, self.weights, self.residual)
+
+    @property
+    def jacobian(self) -> FloatArray:
+        """The signed observed moment derivative."""
+        return _negative(self.bread)
+
+    @property
+    def expected_jacobian(self) -> FloatArray:
+        """The signed expected moment derivative."""
+        return _negative(self.information)
+
+
 @runtime_checkable
 class EstimatingSystem(Protocol):
     """An estimating system on dense arrays without effects (``DESIGN.md``, 5.3).
@@ -525,6 +587,16 @@ class JointSystem:
     def expected_jacobian(self, gamma: ArrayLike) -> FloatArray:
         """``-H``, the expected Jacobian (S6 ``expected_jacobian``, averaged)."""
         return _negative(self._information(self._rows(self._coefficients(gamma))))
+
+    def replay(self, gamma: ArrayLike) -> JointReplay:
+        """Independently reevaluate the native moment before requested inference."""
+        coefficients = self._coefficients(gamma)
+        rows = self._rows(coefficients)
+        return JointReplay(
+            _immutable(coefficients), rows.log_mean, rows.score, rows.observed_curvature,
+            rows.fisher_curvature, self.active_weights, self.units, self.active_design,
+            compensated=outside_convex(self.variance),
+        )
 
     def evaluate(self, gamma: ArrayLike) -> JointEvaluation:
         """The rows, the moment, both Jacobians and the contributions at ``gamma``.

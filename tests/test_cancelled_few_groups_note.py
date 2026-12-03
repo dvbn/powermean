@@ -1,6 +1,7 @@
-"""A cancelled fit warns when it cancels a block with few large groups.
+"""A cancelled block of few, large groups is noted (issue #52), and computed as before.
 
-The note is ``coverage.few_cancelled_groups``: fewer than 30 groups and
+Owner's ruling of 27 November 2026: "warn and don't make it fast, it's not designed
+for that".  The note is ``coverage.few_cancelled_groups``: fewer than 30 groups and
 more than 100 rows per group on average on the fitted sample.  It is issued for a
 certified cancelled fit: not when the joint fit answers the request, not before a
 refusal or an invalid request.
@@ -142,7 +143,7 @@ def test_a_request_answered_by_the_joint_fit_is_not_noted() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         joint = fallback()
-    assert joint.provenance.certified
+    assert joint.provenance.status == "converged"
     assert len(joint.coef()) == 0
     _, noted = _fit(frame, "y ~ x1 + x2 | unit + t", cancel="t")
     assert len(noted) == 1

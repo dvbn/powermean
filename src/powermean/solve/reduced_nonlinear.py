@@ -42,6 +42,7 @@ from powermean.fe.profile_arithmetic import (
     _build_profile_problem,
     _profile_reductions,
     _same_q,
+    block_step,
     fresh_equations,
 )
 from powermean.fe.profile_nb2 import ScalarWork, profile_nb2
@@ -209,6 +210,28 @@ class ConditionalSpace:
         full = np.zeros(self.problem.n_slopes + self.basis.n_kept)
         full[: theta.size] = theta
         return immutable_array(full[self.remaining])
+
+    def marginal_block(self) -> int | None:
+        """Largest original block, breaking ties in declared order."""
+        blocks = self.problem.grouping.blocks
+        largest = max(range(len(blocks)), key=lambda i: blocks[i].n_levels)
+        return None if largest == self.block else largest
+
+    def marginal_step(self, base: FloatArray, block: int) -> FloatArray:
+        """One log-domain level update on the original transformed sample."""
+        initial: ProfileProblem = vars(self.problem)["_initial"]
+        return block_step(initial, base, block)
+
+    def marginal_coordinates(
+        self, theta: FloatArray, block: int, step: FloatArray
+    ) -> FloatArray:
+        """Map the original block effects through the admitted coordinate map."""
+        grouping = self.problem.grouping
+        effects = tuple(
+            step if i == block else np.zeros(encoded.n_levels)
+            for i, encoded in enumerate(grouping.blocks)
+        )
+        return self.coordinates(theta, ProfileState(grouping, effects))
 
     def unpack(self, values: FloatArray) -> tuple[FloatArray, FloatArray]:
         """Embed retained coordinates; eliminated coefficients start at zero."""

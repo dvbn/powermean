@@ -6,6 +6,7 @@ from typing import cast
 import numpy as np
 import pandas as pd
 import pytest
+from fe_route_panels import arithmetic_effect_mean
 from test_cancelled_root_continuation import _data, _reference
 
 import powermean as pm
@@ -43,7 +44,7 @@ def test_ordinary_failed_continuation_keeps_a_valid_public_handoff() -> None:
     )
     with warnings.catch_warnings(record=True):
         warnings.simplefilter("always")
-        fit = pm.fit("y ~ x", data, tau=3.5, ssc="none", on_failure="return")
+        fit = pm.fit("y ~ x", data, tau=3.5, ssc="none", on_failure="return", certification="full")
     assert fit.provenance.certified
     assert fit.provenance.status == "verified_secondary"
     root = np.array(EIGHT_ROW_ROOT)
@@ -93,6 +94,7 @@ def test_controlled_deep_tight_gradient_keeps_the_independent_root(
             "y ~ 0 + x | g",
             data,
             tau=0.5,
+            certification="full",
             cancel="g",
             cluster="g",
             ssc="none",
@@ -102,4 +104,4 @@ def test_controlled_deep_tight_gradient_keeps_the_independent_root(
     assert fit.provenance.certified
     np.testing.assert_allclose(fit.coef(), [beta], rtol=0.0, atol=1e-7)
     np.testing.assert_allclose(fit.vcov(), [[covariance]], rtol=1e-7, atol=0.0)
-    np.testing.assert_allclose(fit.predict(), means, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(arithmetic_effect_mean(fit, data), means, rtol=1e-7, atol=1e-7)

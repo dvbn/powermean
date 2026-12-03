@@ -119,7 +119,11 @@ class CollinearityProblem:
     def __post_init__(self) -> None:
         """``ValueError`` for a malformed or misaligned input; arrays are owned."""
         design = _finite_array(self.design, "design")
-        if design.ndim != 2 or not design.shape[0] or not design.shape[1]:
+        if (
+            design.ndim != 2
+            or not design.shape[0]
+            or (not design.shape[1] and self.grouping is None)
+        ):
             raise ValueError("design must be a nonempty matrix")
         names = _names(self.names, int(design.shape[1]))
         positions = _positions(self.positions, int(design.shape[0]))

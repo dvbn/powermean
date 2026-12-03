@@ -23,12 +23,14 @@ from powermean.model.variance import (
 )
 from powermean.solve.assessment import Assessment, certificate_controls
 from powermean.solve.cancelled_certificate import (
+    CancelledEndpoint,
     CancelledScaleProvider,
     CertifiedCancelledPoint,
     certify_cancelled,
     failed_root_result,
     root_initializer,
 )
+from powermean.solve.cancelled_convergence import ReplayedCancelledPoint, replay
 from powermean.solve.cancelled_gamma_support import GammaSupport
 from powermean.solve.cancelled_merit import FixedMerit
 from powermean.solve.cancelled_operator import AttemptBounds
@@ -54,6 +56,7 @@ from powermean.solve.cancelled_root_attempt import (
     _run_root_attempt,
     root_kernel,
 )
+from powermean.solve.convergence import Certification
 from powermean.solve.mixed_absorbed import MixedNewton
 from powermean.solve.newton_trace import NativeReason
 from powermean.solve.options import SolverOptions
@@ -117,26 +120,28 @@ class _StageCertifier:
         """Certify ``point`` on ``variance``, recorded in the solve's history."""
         return _certify_stage_point(self.ctx, variance, point)
 
-    def accepted(self, certified: CertifiedCancelledPoint) -> bool:
+    def accepted(self, certified: CancelledEndpoint) -> bool:
         """Whether the original point passes all gates at either level."""
-        return certified.certificate.accepted
+        return certified.accepted
 
-    def assessment(self, certified: CertifiedCancelledPoint) -> Assessment:
+    def assessment(self, certified: CancelledEndpoint) -> Assessment:
         """The existing retry arithmetic of the certificate."""
+        if isinstance(certified, ReplayedCancelledPoint):
+            raise ValueError("native stage does not perform certificate assessment")
         return certified.certificate.assessment()
 
-    def status(
-        self, certified: CertifiedCancelledPoint, native: NativeReason
-    ) -> Status:
+    def status(self, certified: CancelledEndpoint, native: NativeReason) -> Status:
         """The existing status precedence of the certificate."""
+        if isinstance(certified, ReplayedCancelledPoint):
+            return certified.status
         return certified.certificate.status(native)
 
-    def point(self, certified: CertifiedCancelledPoint) -> FloatArray:
+    def point(self, certified: CancelledEndpoint) -> FloatArray:
         """The identified point that the certificate assessed."""
-        return certified.certificate.gamma
+        return certified.point
 
 
-def _root_run(ctx: _RootContext) -> RootRun[IdentifiedState, CertifiedCancelledPoint]:
+def _root_run(ctx: _RootContext) -> RootRun[IdentifiedState, CancelledEndpoint]:
     """The shared kernel's run over the live budgets and history of ``ctx``."""
 
     def attempt(
@@ -146,7 +151,7 @@ def _root_run(ctx: _RootContext) -> RootRun[IdentifiedState, CertifiedCancelledP
 
     def stage(
         variance: CancelledFamily, point: FloatArray
-    ) -> StageOutcome[CertifiedCancelledPoint]:
+    ) -> StageOutcome[CancelledEndpoint]:
         record = _run_root_stage(ctx, variance, point)
         return StageOutcome(
             record.variance,
@@ -158,6 +163,20 @@ def _root_run(ctx: _RootContext) -> RootRun[IdentifiedState, CertifiedCancelledP
             record.evaluations,
         )
 
+    def stage_replay(
+        variance: CancelledFamily, point: FloatArray, native: NativeReason
+    ) -> tuple[CancelledEndpoint, Status]:
+        endpoint = replay(
+            ctx.capture,
+            point,
+            variance,
+            native,
+            equation="root",
+            gradient_tol=ctx.options.gradient_tol,
+            work=ctx.work,
+        )
+        return endpoint, endpoint.status
+
     return RootRun(
         root_kernel(ctx),
         ctx.iter_budget,
@@ -165,10 +184,12 @@ def _root_run(ctx: _RootContext) -> RootRun[IdentifiedState, CertifiedCancelledP
         ctx.initializer_certified,
         attempt,
         stage,
+        native_admission=ctx.certification == "convergence",
+        replay=stage_replay if ctx.certification == "convergence" else None,
     )
 
 
-def _stage_record(outcome: StageOutcome[CertifiedCancelledPoint]) -> RootStageRecord:
+def _stage_record(outcome: StageOutcome[CancelledEndpoint]) -> RootStageRecord:
     """The cancelled record of one stage outcome, field for field."""
     return RootStageRecord(
         outcome.variance,
@@ -216,7 +237,8 @@ def _run_continuation_fallback(
     )
     if (
         automatic
-        and not final.certified.certificate.accepted
+        and final.status != "equation_check_failed"
+        and not final.certified.accepted
         and ctx.root_options.continuation == "fallback"
         and (not ctx.initializer_certified or isinstance(target_variance, NB2Variance))
         and ctx.budget.used < ctx.budget.limit
@@ -232,6 +254,24 @@ def _run_continuation_fallback(
     return records, records[position], used
 
 
+def _precision_context(
+    ctx: _RootContext,
+    direct: RootStageRecord,
+    variance: CancelledFamily,
+) -> tuple[_RootContext, list[FloatStorage]]:
+    """Keep evaluated target neighbors for a possible recovery diagnostic."""
+    precision_points: list[FloatStorage] = []
+    if ctx.certification == "convergence" and not direct.certified.accepted:
+        # Start collecting only genuine target points from the recovery, for R14.
+        retained_attempt = direct.attempts[direct.retained]
+        if retained_attempt.evaluations and np.isfinite(retained_attempt.initial_merit):
+            precision_points.append(retained_attempt._opening)
+            if np.isfinite(retained_attempt.final_merit):
+                precision_points.append(retained_attempt._point)
+        ctx = replace(ctx, precision_points=precision_points, precision_target=variance)
+    return ctx, precision_points
+
+
 def _validate_root_family(variance: CancelledFamily) -> None:
     """Refuse families that belong to the convex tau=2 or absorbed tau=1 routes."""
     if isinstance(variance, PowerVariance) and variance.tau in (1.0, 2.0):
@@ -240,7 +280,7 @@ def _validate_root_family(variance: CancelledFamily) -> None:
         raise ValueError("NB2Variance(0.0) belongs to the tau=1 absorbed route")
 
 
-def solve_cancelled_root(
+def solve_cancelled_root(  # noqa: PLR0913 -- preserve solve inputs and private full default
     capture: CapturedFit,
     variance: CancelledFamily,
     options: SolverOptions,
@@ -250,6 +290,8 @@ def solve_cancelled_root(
     reported: CancelledScaleProvider,
     work: WorkLog,
     start: FloatArray | None = None,
+    certification: Certification = "full",
+    _variance_pilot: ReplayedCancelledPoint | None = None,
 ) -> RootSolveResult:
     """Solve the general cancelled equation ``S(theta) = 0`` via root Newton."""
     _validate_root_family(variance)
@@ -266,17 +308,39 @@ def solve_cancelled_root(
     support = (
         GammaSupport(geometry, capture.z, eb.attempt or cb, work) if retained else None
     )
-    init_rec, init_lower = root_initializer(
-        capture,
-        options,
-        eb,
-        reported=reported,
-        work=work,
-        history=history,
-        start=start,
-        support=support,
-    )
-    if init_rec.kind == "gamma_tau2" and not init_rec.certified:
+    if _variance_pilot is None:
+        init_rec, init_lower = root_initializer(
+            capture,
+            options,
+            eb,
+            reported=reported,
+            work=work,
+            history=history,
+            start=start,
+            support=support,
+            certification=certification,
+        )
+    else:
+        pilot = _variance_pilot
+        if (
+            start is not None
+            or not pilot.accepted
+            or pilot.state is None
+            or pilot.state.design is not geometry
+        ):
+            raise ValueError("the variance pilot must own the admitted cancelled chart")
+        init_lower = None
+        init_rec = RootInitializerRecord(
+            "variance_pilot",
+            False,
+            pilot.status,
+            FloatStorage.store(pilot.point),
+            None,
+            None,
+            convergence=pilot.convergence,
+            variance=pilot.variance,
+        )
+    if init_rec.kind == "gamma_tau2" and not init_rec.admitted:
         # The Gamma equation has no certified root on this sample; that says nothing
         # of the target equation (owner's ruling 71: existence is decided per
         # estimator).  The root stage starts from zero, as from a caller's start,
@@ -292,7 +356,7 @@ def solve_cancelled_root(
             ro = replace(ro, merit_metric="gram")
     absorbed = resolve_absorbed_options(eb.absorbed if retained else None)
     merit: FixedMerit | None = None
-    if init_rec.kind != "gamma_tau2" or init_rec.certified:
+    if init_rec.kind != "gamma_tau2" or init_rec.admitted:
         try:
             merit = FixedMerit.bind(
                 capture,
@@ -306,6 +370,29 @@ def solve_cancelled_root(
         except (np.linalg.LinAlgError, FloatingPointError, ValueError):
             merit = None
     if merit is None:
+        if certification == "convergence":
+            endpoint = replay(
+                capture,
+                init_rec.point,
+                variance,
+                "factorization_failure",
+                equation="root",
+                gradient_tol=options.gradient_tol,
+                work=work,
+            )
+            return RootSolveResult(
+                endpoint,
+                (),
+                endpoint.status,
+                ro.merit_metric,
+                replace(ro),
+                None,
+                init_rec,
+                (),
+                False,
+                init_rec.iterations,
+                init_rec.evaluations,
+            )
         fc, fr = failed_root_result(
             capture,
             variance,
@@ -333,19 +420,31 @@ def solve_cancelled_root(
         reported,
         rem_ev,
         rem_it,
-        init_rec.certified,
+        init_rec.admitted,
         work,
         history,
         mixed,
+        certification,
     )
     direct = _run_root_stage(ctx, variance, init_rec.point)
-    stages, final_st, cont = _run_continuation_fallback(
-        ctx, variance, init_rec.point, direct, automatic=init_rec.kind != "user_start"
-    )
+    if _variance_pilot is not None and init_rec.variance != PowerVariance(2):
+        stages, final_st, cont = (direct,), direct, False
+        precision_points = []
+    else:
+        ctx, precision_points = _precision_context(ctx, direct, variance)
+        stages, final_st, cont = _run_continuation_fallback(
+            ctx, variance, init_rec.point, direct,
+            automatic=init_rec.kind not in ("user_start", "variance_pilot"),
+        )
     final = final_st.certified
-    if cont and stages[-1] is not final_st:
-        final = _certify_stage_point(ctx, variance, final.certificate.gamma)
-    final_status = final.certificate.status(final_st.attempts[final_st.retained].native)
+    if isinstance(final, CertifiedCancelledPoint):
+        if cont and stages[-1] is not final_st:
+            final = _certify_stage_point(ctx, variance, final.point)
+        final_status = final.certificate.status(
+            final_st.attempts[final_st.retained].native
+        )
+    else:
+        final_status = final.status
     r_it = sum(st.iterations for st in stages)
     r_ev = sum(st.evaluations for st in stages)
     t_it, t_ev = init_rec.iterations + r_it, init_rec.evaluations + r_ev
@@ -363,4 +462,5 @@ def solve_cancelled_root(
         t_ev,
         r_it,
         r_ev,
+        tuple(precision_points) if cont else (),
     )

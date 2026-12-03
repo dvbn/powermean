@@ -136,6 +136,7 @@ __all__ = [
     "Bundle",
     "ChordAlarm",
     "FinalWork",
+    "MarginalOpeningWork",
     "ProfileCall",
     "ProfileRole",
     "ProfiledEvaluator",
@@ -154,7 +155,7 @@ TIGHTENING = 10.0
 
 ProfileRole = Literal["initial", "trial", "final"]
 AbsorptionRole = Literal["direction", "final"]
-FinalWorkPurpose = Literal["result", "root_initializer"]
+FinalWorkPurpose = Literal["result", "root_initializer", "variance_pilot"]
 REFUSED = "refused"
 
 
@@ -279,12 +280,27 @@ class AbsorptionCall:
     failure: str = ""
 
 
+@dataclass(frozen=True)
+class MarginalOpeningWork:
+    """Last operation attempted by the first automatic marginal opening.
+
+    A block visit starts at 'block' and completes before 'coordinates'. The
+    conditional solve has its own ordinary profile record. 'accepted' means
+    both its reconstruction and its carried opening criterion succeeded.
+    """
+
+    block: int
+    stage: Literal["base", "block", "coordinates", "conditional", "loss", "accepted"]
+    refusal: str | None = None
+
+
 @dataclass(frozen=True, eq=False)
 class SolveWork:
     """Every profile and absorption call of one solve, in order."""
 
     profiles: tuple[ProfileCall, ...]
     absorptions: tuple[AbsorptionCall, ...]
+    marginal_opening: MarginalOpeningWork | None = None
 
 
 class WorkLog:
@@ -293,10 +309,13 @@ class WorkLog:
     def __init__(self) -> None:
         self.profiles: list[ProfileCall] = []
         self.absorptions: list[AbsorptionCall] = []
+        self.marginal_opening: MarginalOpeningWork | None = None
 
     def frozen(self) -> SolveWork:
         """The calls so far, as an immutable record."""
-        return SolveWork(tuple(self.profiles), tuple(self.absorptions))
+        return SolveWork(
+            tuple(self.profiles), tuple(self.absorptions), self.marginal_opening
+        )
 
 
 # --------------------------------------------------------------------- the points
@@ -390,6 +409,9 @@ class ProfiledEvaluator:
         self.strict_stop: Callable[[PointProfile | ConditionalPoint], bool] | None = (
             None
         )
+        # A same-sample native resume may have cleared these zero-row indications.
+        # This is not a stopping callback; new rows and divergence still alarm.
+        self.cleared_zero_rows: ZeroRowAlarm | None = None
         self.certify_opening = False
         # Owner's ruling R39: the deferred existence analysis of the sample, if any.
         # Owner's rulings R1 and R63 (phase 2b): the ZC indication of the last accepted
@@ -833,11 +855,26 @@ class ProfiledEvaluator:
         """ZC at ``point`` and ``chord`` coalesced into one kept alarm, or ``None``."""
         zero = None
         if self.strict_stop is None and (where != "accepted" or converged):
-            zero = zero_row_alarm(self.problem.z, point.index, self.positions)
+            zero = self._unhandled_zero_rows(point)
         if zero is None and chord is None:
             return None
         self.alarm = Alarm(where, self.attempt, self.steps, converged, zero, chord)
         return self.alarm
+
+    def _unhandled_zero_rows(
+        self, point: PointProfile | ConditionalPoint
+    ) -> ZeroRowAlarm | None:
+        """Do not restart the ZC indication in its admitted same-sample resume.
+
+        The warm all-effect opening can change the indicated subset before a
+        single Newton step. The one recovery attempt was authorized for this
+        unchanged sample, rather than that transient subset. Its original raw
+        divergence bounds, chord indications and native stopping rule remain.
+        The mandatory final replay and Newton-size check decide its endpoint.
+        """
+        if self.cleared_zero_rows is not None:
+            return None
+        return zero_row_alarm(self.problem.z, point.index, self.positions)
 
     def _deferred(
         self, point: PointProfile | ConditionalPoint, converged: bool
@@ -853,7 +890,7 @@ class ProfiledEvaluator:
         existence = self.existence
         if existence is None or converged or self.strict_stop is not None:
             return None
-        zero = zero_row_alarm(self.problem.z, point.index, self.positions)
+        zero = self._unhandled_zero_rows(point)
         if zero is None or existence("accepted"):
             return None
         self.alarm = Alarm("accepted", self.attempt, self.steps, converged, zero, None)
@@ -880,10 +917,9 @@ class FinalWork:
     """The purpose-bound final work of a native stop, or of a profile without slopes.
 
     ``point`` is the fresh final profile; ``equations`` the rows at its index;
-    ``absorbed`` the fresh absorption at ``absorb_tol_final`` (``None`` for a root
-    initializer, without a slope column, or when not reached), kept with its work when
-    it completed and its Schur
-    matrix then proved not representable; ``alarm`` an indication at the final point;
+    ``absorbed`` the fresh absorption at ``absorb_tol_final`` for a reported point
+    with slopes, kept with its work when it completed and its Schur matrix then
+    proved not representable; ``alarm`` an indication at the final point;
     ``reason`` is empty when every part completed, else what failed.
     """
 
@@ -916,15 +952,14 @@ def final_work(
     reason (operative ``final_failure``), the completed absorption kept when only its
     Schur matrix failed; a cached success is never reused.
 
-    A root initializer keeps the same fresh profile, rows and alarm checks, but
-    does not project slopes or factor their Schur matrix. Its record explicitly
-    names that purpose; it is not complete final work for a reported convex fit.
+    A root initializer or variance pilot keeps the same fresh profile, rows and
+    alarm checks. Slope projection and Schur factorization are for a reported fit.
     """
     point: PointProfile | None = None
     equations: PointEquations | None = None
     absorbed: Absorbed | None = None
     problem, controls = evaluator.problem, evaluator.controls
-    if purpose not in ("result", "root_initializer"):
+    if purpose not in ("result", "root_initializer", "variance_pilot"):
         raise ValueError("unknown profiled final-work purpose")
     try:
         point = evaluator._profiled(start.theta, "final", start.state)

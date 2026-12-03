@@ -232,21 +232,22 @@ def _fit_capability(retained: RetainedFit) -> HCCapability:
     geometry = (
         "the equation captured before the solve, with its candidate"
         if linear
-        else "the retained equation, evaluated at the certified point"
+        else "the retained equation, evaluated at the converged point"
+        if retained.convergence is not None else "the retained equation, evaluated at the certified point"
     )
     reason: str | None = None
-    if not retained.certified or retained.theta is None:
+    if not retained.admitted or retained.theta is None:
         reason = "no selected point was certified for this candidate"
     elif not retained.keep_influence or retained.influence is None:
         reason = "the influence was discarded (keep_influence=False)"
     elif linear and retained.linear_solve is None:
         reason = "the solved linear equation was not captured with the fit"
     elif not linear and (
-        retained.certificate is None or retained.certificate.evaluation is None
+        retained.evaluation is None
     ):
         reason = "the certificate retains no evaluation of the point"
     return HCCapability(
-        route=None if not retained.certified else route,
+        route=None if not retained.admitted else route,
         formulation=formulation,
         unit="rows",
         weight_kind=kind,
@@ -269,7 +270,17 @@ def _envelope_capability(envelope: RetainedAbsorbedEnvelope) -> HCCapability:
     # Fixed-effect log-OLS by absorption holds no certificate (ruling 52): its
     # rows are the retained influence of the within regression.
     linear = certificate is None and envelope.route == "linear" and envelope.accepted
-    if linear:
+    convergence = envelope.convergence
+    if convergence is not None:
+        if not convergence.accepted:
+            reason = "the selected point did not converge"
+        elif envelope.empty:
+            reason = "the model has no slope parameters (K = 0)"
+        elif envelope.influence_discarded:
+            reason = "the influence was discarded (keep_influence=False)"
+        elif convergence.rows is None or convergence.basis is None:
+            reason = "the retained point has no numerical inference inputs"
+    elif linear:
         if envelope.empty:
             reason = "the model has no slope parameters (K = 0)"
         elif envelope.influence_discarded:
@@ -290,7 +301,7 @@ def _envelope_capability(envelope: RetainedAbsorbedEnvelope) -> HCCapability:
         reason = "the certificate retains no rows or geometry of the point"
     elif sample.design is None or envelope.order is None:
         reason = "the retained sample holds no scaled design or order scale"
-    certified = linear or (
+    certified = linear or (convergence is not None and convergence.accepted) or (
         envelope.selected_point is not None
         and certificate is not None
         and certificate.accepted

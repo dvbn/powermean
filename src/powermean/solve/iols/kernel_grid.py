@@ -29,10 +29,13 @@ def _effective_anderson_m(anderson_m: int, _phase: int, _param: float) -> int:
     return int(anderson_m)
 
 
+_SLOW_CONTRACTION_RATE = 0.95
+
+
 def _adapt_anderson_m(aa_m: int, kappa_val: float) -> int:
     if not np.isfinite(kappa_val):
         return aa_m
-    if kappa_val >= 0.95:
+    if kappa_val >= _SLOW_CONTRACTION_RATE:
         return max(aa_m, 20)
     if kappa_val >= 0.85:
         return max(aa_m, 12)

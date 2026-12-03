@@ -84,7 +84,12 @@ import numpy as np
 
 from powermean.data.collinearity import relative_pivots
 from powermean.data.collinearity_numeric import norm
+from powermean.fe import absorb as _absorber
+from powermean.fe import absorb_acceleration as _cg
+from powermean.fe import absorb_numeric as _numeric
+from powermean.fe import reductions as _reductions
 from powermean.fe.absorb import AbsorptionResult, AbsorptionState, absorb
+from powermean.fe.absorb_direct import eligible as direct_eligible
 from powermean.fe.absorb_numeric import (
     Coefficients,
     PreparedWeights,
@@ -195,8 +200,9 @@ class Refinement:
 class Projection:
     """One support projection: its status, decomposition, coefficients and rechecks.
 
-    ``scales`` are the column scales ``s``; ``absorption`` the absorber's result of the
-    joint call (none without blocks); ``singular_values``, ``cutoff``, ``rank``,
+    ``scales`` are the column scales ``s``; ``absorption`` the actual cold absorber
+    result (one RHS with a retained design, none without blocks);
+    ``singular_values``, ``cutoff``, ``rank``,
     ``pivots`` and ``range_residual`` the decomposition of ``A``; ``slopes`` (``beta``,
     original coordinates, nonbasic zero), ``effects``, ``fitted`` and ``residual`` the
     reconstruction; ``level_means`` and ``slope_ratios`` the rechecked equations;
@@ -220,6 +226,8 @@ class Projection:
     level_means: tuple[FloatArray, ...] = field(default=())
     slope_ratios: FloatArray | None = None
     refinement: Refinement | None = None
+    # Sweeps, visits, operators and diagnostic passes on a declined cache action.
+    discarded_work: tuple[int, int, int, int] = (0, 0, 0, 0)
 
     @property
     def solved(self) -> bool:
@@ -398,6 +406,59 @@ class _Basis:
     status: Status = "solved"
 
 
+@dataclass(frozen=True, eq=False)
+class _BasisFactors:
+    checked: _Basis
+    orthogonal: FloatArray
+    triangular: FloatArray
+
+    def solve(self, outcome: FloatArray) -> _Basis:
+        with np.errstate(over="raise", invalid="raise"):
+            rhs = self.orthogonal.T @ outcome
+        return _basic_coordinates(self.checked, self.triangular, rhs)
+
+
+@dataclass(eq=False)
+class _RectifierDesign:
+    """One owned support invocation and its fixed auxiliary metric."""
+
+    problem: SupportProblem
+    controls: ProjectionControls
+    dual_tolerance: float
+    weights: FloatArray | None = None
+    penalty: int | None = None
+    root: FloatArray | None = None
+    prepared: PreparedWeights | None = None
+    within: FloatArray | None = None
+    effects: Coefficients = ()
+    scales: FloatArray | None = None
+    basis: _BasisFactors | None = None
+    set_aside: bool = False
+    declined: bool = False
+
+    def permits(
+        self, problem: SupportProblem, weights: FloatArray,
+        controls: ProjectionControls, dual_tolerance: float | None,
+    ) -> bool:
+        return (
+            not self.declined and self.problem is problem and self.weights is weights
+            and self.controls is controls and self.dual_tolerance == dual_tolerance
+            and absorb is _ORIGINAL_ABSORB and _basis is _ORIGINAL_BASIS
+            and _columnwise_original()
+        )
+
+    def refuse(self) -> None:
+        self.declined = True
+        self.prepared = self.root = self.within = self.scales = self.basis = None
+        self.effects = ()
+
+    def retain(self, cold: _Absorbed, scales: FloatArray) -> None:
+        assert cold.prepared is not None and self.weights is not None
+        self.within = immutable_array(cold.x)
+        self.effects = tuple(immutable_array(block[:, 1:]) for block in cold.coefficients)
+        self.prepared, self.scales = cold.prepared, scales
+
+
 def _set_aside(absorbed: FloatArray, raw: FloatArray, tolerance: float) -> list[int]:
     """The slopes that the effects and the earlier slopes absorb: no part in the rank.
 
@@ -429,7 +490,9 @@ def _set_aside(absorbed: FloatArray, raw: FloatArray, tolerance: float) -> list[
     return [j for j, pivot in zip(columns, pivots, strict=True) if pivot <= bound]
 
 
-def _basis(a: FloatArray, b: FloatArray) -> _Basis:
+def _basis(
+    a: FloatArray, b: FloatArray, *, _retain: _RectifierDesign | None = None,
+) -> _Basis:
     """SVD rank, pivoted QR, the all-column range check and the basic solve.
 
     A failed range check or zero pivot is ``rank_uncertain`` and nonfinite basic
@@ -456,13 +519,46 @@ def _basis(a: FloatArray, b: FloatArray) -> _Basis:
     block = r[:rank, :rank]
     if (np.diag(block) == 0).any():
         return replace(uncertain, reason="a basic pivot is exactly zero")
-    coordinates = np.zeros(p)
-    if rank:
+    solved = _basic_coordinates(found, block, rhs)
+    if _retain is not None and solved.coordinates is not None:
+        # Keep LAPACK's original layout for the action on another RHS.
+        basis.setflags(write=False)
+        block.setflags(write=False)
+        try:
+            _retain.basis = _BasisFactors(found, basis, block)
+        except MemoryError:
+            _retain.refuse()
+    return solved
+
+
+def _basic_coordinates(found: _Basis, block: FloatArray, rhs: FloatArray) -> _Basis:
+    coordinates = np.zeros(found.pivots.size)
+    if found.rank:
         solution = linalg.solve_triangular(block, rhs, lower=False, check_finite=False)
-        coordinates[found.pivots[:rank]] = solution
+        coordinates[found.pivots[:found.rank]] = solution
     if not np.isfinite(coordinates).all():
         return replace(found, status="range", reason="basic coefficients not finite")
     return replace(found, coordinates=coordinates)
+
+
+_ORIGINAL_ABSORB, _ORIGINAL_BASIS = absorb, _basis
+_ORIGINAL_INPUT_CHECK = _numeric._input_original
+
+
+def _columnwise_original() -> bool:
+    """Admission for splitting the original joint CG's independent columns."""
+    return (
+        _absorber.conjugate_gradient is _absorber._INPUT_CG
+        and _absorber._input_reductions is _absorber._INPUT_REDUCTIONS
+        and _cg._start is _cg._INPUT_START and _cg._iterate is _cg._INPUT_ITERATE
+        and _cg.evaluate_point is _cg._INPUT_EVALUATE and _cg.walk is _cg._INPUT_WALK
+        and _cg.fresh_check is _cg._INPUT_FRESH and _cg.candidate is _cg._INPUT_CANDIDATE
+        and _cg.lift is _cg._INPUT_LIFT and _cg.weighted_inner is _cg._INPUT_INNER
+        and _cg._operator is _cg._INPUT_OPERATOR and _cg._advance is _cg._INPUT_ADVANCE
+        and _cg._initialize is _cg._INPUT_INITIALIZE and _cg._continue is _cg._INPUT_CONTINUE
+        and np.bincount is _reductions._BINCOUNT
+        and _numeric._input_original is _ORIGINAL_INPUT_CHECK and _numeric._input_original()
+    )
 
 
 def _effects(absorbed: _Absorbed, coordinates: FloatArray) -> Effects:
@@ -536,6 +632,7 @@ def project(
     *,
     dual_tolerance: float | None = None,
     set_aside: bool = False,
+    _design: _RectifierDesign | None = None,
 ) -> Projection:
     """The support projection of ``u`` on ``[X, F]`` with auxiliary weights ``w``.
 
@@ -566,21 +663,101 @@ def project(
         (``absorption``, ``rank_uncertain``, ``wls_uncertain``, ``range``) with what
         was computed.  ``ValueError`` for malformed ``u``, weights or tolerance.
     """
-    s = scales(problem.design)
+    design = (
+        _design if _design is not None
+        and _design.permits(problem, weights, controls, dual_tolerance) else None
+    )
+    s = scales(problem.design) if design is None or design.scales is None else design.scales
     shape = (problem.n_rows,)
     if u.shape != shape or weights.shape != shape or not np.isfinite(u).all():
         raise ValueError("u and the weights must have one finite value per row")
-    if not (np.isfinite(weights).all() and (weights > 0).all()):
+    checked_metric = design is not None and design.prepared is not None
+    if not checked_metric and not (np.isfinite(weights).all() and (weights > 0).all()):
         raise ValueError("the auxiliary weights must be positive and finite")
     if dual_tolerance is not None and not (
         isinstance(dual_tolerance, float) and 0 < dual_tolerance < 1
     ):
         raise ValueError("the dual tolerance must be a float in (0, 1)")
+    discarded = (0, 0, 0, 0)
+    if design is not None and design.within is not None:
+        if design.set_aside != set_aside:
+            design.basis = None
+            design.set_aside = set_aside
+        trial, discarded = _project_retained(
+            problem, u, weights, controls, design, s, set_aside,
+        )
+        if trial is not None and trial.status in ("solved", "wls_uncertain"):
+            return trial
+        design.refuse()
+        design = None
     try:
         x = checked_quotient(problem.design, s[None, :], "scaled design")
         absorbed = _absorbed(problem, np.column_stack([u, x]), weights, controls)
     except FloatingPointError as error:
-        return Projection("range", str(error), s)
+        return Projection("range", str(error), s, discarded_work=discarded)
+    if design is not None:
+        if absorbed.prepared is None or direct_eligible(absorbed.prepared):
+            design.refuse()
+            design = None
+        else:
+            design.set_aside = set_aside
+    found = _complete_projection(
+        problem, u, weights, controls, s, absorbed, x,
+        dual_tolerance=dual_tolerance, set_aside=set_aside, design=design,
+    )
+    if design is not None:
+        if design.basis is None or found.status not in ("solved", "wls_uncertain"):
+            design.refuse()
+        else:
+            try:
+                design.retain(absorbed, s)
+            except MemoryError:
+                design.refuse()
+    return replace(found, discarded_work=discarded) if any(discarded) else found
+
+
+def _project_retained(
+    problem: SupportProblem, u: FloatArray, weights: FloatArray,
+    controls: ProjectionControls, design: _RectifierDesign,
+    scales: FloatArray, set_aside: bool,
+) -> tuple[Projection | None, tuple[int, int, int, int]]:
+    assert design.prepared is not None and design.within is not None
+    cold, trial = None, None
+    try:
+        cold = absorb(
+            u[:, None], design.prepared, ("u",),
+            tolerance=controls.tolerance, max_sweeps=controls.max_sweeps,
+            acceleration=controls.acceleration,
+        )
+        coefficients = tuple(
+            np.column_stack((lhs, x))
+            for lhs, x in zip(cold.state.coefficients, design.effects, strict=True)
+        )
+        absorbed = _Absorbed(
+            cold.residual[:, 0], design.within, coefficients, cold, design.prepared,
+        )
+        trial = _complete_projection(
+            problem, u, weights, controls, scales, absorbed, None,
+            dual_tolerance=design.dual_tolerance, set_aside=set_aside, design=design,
+        )
+    except (FloatingPointError, MemoryError):
+        pass
+    if trial is not None and trial.status in ("solved", "wls_uncertain"):
+        return trial, (0, 0, 0, 0)
+    refined = None if trial is None or trial.refinement is None else trial.refinement.result
+    work = tuple(
+        sum(getattr(result, field) for result in (cold, refined) if result is not None)
+        for field in ("sweeps", "visits", "operators", "diagnostic_passes")
+    )
+    return trial, (work[0], work[1], work[2], work[3])
+
+
+def _complete_projection(
+    problem: SupportProblem, u: FloatArray, weights: FloatArray,
+    controls: ProjectionControls, s: FloatArray, absorbed: _Absorbed,
+    x: FloatArray | None, *, dual_tolerance: float | None, set_aside: bool,
+    design: _RectifierDesign | None,
+) -> Projection:
     found = Projection("solved", "", s, absorption=absorbed.result)
     if absorbed.result is not None and not absorbed.result.converged:
         reason = f"{absorbed.result.status}: {absorbed.result.reason}"
@@ -598,11 +775,24 @@ def project(
     try:
         coordinates = np.zeros(0)
         if problem.n_slopes:
-            root = np.sqrt(weights)
-            a = checked_product(root[:, None], absorbed.x, "weighted design")
-            if set_aside and absorbed.result is not None and dual_tolerance is not None:
-                a[:, _set_aside(absorbed.x, x, dual_tolerance)] = 0.0
-            basis = _basis(a, checked_product(root, absorbed.u, "weighted outcome"))
+            if design is None:
+                root = np.sqrt(weights)
+            else:
+                if design.root is None:
+                    design.root = np.sqrt(weights)
+                    design.root.setflags(write=False)
+                root = design.root
+            if design is not None and design.basis is not None:
+                basis = design.basis.solve(checked_product(root, absorbed.u, "weighted outcome"))
+            else:
+                a = checked_product(root[:, None], absorbed.x, "weighted design")
+                if set_aside and absorbed.result is not None and dual_tolerance is not None:
+                    raw = x if x is not None else checked_quotient(
+                        problem.design, s[None, :], "scaled design",
+                    )
+                    a[:, _set_aside(absorbed.x, raw, dual_tolerance)] = 0.0
+                b = checked_product(root, absorbed.u, "weighted outcome")
+                basis = _basis(a, b) if design is None else _basis(a, b, _retain=design)
             found = replace(
                 found,
                 singular_values=immutable_array(basis.singular_values),
@@ -617,11 +807,15 @@ def project(
         found = _reconstructed(
             problem, u, weights, absorbed=absorbed, found=found, coordinates=coordinates
         )
+        return _verdict(found, controls.tolerance)
     except FloatingPointError as error:
         return replace(found, status="range", reason=str(error))
     except np.linalg.LinAlgError as error:
         return replace(found, status="rank_uncertain", reason=str(error))
-    return _verdict(found, controls.tolerance)
+    except MemoryError:
+        if design is None or design.within is None:
+            raise
+        return replace(found, status="range", reason="cached projection allocation failed")
 
 
 def _verdict(found: Projection, tolerance: float) -> Projection:

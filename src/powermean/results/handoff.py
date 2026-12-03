@@ -143,6 +143,7 @@ import numpy as np
 
 from powermean._prepare.compose import PreparedFrame
 from powermean.data.computation import Computation
+from powermean.data.design import _has_full_column_rank
 from powermean.data.retained import OrderSample
 from powermean.data.sample_fe_state import RowLedger
 from powermean.data.specs import Estimator, Inference
@@ -157,6 +158,7 @@ from powermean.model.order import IndexArray
 from powermean.model.order_scale import OrderScale
 from powermean.model.represented_point import RepresentedPoint, represented_system
 from powermean.model.variance import FloatArray, NB2Variance, PowerVariance
+from powermean.solve.gppml_variance import VARIANCE_FAILURES
 from powermean.results.binding import check_sample, refuse
 from powermean.results.ordinary_support import (
     gamma_problem,
@@ -181,6 +183,7 @@ from powermean.results.point import (
     linear_point,
     linear_provider,
     power_point,
+    replay_point,
 )
 from powermean.results.retained import (
     AnyCandidate,
@@ -207,7 +210,7 @@ from powermean.solve.iols.adapter import (
     apply_transformed_normalization,
     build_transformed_normalization_state,
 )
-from powermean.solve.iols.candidate import IolsCandidate, validate_iols_system
+from powermean.solve.iols.candidate import IolsCandidate, _map_native_reason, validate_iols_system
 from powermean.solve.iols.kernel import DIRECT_NOFE_FIXED_TAU_CONTROL_KEYS
 from powermean.solve.iols.normalization import IolsScaleFailure, IolsScaleFloorError
 from powermean.solve.iols.options import (
@@ -229,6 +232,8 @@ from powermean.solve.joint_root_records import (
     RootConditionEstimate,
     StageSummary,
 )
+from powermean.solve.convergence import Certification, ConvergenceCheck, EquationCheck
+from powermean.solve.ordinary_convergence import NonlinearRule, joint_check, nonlinear_status
 from powermean.solve.linear import LinearCandidate
 from powermean.solve.linear import solve as solve_linear
 from powermean.solve.linear_certificate import LinearCertificate
@@ -239,6 +244,7 @@ from powermean.solve.linear_status import (
     linear_status,
 )
 from powermean.solve.newton_convex import native_start_gradient
+from powermean.solve.newton_check import dense_check
 from powermean.solve.newton_trace import NativeReason, NewtonAttempt, NewtonCandidate
 from powermean.solve.no_point import StartFailure
 from powermean.solve.options import (
@@ -258,7 +264,7 @@ from powermean.solve.status import Conclusion, Status, compose_status
 from powermean.solve.support import SupportResult
 from powermean.solve.support_gamma import GammaResult
 from powermean.solve.support_light import LightScreen
-from powermean.systems.joint import JointEvaluation, JointSystem
+from powermean.systems.joint import JointEvaluation, JointReplay, JointSystem
 
 # The arrays of an evaluation that the fresh evaluation must reproduce exactly.
 EVALUATION_ARRAYS: tuple[str, ...] = (
@@ -351,6 +357,10 @@ class Handoff:
     light: tuple[LightScreen, ...] = ()
     # R61, R80: the pre-solve analysis that ran ("light", "light_flagged", "exact").
     sample_analysis: str | None = None
+    # Legacy independent handoffs, including bare linear candidates, retain their
+    # original meaning. Public dispatch selects convergence explicitly.
+    certification: Certification = "full"
+    native_candidate: AnyCandidate | None = None
 
 
 # ----------------------------------------------------------------- the refusals
@@ -402,6 +412,17 @@ def _check_types(handoff: Handoff) -> None:
         raise TypeError("light must be a tuple of LightScreen records")
     if handoff.light and (handoff.support or handoff.recession is not None):
         raise _refuse("light screens and exact evidence are exclusive")
+    if handoff.certification not in ("convergence", "full"):
+        raise _refuse("unknown admission policy")
+    if handoff.native_candidate is not None and (
+        handoff.certification != "convergence"
+        or type(handoff.native_candidate) not in (IolsCandidate, NewtonCandidate, JointRootCandidate)
+    ):
+        raise _refuse("native admission requires the actual nonlinear candidate")
+    if handoff.certification == "convergence" and (
+        handoff.conclusion is not None or handoff.linear_conclusion is not None or handoff.certificate is not None
+    ):
+        raise _refuse("native admission and a supplied full certificate are exclusive")
     _check_routes(handoff)
 
 
@@ -409,6 +430,7 @@ def _check_routes(handoff: Handoff) -> None:
     """The route of the estimator names exactly the records of its route."""
     power = (
         (handoff.conclusion is not None)
+        + (handoff.native_candidate is not None)
         + (handoff.certificate is not None)
         + (handoff.failure is not None)
         + (handoff.recession is not None)
@@ -1200,7 +1222,7 @@ def _check_continuation(
             candidate.merit_cholesky,
             point=retained.point,
         )
-        if not _replayed_summary(
+        if stage.summary is None or not _replayed_summary(
             fresh, stage.summary, candidate._condition_estimates.get(stage.summary)
         ) or (compose_status(fresh, retained.native) != stage.status):
             raise _refuse("a continuation stage's certificate/status is not fresh")
@@ -1210,7 +1232,8 @@ def _check_continuation(
 
 
 def _check_path(
-    handoff: Handoff, candidate: JointRootCandidate, certificate: Certificate
+    handoff: Handoff, candidate: JointRootCandidate, certificate: Certificate | None,
+    *, issued: bool = False,
 ) -> None:
     """The recorded stages are those of the path in the power (``run_path``).
 
@@ -1230,18 +1253,26 @@ def _check_path(
     _, origin = nearest_convex(variance)
     options, root_options = candidate.options, candidate.root_options
     initializer = candidate.initializer
-    recorded = tuple(
-        PathStage(
-            stage.variance,
-            stage.summary.level is not None,
-            any(
-                a.native == "numerical_breakdown"
-                and a.message.startswith(RUNAWAY_PREFIX)
-                for a in stage.attempts
-            ),
+    def recorded_stage(stage: JointRootStage) -> PathStage:
+        if certificate is None:
+            if stage.convergence is None or stage.summary is not None:
+                raise _refuse("a native stage must record its native verdict")
+            accepted = stage.convergence.accepted
+        else:
+            if stage.summary is None or stage.convergence is not None:
+                raise _refuse("a full stage must carry its certificate summary")
+            accepted = stage.summary.level is not None
+        runaway = any(
+            attempt.native == "numerical_breakdown" and attempt.message.startswith(RUNAWAY_PREFIX)
+            for attempt in stage.attempts
         )
-        for stage in stages
-    )
+        failed_target = (
+            certificate is None and stage is stages[-1] and stage.variance == variance
+            and candidate.path_end == "path" and stage.status == "equation_check_failed"
+        )
+        return PathStage(stage.variance, accepted, runaway, failed_target)
+
+    recorded = tuple(recorded_stage(stage) for stage in stages)
     openings = replay_path(
         variance,
         recorded,
@@ -1256,7 +1287,7 @@ def _check_path(
     )
     if openings is None:
         raise _refuse("the root stages are not the path in the power")
-    system = system_of(handoff.estimator, handoff.sample)
+    system = None if issued else system_of(handoff.estimator, handoff.sample)
     for index, (stage, opened) in enumerate(zip(stages, openings, strict=True)):
         source = (
             initializer.point
@@ -1265,24 +1296,31 @@ def _check_path(
         )
         if not _same_array(stage.attempts[0].opening, source):
             raise _refuse("a path stage did not open at its replayed point")
-        if index + 1 == len(stages):
+        if issued or index + 1 == len(stages):
             continue
         retained = stage.attempts[stage.retained]
+        assert system is not None
+        equation = same_system(system, stage.variance)
+        if certificate is None:
+            try:
+                moment = equation.moment(retained.point)
+            except (ValueError, FloatingPointError):
+                moment = None
+            check = joint_check(equation, moment, options, retained.native, "root")
+            if stage.convergence != check or nonlinear_status(check, retained.native) != stage.status:
+                raise _refuse("a path stage's native verdict does not match its own equation")
+            continue
         fresh = _fresh_root_certificate(
-            handoff,
-            same_system(system, stage.variance),
-            certificate,
-            candidate.merit_cholesky,
-            point=retained.point,
+            handoff, equation, certificate, candidate.merit_cholesky, point=retained.point,
         )
-        if not _replayed_summary(
+        if stage.summary is None or not _replayed_summary(
             fresh, stage.summary, candidate._condition_estimates.get(stage.summary)
         ) or (compose_status(fresh, retained.native) != stage.status):
             raise _refuse("a path stage's certificate/status is not fresh")
 
 
 def _check_root_stages(
-    handoff: Handoff, candidate: JointRootCandidate, certificate: Certificate
+    handoff: Handoff, candidate: JointRootCandidate, certificate: Certificate | None
 ) -> None:
     """Bind the actual target stage, its point/reason, and truthful stage work."""
     stages, target = candidate.stages, candidate.target_stage
@@ -1305,12 +1343,17 @@ def _check_root_stages(
     for stage in stages:
         _check_stage_work(stage)
     retained = stages[target].attempts[stages[target].retained]
-    if not _same_array(retained.point, certificate.gamma):
+    endpoint = candidate.coefficients if certificate is None else certificate.gamma
+    if not _same_array(retained.point, endpoint):
         raise _refuse("the root certificate is not the target stage's retained point")
     if candidate.reason != retained.native:
         raise _refuse("the root reason is not the target stage's retained reason")
     summary = stages[target].summary
-    if not _replayed_summary(
+    if certificate is None:
+        if any(s.summary is not None or s.convergence is None or len(s.attempts) != 1 for s in stages):
+            raise _refuse("every native stage records its actual single attempt and replay")
+        return
+    if summary is None or not _replayed_summary(
         certificate, summary, candidate._condition_estimates.get(summary)
     ):
         raise _refuse("the target stage summary is not the conclusion's certificate")
@@ -1397,11 +1440,11 @@ def _requested_start(handoff: Handoff, sample: OrderSample) -> FloatArray | None
         raise _refuse(
             "the requested start is not representable in the coordinates of the solver"
         ) from None
-    conclusion = handoff.conclusion
-    if conclusion is not None:
-        if isinstance(conclusion.candidate, IolsCandidate):
+    candidate = handoff.native_candidate if handoff.conclusion is None else handoff.conclusion.candidate
+    if candidate is not None:
+        if isinstance(candidate, IolsCandidate):
             raise _refuse("IOLS does not accept a caller-supplied start")
-        solver = conclusion.candidate.start
+        solver = candidate.start
         if solver.source != "user" or mapped.tobytes() != solver.coefficients.tobytes():
             raise _refuse("the requested start is not the start of the solve")
     return owned_array(start)
@@ -1688,6 +1731,135 @@ class _Bound:
     chart: LogDisplacement | None = None
     chart_solve: LinearSolve | None = None
     origin: LinearDisplacementOrigin | None = None
+    convergence: ConvergenceCheck | None = None
+    evaluation: JointReplay | LinearEvaluation | None = None
+    inference_failure: str | None = None
+    unusable_coefficients: tuple[str, ...] = ()
+
+
+def _bind_native(
+    handoff: Handoff, sample: OrderSample, supplied: AnyCandidate, *, from_dispatch: bool
+) -> _Bound:
+    """Admit the original equations on the owned rows and build only requested inference."""
+    endpoint = (
+        supplied._native_endpoint if from_dispatch and type(supplied) is JointRootCandidate else None
+    )
+    candidate = owned_candidate(supplied)
+    precise = None
+    rule: NonlinearRule
+    if isinstance(candidate, JointRootCandidate):
+        options, root = _root_computation(handoff.computation)
+        if (handoff.computation.solver != "newton" or not outside_convex(handoff.estimator.variance)
+            or options != candidate.options or root != candidate.root_options
+            or root.merit_metric != candidate.merit_metric):
+            raise _refuse("the native root candidate belongs to another route or controls")
+        _check_root_stages(handoff, candidate, None)
+        if endpoint is None:
+            _check_initializer(handoff, candidate)
+        if candidate.stages:
+            _check_path(handoff, candidate, None, issued=endpoint is not None)
+        elif not _same_array(candidate.initializer.point, candidate.coefficients):
+            raise _refuse("a root with no stage retains the initializer")
+        reason, rule = candidate.reason, "root"
+    elif isinstance(candidate, IolsCandidate):
+        iols, options = _resolve_iols_computation(handoff.computation)
+        if (handoff.computation.solver != "iols" or candidate.iols_options != iols
+            or candidate.options != options or candidate.iols_options.backend_explicit != iols.backend_explicit):
+            raise _refuse("the IOLS solver ran with other settings")
+        _check_iols_candidate(handoff, candidate)
+        if (candidate.reason != _map_native_reason(candidate.adapter_result)
+            or candidate.adapter_result.native_converged != candidate.direct_result.converged):
+            raise _refuse("the IOLS reason differs from the native fixed-point verdict")
+        reason, rule = candidate.reason, "iols"
+    else:
+        options = resolve_options(handoff.computation.options)
+        attempt = _checked_newton_attempt(candidate, initializer=False)
+        if (handoff.computation.solver != "newton" or outside_convex(handoff.estimator.variance)
+            or candidate.options != options or candidate.native_opening
+            or len(candidate.attempts) != 1 or candidate.assessments or attempt.assessment is not None):
+            raise _refuse("the native Newton candidate has another route, settings or assessment")
+        precise = candidate.state.represented_point
+        if precise is not None and not _same_array(precise.rounded(), candidate.coefficients):
+            raise _refuse("the represented coefficients differ from the returned vector")
+        reason, rule = attempt.reason, "convex"
+    system = system_of(handoff.estimator, sample, precise=precise)
+    if isinstance(candidate, (NewtonCandidate, JointRootCandidate)):
+        originating = candidate._native_system
+        if originating is None or originating.variance != system.variance or not all(
+            _same_array(getattr(originating, key), getattr(system, key))
+            for key in ("z", "design", "offset", "weights", "active_exposure")
+        ):
+            raise _refuse("the native solver ran on another ordered equation")
+        candidate = replace(candidate, _native_system=None)
+    gamma = candidate.coefficients
+    if gamma.shape != (system.dimension,):
+        raise _refuse("the native endpoint belongs to another design")
+    evaluation = None
+    if np.isfinite(gamma).all():
+        try:
+            if endpoint is not None and not _same_array(endpoint.gamma, gamma):
+                raise _refuse("the issued root replay belongs to another returned point")
+            evaluation = system.replay(gamma) if endpoint is None else endpoint
+            score = evaluation.moment if rule == "root" else evaluation.averaged_score(represented=precise is not None)
+        except FloatingPointError:
+            score = None
+        check = joint_check(system, score, options, reason, rule)
+    else:
+        check = ConvergenceCheck(reason, reason == "native_stop", ())
+    if isinstance(candidate, NewtonCandidate) and reason == "native_stop":
+        ended = candidate.attempts[candidate.retained]
+        gradient = ended.state.gradient
+        bound = check.equations[0].bound if check.equations else None
+        if gradient is None or bound is None or not np.all(np.abs(gradient) <= bound):
+            raise _refuse("the recorded Newton gradient does not meet its native bound")
+        decrement = ended.native_half_decrement
+        # A coordinate change may resolve an exactly zero original gradient
+        # before another Newton direction is needed.
+        exact = precise is not None and not np.any(gradient)
+        if (decrement is None and ended.iterations and not exact) or (
+            decrement is not None and not np.isfinite(decrement)
+        ) or (decrement is not None and decrement > bound):
+            raise _refuse("the recorded Newton decrement does not meet its native bound")
+    status = nonlinear_status(check, reason)
+    if isinstance(candidate, JointRootCandidate):
+        if not candidate.stages:
+            check = ConvergenceCheck(reason, False, check.equations)
+            if candidate.initializer.kind != "user_start" and not candidate.initializer.converged:
+                assert candidate.initializer.status is not None
+                status = candidate.initializer.status
+            else:
+                status = "nonfinite" if evaluation is None else "singular_system"
+        else:
+            assert candidate.target_stage is not None
+            target = candidate.stages[candidate.target_stage]
+            if target.convergence != check or target.status != status:
+                raise _refuse("the retained target's native verdict differs from its own equations")
+    if check.accepted and evaluation is not None:
+        step = dense_check(
+            lambda: evaluation.bread,
+            lambda: evaluation.moment,
+            system.active_design,
+            evaluation.weights if frequency_of(sample) else np.ones(evaluation.weights.shape),
+            options.tol,
+        )
+        check = replace(check, equations=(*check.equations, step))
+        status = nonlinear_status(check, reason)
+    point = Point(gamma, None, None, None)
+    failure = None
+    if check.accepted and evaluation is not None:
+        try:
+            point = replay_point(sample, handoff.inference, evaluation, system=system,
+                                 keep_influence=handoff.keep_influence)
+        except (np.linalg.LinAlgError, FloatingPointError, ValueError) as error:
+            if type(error) is ValueError and "must contain only finite values" not in str(error):
+                raise
+            status, failure = "solver_error", str(error)
+    unusable = tuple(sample.data.column_names[i] for i in point.unusable_errors())
+    if unusable:
+        status, failure = "solver_error", "unusable requested coefficient standard errors"
+        point = Point(point.theta, None, None, None)
+    return _Bound(None, candidate, None, reason, status, None, point, convergence=check,
+                  evaluation=evaluation, inference_failure=failure, unusable_coefficients=unusable)
 
 
 def _bind_power(handoff: Handoff, sample: OrderSample, power: _Power) -> _Bound:
@@ -1733,6 +1905,74 @@ def _bind_linear(handoff: Handoff, sample: OrderSample, chart: LogDisplacement |
     if handoff.linear_solve is not None:
         _check_linear_solve(sample, linear, handoff.linear_solve, equation())
     conclusion = handoff.linear_conclusion
+    if handoff.certification == "convergence":
+        if handoff.linear_solve is None:
+            raise _refuse("native linear admission requires the captured weighted solve")
+        if linear.coefficients is None:
+            check = ConvergenceCheck(linear.reason, False, ())
+            return _Bound(None, None, linear, None, linear_status(linear.reason, None), None,
+                          Point(None, None, None, None), convergence=check)
+        if (linear.reason != "full_column_rank" or linear.factorization is None
+            or linear.factorization.rank != linear.dimension):
+            raise _refuse("native linear admission requires full weighted design rank")
+        if chart is None and _linear_resolution_limited(sample, linear):
+            changed = _linear_displacement(sample, linear.coefficients, precision=True)
+            if changed is None:
+                changed = _linear_displacement(sample, linear.coefficients, precision=False)
+            if changed is not None:
+                working, resolved = changed
+                solved = linear_solve_of(working, resolved)
+                rebound = replace(handoff, linear=solved.candidate, linear_solve=solved)
+                return replace(_bind_linear(rebound, working, resolved), chart=resolved, chart_solve=solved)
+        try:
+            row_residual, moment = equation()._normal_equations(linear.coefficients)
+        except FloatingPointError:
+            row_residual, moment = None, None
+        residual = float("inf") if moment is None else float(np.max(np.abs(moment)))
+        check = ConvergenceCheck(linear.reason, True, (
+            EquationCheck("least-squares normal equations", residual, "weighted sum in scaled design coordinates", None),
+        ))
+        status: Status = "converged" if check.accepted else "equation_check_failed"
+        failure = None
+        point = Point(linear.coefficients, None, None, None)
+        evaluation = None
+        if check.accepted and row_residual is not None and moment is not None:
+            original = equation()
+            weights = original.active_weights
+            bread: FloatArray | None = None
+
+            def observed_bread() -> FloatArray:
+                nonlocal bread
+                bread = original._observed_bread()
+                return bread
+
+            step = dense_check(
+                observed_bread, moment, original.active_design,
+                weights if frequency_of(sample) else np.ones(weights.shape),
+                resolve_options(handoff.computation.options).tol,
+            )
+            check = replace(check, equations=(*check.equations, step))
+            status = "converged" if check.accepted else "equation_check_failed"
+            if check.accepted:
+                assert bread is not None
+                try:
+                    evaluation = original._inference_evaluation(
+                        linear.coefficients, row_residual, moment, bread=bread,
+                    )
+                    point = replay_point(
+                        sample, handoff.inference, evaluation, solved=handoff.linear_solve,
+                        keep_influence=handoff.keep_influence,
+                    )
+                except (np.linalg.LinAlgError, FloatingPointError, ValueError) as error:
+                    if type(error) is ValueError and "must contain only finite values" not in str(error):
+                        raise
+                    status, failure = "solver_error", str(error)
+        unusable = tuple(sample.data.column_names[i] for i in point.unusable_errors())
+        if unusable:
+            status, failure = "solver_error", "unusable requested coefficient standard errors"
+            point = Point(point.theta, None, None, None)
+        return _Bound(None, None, linear, None, status, None, point, convergence=check,
+                      evaluation=evaluation, inference_failure=failure, unusable_coefficients=unusable)
     if conclusion is None:
         point = linear_point(sample, handoff.inference, linear)
         return _Bound(None, None, linear, None, None, None, point)
@@ -1817,11 +2057,39 @@ def displacement_sample(sample: OrderSample, chart: LogDisplacement) -> OrderSam
     return replace(sample, problem=problem)
 
 
-def _displaced_linear(
-    handoff: Handoff, sample: OrderSample, certificate: LinearCertificate,
-    *, precision: bool = False,
-) -> _Bound | None:
-    """Solve for the displacement, and certify the result on the original log equation."""
+def _linear_resolution_limited(sample: OrderSample, linear: LinearCandidate) -> bool:
+    """Whether resolving coefficients depends on subtracting nearly equal log levels.
+
+    This screen selects arithmetic only. The rank decision remains that of the
+    weighted SVD and the fresh normal-equation check has no scalar tolerance.
+    """
+    gamma, residuals = linear.coefficients, linear.residuals
+    assert gamma is not None and residuals is not None
+    active = linear.units.identifiers
+    matrix = sample.design.matrix
+    # Scale before summation to avoid overflowing on very large offsets.
+    scale = np.sqrt(np.finfo(float).eps)
+    magnitude = 2 * float(np.sum(np.abs(gamma) * scale))
+    level = scale * np.abs(np.log(sample.data.y[active])) + scale * np.abs(sample.data.offset[active]) + magnitude
+    # A contrast can cancel the resolved group's larger influence even when
+    # its own group's small deviations from zero are individually representable.
+    unresolved_scale = scale * float(np.max(np.abs(residuals)))
+    resolved = np.abs(residuals) > np.maximum(level, unresolved_scale)
+    if resolved.all():
+        return False
+    if not resolved.any():
+        return True
+    # A resolved full-rank minor rules out a lost independent coefficient.
+    # A doubtful minor takes the accurate chart. This is arithmetic selection,
+    # never an additional fit or certificate rank gate.
+    rows = matrix[active[resolved]]
+    return not _has_full_column_rank(rows[:gamma.size])
+
+
+def _linear_displacement(
+    sample: OrderSample, gamma: FloatArray, *, precision: bool,
+) -> tuple[OrderSample, LogDisplacement] | None:
+    """Construct the original-row coordinate change and its weighted equation."""
     data = sample.data
     if precision:
         with np.errstate(over="ignore", under="ignore"):
@@ -1830,7 +2098,7 @@ def _displaced_linear(
             return None
     offset = data.offset if data.exposure is None else np.zeros_like(data.y)
     chart = LogDisplacement(
-        data.y, offset, data.design, certificate.gamma, sample.design.scale,
+        data.y, offset, data.design, gamma, sample.design.scale,
         check_exact=not precision, exposure=data.exposure,
         precision_weights=data.weight_values if precision else None,
     )
@@ -1851,6 +2119,18 @@ def _displaced_linear(
                     data.y, offset, data.design, anchor, sample.design.scale, exposure=data.exposure,
                 )
                 working = displacement_sample(sample, chart)
+    return working, chart
+
+
+def _displaced_linear(
+    handoff: Handoff, sample: OrderSample, certificate: LinearCertificate,
+    *, precision: bool = False,
+) -> _Bound | None:
+    """Solve for the displacement, and certify the result on the original log equation."""
+    changed = _linear_displacement(sample, certificate.gamma, precision=precision)
+    if changed is None:
+        return None
+    working, chart = changed
     solved = linear_solve_of(working, chart)
     from powermean.inference.vcov import CovarianceWarning as PrimitiveCovarianceWarning
 
@@ -1955,6 +2235,20 @@ def _ordinary_refusal(
 
 
 def bind(handoff: Handoff) -> RetainedFit:
+    """Bind an independently supplied graph by replaying its own equation."""
+    return _bind(handoff, from_dispatch=False)
+
+
+def bind_dispatched(
+    handoff: Handoff, *, variance_failure: FitStatus | None = None
+) -> RetainedFit:
+    """Bind the dispatched fit or hold its sample after a variance failure."""
+    return _bind(handoff, from_dispatch=True, variance_failure=variance_failure)
+
+
+def _bind(
+    handoff: Handoff, *, from_dispatch: bool, variance_failure: FitStatus | None = None
+) -> RetainedFit:
     """The retained state of a result, after the checks of the module docstring.
 
     Parameters
@@ -1988,11 +2282,30 @@ def bind(handoff: Handoff) -> RetainedFit:
     refusal, sample_failure, exhausted = _ordinary_refusal(handoff, sample)
     offset_resolved = False
     if refusal is not None:
-        if power is not None:
+        if power is not None or handoff.native_candidate is not None:
             raise _refuse("a refused sample cannot carry a candidate")
         bound = _Bound(
             None, None, None, None, refusal, None, Point(None, None, None, None)
         )
+    elif variance_failure is not None:
+        pilot = handoff.native_candidate
+        if (
+            variance_failure not in VARIANCE_FAILURES
+            or not isinstance(pilot, NewtonCandidate)
+            or pilot.attempts[pilot.retained].reason != "native_stop"
+        ):
+            raise _refuse("a failed variance stage requires an accepted pilot")
+        bound = _Bound(
+            None,
+            None,
+            None,
+            None,
+            variance_failure,
+            None,
+            Point(None, None, None, None),
+        )
+    elif handoff.native_candidate is not None:
+        bound = _bind_native(handoff, sample, handoff.native_candidate, from_dispatch=from_dispatch)
     elif power is not None:
         bound = _bind_power(handoff, sample, power)
     else:
@@ -2004,6 +2317,15 @@ def bind(handoff: Handoff) -> RetainedFit:
         if chart is not None:
             bound = replace(bound, chart=chart)
     point = bound.point
+    # A compact ordinary fit keeps the requested V. Retain row geometry only
+    # for a compensated nonlinear target whose contrasts/predictions require it.
+    evaluation = bound.evaluation
+    precise = isinstance(bound.candidate, NewtonCandidate) and bound.candidate.state.represented_point is not None
+    residual = None
+    if not handoff.keep_influence and not precise:
+        if isinstance(evaluation, LinearEvaluation) and (offset_resolved or bound.chart is not None):
+            residual = evaluation.residual
+        evaluation = None
     return RetainedFit(
         estimator=handoff.estimator,
         inference=handoff.inference,
@@ -2033,4 +2355,7 @@ def bind(handoff: Handoff) -> RetainedFit:
         sample_failure=sample_failure,
         exhausted=exhausted,
         sample_analysis=handoff.sample_analysis,
+        certification=handoff.certification, convergence=bound.convergence, replay_evaluation=evaluation,
+        original_residual=residual,
+        inference_failure=bound.inference_failure, unusable_coefficients=bound.unusable_coefficients,
     )

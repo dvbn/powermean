@@ -87,6 +87,9 @@ from powermean.inference.hc import LinearSolve
 from powermean.inference.ssc import AppliedConvention, ReferenceDistribution
 from powermean.model.log_affine import LogDisplacement
 from powermean.model.variance import FloatArray
+from powermean.solve.convergence import Certification, ConvergenceCheck
+from powermean.solve.linear_evaluation import LinearEvaluation
+from powermean.systems.joint import JointEvaluation, JointReplay
 from powermean.solve.certificate import Certificate, Level
 from powermean.solve.iols.candidate import IolsCandidate
 from powermean.solve.iols.normalization import IolsScaleFailure
@@ -305,7 +308,15 @@ class CovarianceRecord:
 
 
 FitStatus = (
-    Status | Literal["not_identified", "separation_unresolved", "recession_unresolved"]
+    Status
+    | Literal[
+        "not_identified",
+        "separation_unresolved",
+        "recession_unresolved",
+        "variance_unidentified",
+        "variance_scale_boundary",
+        "variance_not_converged",
+    ]
 )
 
 
@@ -373,6 +384,41 @@ class RetainedFit:
     # R61, R80: the pre-solve analysis that ran on the route without fixed effects
     # ("light", "light_flagged" or "exact"); ``None`` on the linear route.
     sample_analysis: str | None = None
+
+    certification: Certification = "full"
+    convergence: ConvergenceCheck | None = None
+    replay_evaluation: JointReplay | LinearEvaluation | None = None
+    inference_failure: str | None = None
+    unusable_coefficients: tuple[str, ...] = ()
+    original_residual: FloatArray | None = None
+
+    @property
+    def admitted(self) -> bool:
+        """Whether the point passed the admission policy actually requested."""
+        return self.certified or (
+            self.status == "converged" and self.convergence is not None and self.convergence.accepted
+        )
+
+    @property
+    def evaluation(self) -> JointEvaluation | JointReplay | LinearEvaluation | None:
+        """The independently evaluated original rows at the retained endpoint."""
+        return self.replay_evaluation if self.certificate is None else self.certificate.evaluation
+
+    @property
+    def observed_influence(self) -> Influence | None:
+        """The uncorrected estimator influence, independently of the requested bread."""
+        if (
+            self.influence is None or self.replay_evaluation is None
+            or self.inference.bread != "expected" or self.estimator.route == "linear"
+        ):
+            return self.influence
+        from powermean.inference.contributions import joint_influence
+        from powermean.results.covariance import frequency_of
+        from powermean.results.handoff import system_of
+
+        assert isinstance(self.replay_evaluation, JointReplay)
+        system = system_of(self.estimator, self.sample, precise=self.represented_point)
+        return joint_influence(self.replay_evaluation, frequency=frequency_of(self.sample), system=system)
 
     @property
     def level(self) -> Level | None:

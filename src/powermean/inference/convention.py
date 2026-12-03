@@ -203,8 +203,8 @@ def _source_average(values: FloatArray) -> FloatArray:
     return _finite_result(scaled, "source-average influence")
 
 
-def _scaled(
-    estimate: CovarianceEstimate, factor: float, influence: Influence, kind: Kind
+def _scale_ordinary_estimate(
+    estimate: CovarianceEstimate, factor: float, count: int, kind: Kind
 ) -> Covariance:
     """The primitive's estimate times the factor of the convention, once."""
     clusters = estimate.components[0].n_clusters if kind == "cluster" else None
@@ -216,14 +216,14 @@ def _scaled(
             found = ExactCovariance.from_rounded(estimate.covariance)
     exact = None
     if found is not None:
-        n = influence.count if clusters is None else clusters
+        n = count if clusters is None else clusters
         exact = found.scaled(n, n - 1)
         covariance = exact.working()
     return Covariance(
         covariance=_immutable(covariance),
         kind=kind,
         factor=factor,
-        count=influence.count,
+        count=count,
         clusters=clusters,
         estimate=estimate,
     ).with_exact(exact)
@@ -276,7 +276,7 @@ def robust_covariance(influence: Influence, *, order: OrderScale | None = None) 
     estimate = ordinary_hc_covariance(
         values, frequencies=weights, order=order, score_map=score_map,
     )
-    return _scaled(estimate, factor, influence, "robust")
+    return _scale_ordinary_estimate(estimate, factor, influence.count, "robust")
 
 
 def _active_codes(cluster: ClusterCodes, units: SamplingUnits) -> IntegerArray:
@@ -336,7 +336,9 @@ def one_way_covariance(
         values, {cluster.name: codes}, order=order, score_map=score_map,
     )
     groups = estimate.components[0].n_clusters
-    return _scaled(estimate, groups / (groups - 1), influence, "cluster")
+    return _scale_ordinary_estimate(
+        estimate, groups / (groups - 1), influence.count, "cluster"
+    )
 
 
 @dataclass(frozen=True, eq=False)

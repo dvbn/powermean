@@ -14,6 +14,10 @@ from types import MappingProxyType
 from powermean.data.accounting import MissingAccount
 from powermean.data.raw import RawInputs, _OwnedMapping
 from powermean.results.owned import _owned_attempt, _owned_coefficients
+from powermean.solve.cancelled_certificate import (
+    CancelledEndpoint,
+    CertifiedCancelledPoint,
+)
 from powermean.solve.cancelled_records import (
     CancelledCertificate,
     RootInitializerRecord,
@@ -76,15 +80,18 @@ def detached_initializer(value: RootInitializerRecord) -> RootInitializerRecord:
     )
 
 
+def _endpoint(value: CancelledEndpoint) -> CancelledEndpoint:
+    if isinstance(value, CertifiedCancelledPoint):
+        return replace(value, certificate=detached_certificate(value.certificate))
+    return value
+
+
 def detached_stages(values: tuple[RootStageRecord, ...]) -> tuple[RootStageRecord, ...]:
     """Detach certificates while sharing immutable point storage and equation state."""
     return tuple(
         replace(
             value,
-            certified=replace(
-                value.certified,
-                certificate=detached_certificate(value.certified.certificate),
-            ),
+            certified=_endpoint(value.certified),
         )
         for value in values
     )
@@ -120,10 +127,7 @@ def detached_tau1(value: Tau1SolveResult) -> Tau1SolveResult:
         copied = copy.deepcopy(candidate, memo)
     return replace(
         value,
-        certified=replace(
-            value.certified,
-            certificate=detached_certificate(value.certified.certificate),
-        ),
+        certified=_endpoint(value.certified),
         history=tuple(detached_certificate(item) for item in value.history),
         candidate=copied,
     )

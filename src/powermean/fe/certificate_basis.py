@@ -83,7 +83,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from operator import index
 from types import CodeType, FunctionType, ModuleType
 from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, cast, overload
 from weakref import ReferenceType, ref
@@ -376,7 +375,7 @@ def _first_rows(grouping: Grouping) -> IndexArray:
 
 def _row_columns(row: IndexArray, columns: tuple[IndexArray, ...]) -> list[int]:
     """The columns of one code row: each block's column of its level, if any."""
-    found = [index(column[code]) for column, code in zip(columns, row, strict=True)]
+    found = [int(column[code]) for column, code in zip(columns, row, strict=True)]
     return [c for c in found if c >= 0]
 
 
@@ -4385,7 +4384,7 @@ def _frozen(array: object) -> bool:
     return type(base) is bytes
 
 
-def _layout(array: IndexArray) -> _Layout:
+def _layout(array: NDArray[np.generic]) -> _Layout:
     """The metadata of ``array`` that its data does not fix, data address included."""
     address: int = array.__array_interface__["data"][0]
     return array.dtype, array.shape, array.strides, address

@@ -21,6 +21,7 @@ from powermean.formula.frame import Design
 from powermean.model.order import IndexArray
 from powermean.model.variance import FloatArray, PowerVariance
 from powermean.results.prediction import boundary_delta, slope_index
+from powermean.solve.group_mean_start import prepared_group_mean_state
 from powermean.solve.m1_options import AbsorbedOptions
 
 
@@ -115,9 +116,10 @@ class TwoWayPrediction:
         grouping = encode_blocks((r, c))
         variance = PowerVariance(1.0)
         controls = AbsorbedOptions(absorbed="profiled")
-        shift = float(self.index[active][0])
+        offset = self.index[active]
+        shift = float(offset[0])
         with np.errstate(over="raise", invalid="raise"):
-            offset = self.index[active] - shift
+            offset -= shift
         problem = prepare_profile(
             grouping,
             self.y[active],
@@ -127,6 +129,7 @@ class TwoWayPrediction:
         )
         solved = profile(
             problem,
+            state=prepared_group_mean_state(problem),
             tolerance=controls.profile_tol,
             max_sweeps=controls.profile_max_sweeps,
         )

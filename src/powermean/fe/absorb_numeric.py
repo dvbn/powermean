@@ -53,10 +53,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import cache
+from typing import NamedTuple
 
 import numpy as np
 from numpy.typing import ArrayLike
 
+from powermean.data.sample_fe_source import _owns_initial_native_grouping
 from powermean.fe import reductions as _reductions
 from powermean.fe.groups import Block as _Block
 from powermean.fe.groups import Grouping as _Grouping
@@ -332,10 +335,7 @@ def group_means(
     block: int,
     prepared: PreparedWeights,
     *,
-    _inputs: (
-        Callable[[FloatArray], Callable[[IndexArray, int, int], FloatArray] | None]
-        | None
-    ) = None,
+    _inputs: InputReductions | None = None,
 ) -> FloatArray:
     """``M_b(z)``: the weighted means of every column of ``z`` by level of block ``b``.
 
@@ -439,10 +439,7 @@ def walk(
     order: Sequence[int],
     attempted: Attempted | None = None,
     *,
-    _inputs: (
-        Callable[[FloatArray], Callable[[IndexArray, int, int], FloatArray] | None]
-        | None
-    ) = None,
+    _inputs: InputReductions | None = None,
 ) -> tuple[FloatArray, Coefficients, int]:
     """Apply ``Q_b`` along ``order``, accumulating the subtracted means by block.
 
@@ -454,6 +451,23 @@ def walk(
     visit as it begins, so that a refused visit is reported as attempted.
     """
     grouping = prepared.grouping
+    if (
+        type(_inputs) is _PresolveRows
+        and _inputs.prepared is prepared
+        and (attempted is None or type(attempted) is Attempted)
+        and type(order) is tuple
+        and all(type(i) is int for i in order)
+        and _row_source()
+    ):
+        try:
+            found = _inputs.walk(z, order)
+        except MemoryError:
+            found = None  # Its result and work are still private.
+        if found is not None:
+            rows, coefficients = found
+            if attempted is not None:
+                attempted.count += len(order)
+            return rows, coefficients, len(order)
     rows = z
     delta = list(zero_coefficients(grouping, z.shape[1]))
     for block in order:
@@ -470,10 +484,26 @@ def walk(
     return rows, tuple(delta), len(order)
 
 
-def lift(coefficients: Coefficients, grouping: Grouping) -> FloatArray:
+def lift(
+    coefficients: Coefficients,
+    grouping: Grouping,
+    *,
+    _inputs: InputReductions | None = None,
+) -> FloatArray:
     """``sum_b a_b[c_b, :]`` by indexed gathers added in block order, range-checked."""
     if _all_positive_zeros(coefficients, grouping):
         return np.zeros((grouping.n_rows, coefficients[0].shape[1]), dtype=np.float64)
+    if (
+        type(_inputs) is _PresolveRows
+        and _inputs.prepared.grouping is grouping
+        and _row_source()
+    ):
+        try:
+            native = _inputs.lift(coefficients)
+        except MemoryError:
+            native = None
+        if native is not None:
+            return native
     blocks = grouping.blocks
     found = coefficients[0][blocks[0].codes]
     checked_finite = False
@@ -498,7 +528,11 @@ def lift(coefficients: Coefficients, grouping: Grouping) -> FloatArray:
 
 
 def candidate(
-    values: FloatArray, coefficients: Coefficients, grouping: Grouping
+    values: FloatArray,
+    coefficients: Coefficients,
+    grouping: Grouping,
+    *,
+    _inputs: InputReductions | None = None,
 ) -> FloatArray:
     """The authoritative residual ``Y - lift(a)``, range-checked."""
     if (
@@ -511,17 +545,37 @@ def candidate(
         and np.isfinite(values).all()
     ):
         return values.copy()
-    return checked_difference(values, lift(coefficients, grouping), "candidate")
+    component = (
+        lift(coefficients, grouping, _inputs=_inputs)
+        if type(_inputs) is _PresolveRows and lift is _ROW_LIFT
+        else lift(coefficients, grouping)
+    )
+    return checked_difference(values, component, "candidate")
 
 
 def weighted_inner(
-    prepared: PreparedWeights, a: FloatArray, b: FloatArray
+    prepared: PreparedWeights,
+    a: FloatArray,
+    b: FloatArray,
+    *,
+    _inputs: InputReductions | None = None,
 ) -> FloatArray:
     """``<a, b>_w`` per column: the row-order sum of ``(a_ij b_ij) w_i``, checked.
 
     Both products are range-checked; the sum runs through the same reduction as the
     means, every row in one level.
     """
+    if (
+        type(_inputs) is _PresolveRows
+        and _inputs.prepared is prepared
+        and _row_source()
+    ):
+        try:
+            native = _inputs.inner(a, b)
+        except MemoryError:
+            native = None
+        if native is not None:
+            return native
     products = checked_product(a, b, "inner product term")
     weighted = checked_product(products, prepared.weights[:, None], "weighted term")
     codes: IndexArray | None = getattr(prepared, "_zero_codes", None)
@@ -613,10 +667,7 @@ def fresh_check(
     prepared: PreparedWeights,
     attempted: Attempted | None = None,
     *,
-    _inputs: (
-        Callable[[FloatArray], Callable[[IndexArray, int, int], FloatArray] | None]
-        | None
-    ) = None,
+    _inputs: InputReductions | None = None,
 ) -> FreshCheck:
     """All ``M_b(z)`` from the same ``z``, current weights and totals (contract C).
 
@@ -759,7 +810,7 @@ def _input_original() -> bool:
 
 
 def _input_reductions(
-    prepared: PreparedWeights,
+    prepared: PreparedWeights, *, presolve_rows: bool = False,
 ) -> InputReductions | None:
     """One absorption's code-only reducer store, no values or numerical verdicts.
 
@@ -771,9 +822,15 @@ def _input_reductions(
         if type(prepared) is not _INPUT_CLASSES[0] or not _input_original():
             return None
         grouping, weights = prepared.grouping, prepared.weights
+        derived = type(grouping) is not Grouping
+        if derived and not (
+            presolve_rows
+            and _owns_initial_native_grouping(grouping)
+            and prepared.n_blocks == 3
+        ):
+            return None
         if (
-            type(grouping) is not Grouping
-            or type(grouping.blocks) is not tuple
+            type(grouping.blocks) is not tuple
             or any(type(b) is not Block for b in grouping.blocks)
             or type(weights) is not np.ndarray
             or weights.dtype != np.float64
@@ -831,7 +888,133 @@ def _input_reductions(
             except MemoryError:
                 return None
 
+        if presolve_rows:
+            lowered = _presolve_row_inputs(prepared, channel)
+            # Without the row kernels a derived grouping keeps its original route.
+            return None if derived and lowered is channel else lowered
         return channel
     except MemoryError:
         # Optional lifetime setup only. No weighted product or reduction ran.
         return None
+
+
+# The compiled loops are local to the presolve absorption that owns the buffers.
+# A declined operation goes through the complete original check from unchanged inputs.
+_ROW_LIFT = lift
+_ROW_CALLS = (
+    checked_sum, checked_difference, np.add, np.subtract, np.divide,
+    np.bincount, np.errstate, np.ascontiguousarray,
+)
+
+
+def _row_source() -> bool:
+    return _input_original() and all(
+        current is original
+        for current, original in zip(
+            (
+                checked_sum, checked_difference, np.add, np.subtract, np.divide,
+                np.bincount, np.errstate, np.ascontiguousarray,
+            ),
+            _ROW_CALLS,
+            strict=True,
+        )
+    )
+
+
+def _dense_operand(array: FloatArray) -> bool:
+    return (
+        type(array) is np.ndarray and array.dtype == np.float64
+        and array.dtype.metadata is None and array.ndim == 2
+    )
+
+
+class _RowKernels(NamedTuple):
+    walk: Callable[
+        [
+            FloatArray, FloatArray, tuple[IndexArray, ...],
+            tuple[FloatArray, ...], tuple[int, ...],
+        ],
+        tuple[FloatArray, Coefficients] | None,
+    ]
+    lift: Callable[[Coefficients, tuple[IndexArray, ...], int, int], FloatArray | None]
+    inner: Callable[[FloatArray, FloatArray, FloatArray], FloatArray | None]
+
+
+@cache
+def _native_rows() -> _RowKernels | None:
+    try:
+        from powermean._native.iols._kernel_cpp import (  # type: ignore[import-not-found]  # noqa: PLC0415
+            _absorb_inner,
+            _absorb_lift,
+            _absorb_walk,
+        )
+    except ImportError:
+        return None
+    return _RowKernels(_absorb_walk, _absorb_lift, _absorb_inner)
+
+
+class _PresolveRows:
+    """The existing reducer and optional row operations for one presolve call."""
+
+    def __init__(
+        self,
+        prepared: PreparedWeights,
+        reductions: InputReductions,
+        kernels: _RowKernels,
+    ) -> None:
+        self.prepared = prepared
+        self.reductions = reductions
+        self.kernels = kernels
+        self.codes = tuple(block.codes for block in prepared.grouping.blocks)
+
+    def __call__(
+        self, values: FloatArray
+    ) -> Callable[[IndexArray, int, int], FloatArray] | None:
+        return self.reductions(values)
+
+    def walk(
+        self, z: FloatArray, order: tuple[int, ...]
+    ) -> tuple[FloatArray, Coefficients] | None:
+        if not _dense_operand(z):
+            return None
+        return self.kernels.walk(
+            np.ascontiguousarray(z),
+            self.prepared.weights,
+            self.codes,
+            self.prepared.totals,
+            order,
+        )
+
+    def lift(self, coefficients: Coefficients) -> FloatArray | None:
+        if type(coefficients) is not tuple or len(coefficients) != 3 or not all(
+            _dense_operand(a) for a in coefficients
+        ):
+            return None
+        return self.kernels.lift(
+            tuple(np.ascontiguousarray(a) for a in coefficients),
+            self.codes,
+            self.prepared.n_rows,
+            coefficients[0].shape[1],
+        )
+
+    def inner(self, a: FloatArray, b: FloatArray) -> FloatArray | None:
+        if not (_dense_operand(a) and _dense_operand(b)):
+            return None
+        return self.kernels.inner(
+            np.ascontiguousarray(a), np.ascontiguousarray(b), self.prepared.weights,
+        )
+
+
+def _presolve_row_inputs(
+    prepared: PreparedWeights, inputs: InputReductions
+) -> InputReductions:
+    """Offer the implemented three-block kernel shape to presolve callers."""
+    if prepared.n_blocks != 3:
+        return inputs
+    try:
+        kernels = _native_rows()
+        if kernels is not None:
+            return _PresolveRows(prepared, inputs, kernels)
+    except MemoryError:
+        pass  # Optional setup before any numerical work.
+    return inputs

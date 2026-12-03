@@ -174,7 +174,7 @@ def _saturated(
 
 def _recomputed(retained: RetainedFit, found: covariance.Request) -> CovarianceRecord:
     """A robust or cluster covariance formed again from the retained influence."""
-    influence = retained.influence
+    influence = retained.observed_influence
     if influence is None:
         raise SpecificationError(
             "specification.influence_discarded", {"request": OTHER}

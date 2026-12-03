@@ -16,7 +16,7 @@ numeric columns and skip their grouping, treatment and weight inputs.
 | `pm.summary_statistics(data, vars=None, **options)` | One row per variable with the usable and missing counts, mean, standard deviation and quantiles. For nonnegative variables it also reports the zero share and the mean among positive values. |
 | `pm.balance_table(data, treatment, vars=None, **options)` | Covariate means by arm, differences from the control, standard errors, p-values and standardized differences. The numeric frame also holds arm counts and standard deviations. |
 | `pm.balance_regression(data, treatment, vars=None, **options)` | Regresses treatment status on the listed covariates. It reports coefficients with standard errors, the joint test, its p-value and the fitted sample. Each noncontrol arm has its own comparison with the control. With `continuous=True`, it instead regresses the dose itself on the covariates. |
-| `pm.outcome_table(data, outcomes, treatment, **options)` | One row per nonnegative outcome and mean order. Reports zero shares, means and positive-outcome means by arm and unadjusted proportional differences from the control with intervals. The numeric frame is indexed by outcome and order. |
+| `pm.outcome_table(data, outcomes, treatment, **options)` | One row per nonnegative outcome and mean order. Each panel shows means of the transformed outcome by arm and a proportional difference with its interval on that panel's support. Arm counts and zero shares appear in the headings. The numeric frame is indexed by outcome and order. |
 
 Use the original promotion data with the price-adjusted fit to describe its
 retained rows.
@@ -137,9 +137,14 @@ two complete regressor settings or `fit.nlcom()` for a coefficient expression.
 | `table.to_html()` | An HTML table. In a notebook, displaying the object uses its HTML representation. |
 | `table.to_latex(booktabs=True, floating=True, label=None)` | A LaTeX table. Set `floating=False` for a standalone tabular and `booktabs=False` to use ordinary rules. |
 
-The formatted exports use the same displayed cells. Use the numeric frame
-for calculations and save model coefficients and covariance from the fitted
-result for further inference. [Worked exports](../examples/reuse-a-fit.md#export-tables)
+Formatted Powermean tables and result frames include a short citation note,
+“Benatia et al. (2026).” Regression summaries and `etable` add the method
+citation for G-PPML, Jochmans, or a Weidner–Zylkin adjustment when applicable.
+The note appears below the data in the console and in HTML, LaTeX and Markdown
+exports. Numeric frames retain the
+note in `attrs["table_note"]`; CSV exports contain the data cells. Use
+the numeric frame for calculations and save model coefficients and covariance
+from the fitted result for further inference. [Worked exports](../examples/reuse-a-fit.md#export-tables)
 
 <!-- guide-navigation:start -->
 [Previous: Results and prediction](results.md) · [Guide index](../README.md) · [Next: Estimate fixed effects](../methods/fixed-effects.md)

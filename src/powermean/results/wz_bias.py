@@ -15,11 +15,12 @@ class WZBiasPoint:
     uncorrected: FloatStorage
     bias: FloatStorage
     corrected: FloatStorage
+    evaluation_point: str
 
 
 @dataclass(frozen=True, slots=True)
 class WZBias:
-    """Discriminated WZ result evaluated once at the certified original root."""
+    """Discriminated WZ result evaluated once at the admitted original root."""
 
     sampling_name: str | None
     point: WZBiasPoint | None
@@ -41,9 +42,7 @@ class WZBias:
             "method": self.method,
             "sampling_name": self.sampling_name,
             "status": "applied" if self.point is not None else "withheld_uncertified",
-            "evaluation_point": "certified_uncorrected_root"
-            if self.point is not None
-            else None,
+            "evaluation_point": None if self.point is None else self.point.evaluation_point,
             "covariance_point": "uncorrected_root" if self.point is not None else None,
             "covariance": "original_requested_first_order",
             "nuisance_correction": "not_supplied",

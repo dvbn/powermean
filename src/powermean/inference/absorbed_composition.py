@@ -14,6 +14,7 @@ from powermean.inference.absorbed_constant import (
     _expected_slope_map_and_constant,
     _expected_within_rows,
 )
+from powermean.inference.absorbed_convergence_input import RequestedInput
 from powermean.inference.absorbed_d4_scale import D4Input, adjusted_scale
 from powermean.inference.absorbed_hc_scale import hc_scale
 from powermean.inference.absorbed_preflight import (
@@ -114,8 +115,6 @@ def generalized_scale(
     request = scale_input.request
     geometry = scale_input.geometry
     point = geometry.point
-    rows = geometry.rows
-    order = scale_input.order
     influence = influence_rows(scale_input)
     pre = (
         preflight
@@ -123,18 +122,41 @@ def generalized_scale(
         else preflight_absorbed_scale(point.sample, request)
     )
     assert pre is not None
-    active = pre.units.identifiers
-    applied = pre.applied
-    preset_label = (
-        applied.convention.preset if applied.convention.preset is not None else "custom"
-    )
     if request.kind == "hc":
         return hc_scale(scale_input, pre, influence)
     bread_rows, exp_curv, exp_hess, constant = _bread_rows(
         scale_input,
         influence,
-        legacy_constant=pre.psd == "cgm" and applied.sequence == "legacy",
+        legacy_constant=pre.psd == "cgm" and pre.applied.sequence == "legacy",
     )
+    covariance, reported, details = compose_rows(
+        scale_input,
+        pre,
+        bread_rows,
+        exp_curv=exp_curv,
+        exp_hess=exp_hess,
+        constant=constant,
+    )
+    evidence = FEScaleEvidence(
+        scale_input.binding, request, influence, covariance, reported, details=details
+    )
+    return FEScaleResult(scale_input, evidence)
+
+
+def compose_rows(
+    scale_input: FEScaleInput | RequestedInput,
+    pre: AbsorbedPreflight,
+    bread_rows: FloatArray,
+    *,
+    exp_curv: FloatArray | None,
+    exp_hess: CompactMatrix | SparseMatrix | None,
+    constant: ConstantRow | None,
+) -> tuple[Covariance, ReportedScale, FEScaleDetails]:
+    """Apply the original covariance conventions to rows of the requested bread."""
+    request, order = scale_input.request, scale_input.order
+    point, rows = scale_input.geometry.point, scale_input.geometry.rows
+    active, applied = pre.units.identifiers, pre.applied
+    preset_label = applied.convention.preset or "custom"
     active_rows = bread_rows[active]
     active_weights = rows.weights[active]
     multiway: MultiwayCovariance | None = None
@@ -207,12 +229,4 @@ def generalized_scale(
         covariance_error=cov_err,
     )
     reported = ReportedScale(gamma=point.theta, standard_errors=errors, order=order)
-    evidence = FEScaleEvidence(
-        scale_input.binding,
-        scale_input.request,
-        influence,
-        cov_rec,
-        reported,
-        details=details,
-    )
-    return FEScaleResult(scale_input, evidence)
+    return cov_rec, reported, details

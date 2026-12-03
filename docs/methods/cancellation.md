@@ -94,7 +94,7 @@ A cancelled block with fewer than 30 groups and more than 100 rows per group
 on average issues a `CoverageWarning` that names the block and suggests
 an alternative; the fit is computed as requested, and it can be slow.
 
-Without `vcov`, a cancelled fit clusters on the cancelled groups, because
+Without a covariance or cell correction request, a cancelled fit clusters on the cancelled groups, because
 that is the form Proposition 7 establishes. `vcov="robust"` is the
 observation-level covariance, defined as in a joint fit: at `tau=1` it equals
 the joint fit's robust covariance. With short groups it understates the
@@ -119,11 +119,11 @@ see the sample and cluster count used for your fit.
 
 ## Use the cancelled result
 
-To predict sales for a year in the panel, Powermean combines the price
-slope, the estimated year effect and the firm scale recovered from that
-firm's sales. `cancelled_gamma.predict()` gives fitted sales for every
-retained row. `cancelled_gamma.fixef()["firm"]` gives one recovered log
-effect per firm. With only four years per firm, these levels can be noisy.
+`cancelled_gamma.predict()` gives fitted sales for every retained row
+using the fitted Gamma variance to calibrate the combined firm-and-year
+index at the reported price slope. `cancelled_gamma.fixef()["firm"]`
+reports the separate arithmetic cancelled effect for each firm. With
+only four years per firm, these levels can be noisy.
 [Predict sales at a higher price](../reference/results.md#predict-from-a-cancelled-gamma-fit) ·
 [How the firm scale is recovered](../reference/results.md#recovered-cancelled-effects)
 

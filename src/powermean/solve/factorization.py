@@ -188,7 +188,27 @@ class Factor:
         return solution
 
 
-def factorize(matrix: FloatArray, rcond_min: float) -> Factor:
+@dataclass(frozen=True, eq=False)
+class UnqualifiedFactor(Factor):
+    """A forward-action LU whose requested-inference condition test is pending."""
+
+    one_norm: float
+
+
+def qualify(factor: UnqualifiedFactor, rcond_min: float) -> Factor:
+    """Run the unchanged requested-inference condition test on an existing LU."""
+    rcond, info = lapack.dgecon(factor.lu[0], factor.one_norm, norm="1")
+    if info != 0 or not np.isfinite(rcond):
+        raise SingularJacobianError("condition estimate failed")
+    found = Factor(factor.lu, factor.ds, float(rcond))
+    if rcond <= rcond_min:
+        raise SingularJacobianError(
+            f"rcond {rcond:.3e} <= rcond_min", rcond, found
+        )
+    return found
+
+
+def factorize(matrix: FloatArray, rcond_min: float, *, _estimate: bool = True) -> Factor:
     """Equilibrated dense LU with a LAPACK 1-norm reciprocal condition estimate (S4).
 
     Equilibration ``Cs = C / (s s')``, ``s_k = sqrt(max(rowmax_k, colmax_k))`` of
@@ -258,6 +278,8 @@ def factorize(matrix: FloatArray, rcond_min: float) -> Factor:
             raise SingularJacobianError(str(exc)) from exc
     if np.any(np.diag(lu[0]) == 0):
         raise SingularJacobianError("zero pivot", 0.0)
+    if not _estimate:
+        return UnqualifiedFactor(lu, scale, float("nan"), float(anorm))
     rcond, info = lapack.dgecon(lu[0], anorm, norm="1")
     if info != 0 or not np.isfinite(rcond):
         raise SingularJacobianError("condition estimate failed")

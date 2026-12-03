@@ -83,6 +83,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from powermean.fe import profile_arithmetic
 from powermean.fe.absorb_numeric import checked_difference
 from powermean.fe.groups import Block
 from powermean.fe.profile_arithmetic import (
@@ -94,6 +95,7 @@ from powermean.fe.profile_arithmetic import (
     _detached_float,
     _immutable_backing,
     _representable,
+    _same_q,
     active_scores,
     level_log_sums,
     reconstruct_index,
@@ -109,6 +111,8 @@ NO_PROGRESS = (
     "a degenerate bracket's sole point fails the equation: no interior progress"
 )
 STAGNATION = "no representable interior proposal or midpoint: stagnation"
+_CURRENT_SCORE_READER = active_scores
+_CURRENT_ROWS_CACHE = _cached_rows
 
 
 # ------------------------------------------------------------ coefficients, v
@@ -319,7 +323,28 @@ def level_equations(
     return sums, required_quotient(sums, problem.prepared.totals[block])
 
 
-def level_curvatures(problem: ProfileProblem, q: FloatArray, block: int) -> FloatArray:
+def _recent_curvature(problem: ProfileProblem, q: FloatArray) -> FloatArray | None:
+    """Offer only the immutable vector from the actual current score evaluation."""
+    if (
+        type(problem) is ProfileProblem
+        and active_scores is _CURRENT_SCORE_READER
+        and _cached_rows is profile_arithmetic._cached_rows is _CURRENT_ROWS_CACHE
+        and profile_arithmetic.evaluate_rows is profile_arithmetic._EVALUATE_ROWS
+        and problem._all_active
+        and type(q) is np.ndarray
+        and q.dtype == np.float64
+        and q.shape == (problem.n_rows,)
+    ):
+        slot = problem._last_eval[0]
+        if slot is not None and slot[1] is not None and _same_q(slot[0], q):
+            return slot[1].observed_curvature
+    return None
+
+
+def level_curvatures(
+    problem: ProfileProblem, q: FloatArray, block: int, *,
+    _observed: FloatArray | None = None,
+) -> FloatArray:
     """``C_g = sum a_i c_i`` with the OBSERVED curvature of the unchanged M0 kernel.
 
     ``c_i = m (1 + kappa Z) / (1 + kappa m)^2``, the exact negative derivative of the
@@ -337,16 +362,20 @@ def level_curvatures(problem: ProfileProblem, q: FloatArray, block: int) -> Floa
         and q.dtype == np.float64
         and q.shape == (problem.n_rows,)
     ):
-        rows = _cached_rows(problem, q)
+        curvature = (
+            _cached_rows(problem, q).observed_curvature if _observed is None else _observed
+        )
         weights = problem.prepared.weights
         codes = encoded.codes
     else:
         active = problem._active_mask if plain_problem else problem.active
-        rows = evaluate_rows(problem.z[active], q[active], variance=problem.variance)
+        curvature = evaluate_rows(
+            problem.z[active], q[active], variance=problem.variance
+        ).observed_curvature
         weights = problem.prepared.weights[active]
         codes = encoded.codes[active]
     products = _representable(
-        lambda: np.multiply(weights, rows.observed_curvature), "weighted curvature"
+        lambda: np.multiply(weights, curvature), "weighted curvature"
     )
     return group_sum(products, codes, encoded.n_levels)
 

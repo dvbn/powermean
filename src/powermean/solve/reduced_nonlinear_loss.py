@@ -10,6 +10,7 @@ the full-current action supplies the step.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Unpack, override
 
 import numpy as np
@@ -33,14 +34,15 @@ from powermean.solve.absorbed_loss import (
 )
 from powermean.solve.accepted_forcing import AcceptedForcing
 from powermean.solve.line_search import AbsoluteSum, line_search
-from powermean.solve.newton_convex import LinearLoss, Solver
+from powermean.solve.newton_convex import InnerLimitError, LinearLoss, Solver
 from powermean.solve.newton_trace import AcceptedState, NativeReason, Tally
 from powermean.solve.options import SolverOptions
 from powermean.solve.point_loss import PointLoss
-from powermean.solve.profiled_linear_loss import HessianCall, Sandwich
+from powermean.solve.profiled_linear_loss import HessianCall, LossCall, Sandwich
 from powermean.solve.profiled_loss import (
     REFUSED,
     Bundle,
+    MarginalOpeningWork,
     ProfileCall,
     ProfiledEvaluator,
     ProfileRole,
@@ -50,6 +52,7 @@ from powermean.solve.reduced_nonlinear import (
     ConditionalPoint,
     ConditionalSpace,
 )
+from powermean.systems.profiled import base_index
 
 if TYPE_CHECKING:
     from powermean.solve.newton_profiled import _Context
@@ -65,6 +68,41 @@ class ReducedLinearLoss(IndexLinearLoss):
         call["gradient_out"].fill(0.0)
         call["hessian_out"].fill(0.0)
         return super().gradient_hessian(**call)
+
+
+class _MarginalLinearLoss(ReducedLinearLoss):
+    """Admit the original cold loss again if a proposed opening cannot be evaluated."""
+
+    evaluation: ReducedEvaluator
+
+    @override
+    def loss(self, **call: Unpack[LossCall]) -> np.float64:
+        evaluation = self.evaluation
+        try:
+            value = super().loss(**call)
+        except (ArithmeticError, MemoryError, ValueError, InnerLimitError) as error:
+            work = evaluation.log.marginal_opening
+            if (
+                work is None
+                or work.refusal is not None
+                or work.stage not in ("conditional", "loss")
+            ):
+                raise
+            evaluation.log.marginal_opening = replace(
+                work, refusal=str(error) or type(error).__name__
+            )
+            if isinstance(error, InnerLimitError):
+                # The caller's spent inner allowance is a stop for this attempt.
+                raise
+            evaluation.opening = evaluation.warm = None
+        else:
+            work = evaluation.log.marginal_opening
+            if work is not None and work.stage == "loss" and work.refusal is None:
+                evaluation.log.marginal_opening = replace(work, stage="accepted")
+            return value
+        # Release the failed call's traceback and its row buffers before retry.
+        # The cold loss obtains a fresh admission. Shared row work is keyed by q.
+        return super().loss(**call)
 
 
 class ReducedEvaluator(ProfiledEvaluator):
@@ -89,6 +127,8 @@ class ReducedEvaluator(ProfiledEvaluator):
             positions=context.sample.positions,
         )
         self.space = space
+        self.marginal_block: int | None = None
+        self.group_seed: ProfileState | None = None
         self._arithmetic_mean = context.sample.omega == 1.0
         variance, tol = context.variance, context.options.tol
         # On a warm retry the slope may be stationary while the conditional
@@ -128,7 +168,28 @@ class ReducedEvaluator(ProfiledEvaluator):
         sandwich: Sandwich,
     ) -> ReducedLinearLoss:
         """Reuse the existing carried row arithmetic, not a second loss engine."""
+        if self.marginal_block is not None:
+            return _MarginalLinearLoss(carried, self, sandwich=sandwich)
         return ReducedLinearLoss(carried, self, sandwich=sandwich)
+
+    def _marginal_values(
+        self, coef: FloatArray, block: int, cold: FloatArray
+    ) -> FloatArray:
+        """Attempt one analytic block visit within the admitted opening loss."""
+        work = MarginalOpeningWork(block, "base")
+        try:
+            base = base_index(self.space.problem, coef)
+            work = replace(work, stage="block")
+            step = self.space.marginal_step(base, block)
+            work = replace(work, stage="coordinates")
+            values = self.space.marginal_coordinates(coef, block, step)
+        except (ArithmeticError, MemoryError, ValueError) as error:
+            self.log.marginal_opening = replace(
+                work, refusal=str(error) or type(error).__name__
+            )
+            return cold
+        self.log.marginal_opening = replace(work, stage="conditional")
+        return values
 
     @override
     def start(self, coef: FloatArray) -> FloatArray:
@@ -147,7 +208,17 @@ class ReducedEvaluator(ProfiledEvaluator):
             is not _OPENING_SPACE_COORDINATES
         ):
             return super().start(coef)
-        point = self._conditional(self.space.opening(coef), "initial")
+        values = (
+            self.space.opening(coef)
+            if self.group_seed is None
+            else self.space.coordinates(coef, self.group_seed)
+        )
+        if self.marginal_block is not None and self.log.marginal_opening is None:
+            values = self._marginal_values(coef, self.marginal_block, values)
+        point = self._conditional(values, "initial")
+        work = self.log.marginal_opening
+        if work is not None and work.stage == "conditional" and work.refusal is None:
+            self.log.marginal_opening = replace(work, stage="loss")
         self.opening = point
         self.warm = point.state
         return point.index

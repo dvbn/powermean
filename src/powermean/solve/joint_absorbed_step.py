@@ -15,7 +15,7 @@ from typing import cast
 
 import numpy as np
 
-from powermean.fe.absorb import AbsorptionState
+from powermean.fe.absorb import AbsorptionResult, AbsorptionState
 from powermean.fe.absorb_acceleration import Work
 from powermean.fe.absorb_numeric import (
     PreparedWeights,
@@ -77,6 +77,8 @@ class JointOffer:
     work: JointWork | None
     reason: str = ""
     state: AbsorptionState | None = None
+    projection: AbsorptionResult | None = None
+    gram: FloatArray | None = None
 
 
 def _total(prepared: PreparedWeights, values: FloatArray) -> FloatArray:
@@ -97,6 +99,7 @@ class _JacobiBound:
         tolerance: float,
         *,
         forcing: float | None = None,
+        score: FloatArray | None = None,
     ) -> None:
         self.design, self.basis, self.prepared = design, basis, prepared
         k = design.shape[1]
@@ -115,7 +118,7 @@ class _JacobiBound:
                 "the joint Jacobi scale is outside the normal range"
             )
         self.scale = np.sqrt(diagonal)
-        self.normal = moment(design, b, basis)
+        self.normal = moment(design, b, basis) if score is None else score
         self.right = checked_quotient(self.normal, self.scale)
         self.peak = float(np.max(np.abs(self.right)))
         self.ceiling = min(tolerance, 512 * _EPS) * self.peak
@@ -163,13 +166,19 @@ class _JointMetric:
         acceleration: bool,
         seed: AbsorptionState | None = None,
         coordinate_map: CoordinateMap | None = None,
+        projection: AbsorptionResult | None = None,
+        gram: FloatArray | None = None,
     ) -> None:
         controls = SlopeControls(
             rhs._tolerance(tolerance), rhs._budget(max_sweeps), rhs._flag(acceleration)
         )
         self.metric = weighted.WeightedJointMetric(native, design, prepared)
         self.step = self.metric.step
-        self.slopes, self.refusal = _slopes(self.step, design, prepared, controls, seed)
+        if projection is None:
+            self.slopes, self.refusal = _slopes(self.step, design, prepared, controls, seed)
+        else:
+            self.slopes, self.refusal = projection, ""
+        self.reused_projection = projection is not None
         k = design.shape[1]
         self.actions = weighted.GroupedJointAction(
             self.metric,
@@ -184,7 +193,7 @@ class _JointMetric:
         self.dual = self.actions.dual
         if k and self.slopes is not None and self.slopes.converged:
             self.metric.bind_slopes(
-                self.slopes.residual, self.slopes.state.coefficients
+                self.slopes.residual, self.slopes.state.coefficients, gram=gram
             )
 
     def initial_action(self, normal: FloatArray, b: FloatArray) -> FloatArray:
@@ -200,7 +209,7 @@ class _JointMetric:
             s = self.slopes
             original = (
                 Work()
-                if s is None
+                if s is None or self.reused_projection
                 else Work(s.sweeps, s.visits, s.operators, s.diagnostic_passes)
             )
             return JointWork(self.step.work(self.refusal), original, self.dual.work())
@@ -221,6 +230,9 @@ def solve(  # noqa: PLR0913 - original equation, controls and accepted warm seed
     forcing: float | None = None,
     seed: AbsorptionState | None = None,
     coordinate_map: CoordinateMap | None = None,
+    projection: AbsorptionResult | None = None,
+    gram: FloatArray | None = None,
+    score: FloatArray | None = None,
 ) -> JointOffer:
     """Offer the full Newton equation with fresh original residual checks.
 
@@ -237,7 +249,9 @@ def solve(  # noqa: PLR0913 - original equation, controls and accepted warm seed
     zero_curvature = bool((prepared.weights == 0).any())
     if zero_curvature and not positive_support(basis, prepared.weights > 0).full:
         return JointOffer(None, empty, "the current FE curvature lacks full support")
-    bound = _JacobiBound(design, basis, prepared, b, tolerance, forcing=forcing)
+    bound = _JacobiBound(
+        design, basis, prepared, b, tolerance, forcing=forcing, score=score
+    )
     if not bound.peak:
         return JointOffer(
             JointStep(
@@ -259,6 +273,8 @@ def solve(  # noqa: PLR0913 - original equation, controls and accepted warm seed
         acceleration=acceleration,
         seed=seed,
         coordinate_map=coordinate_map,
+        projection=projection,
+        gram=gram,
     )
     if point.slopes is not None and not point.slopes.converged:
         return JointOffer(None, point.work(), point.slopes.reason)
@@ -296,6 +312,8 @@ def solve(  # noqa: PLR0913 - original equation, controls and accepted warm seed
                     JointStep(immutable_array(solved), immutable_array(change)),
                     point.work(),
                     state=state,
+                    projection=point.slopes,
+                    gram=None if point.metric.small is None else point.metric.small.gram,
                 )
             assert fresh is not None
             residual = fresh

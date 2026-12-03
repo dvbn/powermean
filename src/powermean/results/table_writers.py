@@ -77,6 +77,12 @@ def _latex(cell: Cell) -> str:
 def to_strings(table: Table) -> pd.DataFrame:
     """The printed cells as a frame of strings, with the group of each row."""
     names = [cell.text for cell in table.columns]
+    if table.column_groups:
+        groups = [cell.text for cell, span in table.column_groups for _ in range(span)]
+        names = [
+            f"{heading} {name}" if heading else name
+            for heading, name in zip(groups, names, strict=True)
+        ]
     records: list[list[str]] = []
     group = ""
     for section in table.sections:
@@ -112,6 +118,15 @@ def to_text(table: Table) -> str:
         widths = [
             max(w, len(cell.text)) for w, cell in zip(widths, row.cells, strict=True)
         ]
+    grouped: list[tuple[Cell, int]] = []
+    start = 0
+    for heading, span in table.column_groups:
+        stop = start + span
+        width = sum(widths[start:stop]) + 2 * (span - 1)
+        extra = max(0, len(heading.text) - width)
+        widths[stop - 1] += extra
+        grouped.append((heading, width + extra))
+        start = stop
     total = sum(widths) + 2 * (len(widths) - 1)
     rule = "-" * max(total, len(table.title) + len(table.subtitle) + 4)
 
@@ -126,7 +141,14 @@ def to_text(table: Table) -> str:
     if table.title or table.subtitle:
         gap = len(rule) - len(table.title) - len(table.subtitle)
         lines.append((table.title + " " * gap + table.subtitle).rstrip())
-    lines += [rule, line(table.columns), rule]
+    lines.append(rule)
+    if grouped:
+        lines.append(
+            "  ".join(
+                _padded(heading.text, width, "c") for heading, width in grouped
+            ).rstrip()
+        )
+    lines += [line(table.columns), rule]
     for section in table.sections:
         for row in section:
             lines.append(row.cells[0].text if row.kind == "group" else line(row.cells))
@@ -148,7 +170,9 @@ def _markdown_row(row: Row, width: int) -> str:
 
 
 def to_markdown(table: Table) -> str:
-    """The Markdown of a table: a caption line, the pipe table and the notes."""
+    """Use HTML for column spans, which GitHub Markdown pipe tables cannot express."""
+    if table.column_groups:
+        return to_html(table)
     width = len(table.columns)
     lines: list[str] = []
     caption = _caption(table)
@@ -160,9 +184,10 @@ def to_markdown(table: Table) -> str:
     lines.append("| " + " | ".join(_MARKDOWN_ALIGN[a] for a in table.align) + " |")
     for section in table.sections:
         lines += [_markdown_row(row, width) for row in section]
-    if table.notes:
-        notes = " ".join(markdown_escape(note) for note in table.notes)
+    if table.notes[:-1]:
+        notes = " ".join(markdown_escape(note) for note in table.notes[:-1])
         lines += ["", f"*Notes:* {notes}"]
+    lines += ["", table.notes[-1]]
     return "\n".join(lines) + "\n"
 
 
@@ -203,15 +228,11 @@ def _latex_header(
 
 def _latex_footer(table: Table, *, floating: bool) -> list[str]:
     """The closing lines of the LaTeX output after the ``tabular`` body."""
-    lines = [r"\end{tabular}"]
-    if table.notes:
-        notes = " ".join(latex_escape(note) for note in table.notes)
-        lines += [
-            r"\par\smallskip",
-            r"\begin{minipage}{\linewidth}",
-            rf"\footnotesize\textit{{Notes:}} {notes}",
-            r"\end{minipage}",
-        ]
+    lines = [r"\end{tabular}", r"\par\smallskip", r"\begin{minipage}{\linewidth}"]
+    if table.notes[:-1]:
+        notes = " ".join(latex_escape(note) for note in table.notes[:-1])
+        lines.append(rf"\footnotesize\textit{{Notes:}} {notes}\par")
+    lines += [rf"\footnotesize {latex_escape(table.notes[-1])}", r"\end{minipage}"]
     if floating:
         lines.append(r"\end{table}")
     return lines
@@ -227,7 +248,14 @@ def to_latex(table: Table, *, booktabs: bool, floating: bool, label: str | None)
     )
     caption = latex_escape(_caption(table))
     lines = _latex_header(table, caption, floating=floating, label=label)
-    lines += [top, " & ".join(_latex(c) for c in table.columns) + r" \\", middle]
+    lines.append(top)
+    if table.column_groups:
+        groups = " & ".join(
+            rf"\multicolumn{{{span}}}{{c}}{{{_latex(cell)}}}"
+            for cell, span in table.column_groups
+        )
+        lines.append(groups + r" \\")
+    lines += [" & ".join(_latex(c) for c in table.columns) + r" \\", middle]
     for position, section in enumerate(table.sections):
         if position:
             lines.append(middle)
@@ -260,18 +288,30 @@ def to_html(table: Table) -> str:
     caption = _caption(table)
     if caption:
         lines.append(f"<caption>{html.escape(caption)}</caption>")
+    groups = ""
+    if table.column_groups:
+        lines.extend(
+            f'<colgroup span="{span}"></colgroup>' for _, span in table.column_groups
+        )
+        cells = "".join(
+            f'<th scope="colgroup" colspan="{span}">{html.escape(cell.text)}</th>'
+            for cell, span in table.column_groups
+        )
+        groups = f"<tr>{cells}</tr>"
     header = "".join(
         f'<th scope="col">{html.escape(cell.text)}</th>' for cell in table.columns
     )
-    lines.append(f"<thead><tr>{header}</tr></thead>")
+    lines.append(f"<thead>{groups}<tr>{header}</tr></thead>")
     for section in table.sections:
         lines.append("<tbody>")
         lines += [_html_row(row, width, table.align) for row in section]
         lines.append("</tbody>")
-    if table.notes:
-        notes = " ".join(html.escape(note) for note in table.notes)
-        lines.append(
-            f'<tfoot><tr><td colspan="{width}">Notes: {notes}</td></tr></tfoot>'
-        )
+    notes = " ".join(html.escape(note) for note in table.notes[:-1])
+    explanation = f"<div>Notes: {notes}</div>" if notes else ""
+    citation = html.escape(table.notes[-1])
+    lines.append(
+        f'<tfoot><tr><td colspan="{width}">{explanation}'
+        f"<small>{citation}</small></td></tr></tfoot>"
+    )
     lines.append("</table>")
     return "\n".join(lines) + "\n"

@@ -226,16 +226,14 @@ def retained_cancelled_inference(
     record: type[RetainedInference],
 ) -> RetainedInference:
     """Use the initial cache or the retained same-point state and W, without refit."""
-    inherited = (
-        None if envelope._initial is None else envelope._initial.applied.convention
-    )
+    inherited = envelope.initial_convention
     applied = request_convention(envelope.geometry, request, inherited=inherited)
     if not envelope.accepted:
         raise ValueError("inference is withheld for an uncertified cancelled fit")
     initial = envelope.initial_scale
     if (
         initial is not None
-        and _same_request(envelope.request, request)
+        and _same_request(initial.request, request)
         and _same_scale(initial, request, applied)
     ):
         return replace(

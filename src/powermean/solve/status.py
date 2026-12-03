@@ -86,6 +86,8 @@ from powermean.systems.joint import JointSystem
 AnyNonlinearCandidate = NewtonCandidate | IolsCandidate | JointRootCandidate
 
 Status = Literal[
+    "converged",
+    "equation_check_failed",
     "verified",
     "verified_secondary",
     "line_search_failure",
@@ -199,6 +201,7 @@ def solve_convex_conclusion(
     *,
     reported: ReportedScaleProvider | None,
     frequency: bool,
+    _warm_opening: bool = False,
 ) -> Conclusion:
     """Use the retry assessment's certificate if it certifies the retained point."""
     accepted: Certificate | None = None
@@ -224,7 +227,10 @@ def solve_convex_conclusion(
         refine_original, system, sample, options=options,
         reported=reported, frequency=frequency,
     )
-    candidate = solve(system, start, options, assess=assess, _refine_original=refine)
+    candidate = solve(
+        system, start, options, assess=assess, _refine_original=refine,
+        _warm_opening=_warm_opening,
+    )
     precise = candidate.state.represented_point
     if (
         precise is None

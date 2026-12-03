@@ -1,0 +1,2294 @@
+{
+  "source": "https://github.com/dvbn-devteam/powermean-review/blob/4bcc00932d45dbf1d210423fe0c2e24baadb2f5c/review-evidence/codex-cycle3-routing-audit/routing-table.json",
+  "cases": [
+    {
+      "id": "joint-tau-0.5",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "tau": 0.5
+      },
+      "expected": {
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 0.5,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      },
+      "absorbed_target": true,
+      "fixture_warnings": [
+        "CoverageWarning"
+      ]
+    },
+    {
+      "id": "cancel-tau-0.5",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "cancel": "ot",
+        "tau": 0.5
+      },
+      "expected": {
+        "solver": "newton (root_newton)",
+        "options.route": "root_newton",
+        "trace.route": "root_newton",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 0.5,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "ot"
+      }
+    },
+    {
+      "id": "joint-tau-1",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "tau": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "cancel-tau-1",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "cancel": "ot",
+        "tau": 1
+      },
+      "expected": {
+        "solver": "newton (absorbed_tau1)",
+        "options.route": "absorbed_tau1",
+        "trace.route": "absorbed_tau1",
+        "options.absorbed": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "ot"
+      }
+    },
+    {
+      "id": "joint-tau-1.5",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "tau": 1.5
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1.5,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "cancel-tau-1.5",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "cancel": "ot",
+        "tau": 1.5
+      },
+      "expected": {
+        "solver": "newton (root_newton)",
+        "options.route": "root_newton",
+        "trace.route": "root_newton",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1.5,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "ot"
+      }
+    },
+    {
+      "id": "joint-tau-2",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "tau": 2
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "cancel-tau-2",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "cancel": "ot",
+        "tau": 2
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "ot"
+      }
+    },
+    {
+      "id": "joint-tau-2.1",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "tau": 2.1
+      },
+      "expected": {
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2.1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      },
+      "absorbed_target": true
+    },
+    {
+      "id": "cancel-tau-2.1",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "cancel": "ot",
+        "tau": 2.1
+      },
+      "expected": {
+        "solver": "newton (root_newton)",
+        "options.route": "root_newton",
+        "trace.route": "root_newton",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2.1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "ot"
+      }
+    },
+    {
+      "id": "joint-tau-3",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "tau": 3
+      },
+      "expected": {
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 3,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      },
+      "absorbed_target": true
+    },
+    {
+      "id": "cancel-tau-3",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "cancel": "ot",
+        "tau": 3
+      },
+      "expected": {
+        "solver": "newton (root_newton)",
+        "options.route": "root_newton",
+        "trace.route": "root_newton",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 3,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "ot"
+      }
+    },
+    {
+      "id": "joint-nb2-zero",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "variance": {
+          "nb2": 0
+        }
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "NB2Variance",
+        "estimator.variance.kappa": 0,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "cancel-nb2-zero",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "cancel": "ot",
+        "variance": {
+          "nb2": 0
+        }
+      },
+      "expected": {
+        "solver": "newton (absorbed_tau1)",
+        "options.route": "absorbed_tau1",
+        "trace.route": "absorbed_tau1",
+        "options.absorbed": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "NB2Variance",
+        "estimator.variance.kappa": 0,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "ot"
+      }
+    },
+    {
+      "id": "joint-nb2-positive",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "variance": {
+          "nb2": 0.5
+        }
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "NB2Variance",
+        "estimator.variance.kappa": 0.5,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "cancel-nb2-positive",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "cancel": "ot",
+        "variance": {
+          "nb2": 0.5
+        }
+      },
+      "expected": {
+        "solver": "newton (root_newton)",
+        "options.route": "root_newton",
+        "trace.route": "root_newton",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "NB2Variance",
+        "estimator.variance.kappa": 0.5,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "ot"
+      }
+    },
+    {
+      "id": "joint-omitted",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {},
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "cancel-omitted",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "cancel": "ot"
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "ot"
+      }
+    },
+    {
+      "id": "joint-log",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "omega": 0
+      },
+      "expected": {
+        "solver": "linear absorbed least squares",
+        "estimator.mean.omega": 0,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "cancel-log",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "cancel": "ot",
+        "omega": 0
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.conflicting",
+        "fields": {
+          "first": "omega=0",
+          "second": "cancel='ot'"
+        }
+      }
+    },
+    {
+      "id": "ordinary-cancel",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2",
+      "kwargs": {
+        "cancel": "ot"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unimplemented",
+        "fields": {
+          "feature": "cancel='ot'"
+        }
+      }
+    },
+    {
+      "id": "cancel-true",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "cancel": true,
+        "tau": 1
+      },
+      "expected": {
+        "solver": "newton (absorbed_tau1)",
+        "options.route": "absorbed_tau1",
+        "trace.route": "absorbed_tau1",
+        "options.absorbed": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "dt"
+      }
+    },
+    {
+      "id": "cancel-multiple",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "cancel": [
+          "ot",
+          "dt"
+        ],
+        "tau": 1
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.invalid_value",
+        "fields": {
+          "argument": "cancel"
+        }
+      }
+    },
+    {
+      "id": "joint-index",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "solver_options": {
+          "absorbed": "index"
+        },
+        "tau": 1
+      },
+      "expected": {
+        "solver": "newton (index)",
+        "trace.organization": "index",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "firm-plain",
+      "panel": "firm-data",
+      "formula": "sales ~ 0 + price_index | firm + year",
+      "kwargs": {
+        "cancel": "firm",
+        "cluster": "firm",
+        "omega": 1,
+        "tau": 2
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "firm",
+          "year"
+        ],
+        "estimator.fixed_effects.cancelled": "firm"
+      }
+    },
+    {
+      "id": "firm-short_group",
+      "panel": "firm-data",
+      "formula": "sales ~ 0 + price_index | firm + year",
+      "kwargs": {
+        "bias_correction": "short_group",
+        "cancel": "firm",
+        "cluster": "firm",
+        "omega": 1,
+        "tau": 2
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "options.bias_correction.method": "short_group",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "firm",
+          "year"
+        ],
+        "estimator.fixed_effects.cancelled": "firm"
+      },
+      "plain_twin": "firm-plain"
+    },
+    {
+      "id": "firm-cell",
+      "panel": "firm-data",
+      "formula": "sales ~ 0 + price_index | firm + year",
+      "kwargs": {
+        "bias_correction": "cell",
+        "cancel": "firm",
+        "cluster": "firm",
+        "omega": 1,
+        "tau": 2
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "options.bias_correction.method": "cell",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "firm",
+          "year"
+        ],
+        "estimator.fixed_effects.cancelled": "firm"
+      },
+      "plain_twin": "firm-plain"
+    },
+    {
+      "id": "mixed-plain",
+      "panel": "mixed-245",
+      "formula": "y ~ x1 + x2 | pair + ot + dt",
+      "kwargs": {
+        "cancel": "pair",
+        "tau": 1.5
+      },
+      "expected": {
+        "solver": "newton (root_newton)",
+        "options.route": "root_newton",
+        "trace.route": "root_newton",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1.5,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      }
+    },
+    {
+      "id": "mixed-cell",
+      "panel": "mixed-245",
+      "formula": "y ~ x1 + x2 | pair + ot + dt",
+      "kwargs": {
+        "bias_correction": "cell",
+        "cancel": "pair",
+        "tau": 1.5
+      },
+      "expected": {
+        "solver": "newton (root_newton)",
+        "options.route": "root_newton",
+        "trace.route": "root_newton",
+        "options.bias_correction.method": "cell",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1.5,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      },
+      "plain_twin": "mixed-plain"
+    },
+    {
+      "id": "mixed-short_group",
+      "panel": "mixed-245",
+      "formula": "y ~ x1 + x2 | pair + ot + dt",
+      "kwargs": {
+        "bias_correction": "short_group",
+        "cancel": "pair",
+        "tau": 1.5
+      },
+      "expected": {
+        "solver": "newton (root_newton)",
+        "options.route": "root_newton",
+        "trace.route": "root_newton",
+        "options.bias_correction.method": "short_group",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1.5,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      },
+      "plain_twin": "mixed-plain"
+    },
+    {
+      "id": "mixed-True",
+      "panel": "mixed-245",
+      "formula": "y ~ x1 + x2 | pair + ot + dt",
+      "kwargs": {
+        "bias_correction": true,
+        "cancel": "pair",
+        "tau": 1.5
+      },
+      "expected": {
+        "solver": "newton (root_newton)",
+        "options.route": "root_newton",
+        "trace.route": "root_newton",
+        "options.bias_correction.method": "short_group",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1.5,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      },
+      "plain_twin": "mixed-plain"
+    },
+    {
+      "id": "wz-pair-plain",
+      "panel": "wz-dyadic",
+      "formula": "y ~ 0 + x | pair + exporter^year + importer^year",
+      "kwargs": {
+        "cancel": "pair",
+        "ssc": "none",
+        "tau": 1,
+        "vcov": {
+          "adjustment": "none",
+          "cluster": "pair"
+        }
+      },
+      "expected": {
+        "solver": "newton (absorbed_tau1)",
+        "options.route": "absorbed_tau1",
+        "trace.route": "absorbed_tau1",
+        "options.absorbed": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "exporter^year",
+          "importer^year"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      },
+      "fixture_warnings": [
+        "CovarianceWarning"
+      ]
+    },
+    {
+      "id": "wz-pair-applied",
+      "panel": "wz-dyadic",
+      "formula": "y ~ 0 + x | pair + exporter^year + importer^year",
+      "kwargs": {
+        "bias_correction": "wz",
+        "cancel": "pair",
+        "ssc": "none",
+        "tau": 1,
+        "vcov": {
+          "adjustment": "none",
+          "cluster": "pair"
+        }
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unsupported_inference",
+        "fields": {
+          "method": "WZ coefficient",
+          "case": "ordinary covariance on a pair-cancelled fit with ssc='none' (requires the Stata SSC convention)"
+        }
+      }
+    },
+    {
+      "id": "wz-pair-gamma",
+      "panel": "wz-dyadic",
+      "formula": "y ~ 0 + x | pair + exporter^year + importer^year",
+      "kwargs": {
+        "bias_correction": "wz",
+        "cancel": "pair",
+        "ssc": "none",
+        "tau": 2,
+        "vcov": {
+          "adjustment": "none",
+          "cluster": "pair"
+        }
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unsupported_inference",
+        "fields": {
+          "method": "WZ coefficient"
+        }
+      }
+    },
+    {
+      "id": "wz-pair-nb2-zero",
+      "panel": "wz-dyadic",
+      "formula": "y ~ 0 + x | pair + exporter^year + importer^year",
+      "kwargs": {
+        "bias_correction": "wz",
+        "cancel": "pair",
+        "ssc": "none",
+        "variance": {
+          "nb2": 0
+        },
+        "vcov": {
+          "adjustment": "none",
+          "cluster": "pair"
+        }
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unsupported_inference",
+        "fields": {
+          "method": "WZ coefficient"
+        }
+      }
+    },
+    {
+      "id": "wz-joint-plain",
+      "panel": "gravity-diagonal-omitted",
+      "formula": "y ~ 0 + x1 + x2 | pair + origin^year + destination^year",
+      "kwargs": {
+        "ssc": "none",
+        "tau": 1,
+        "vcov": {
+          "adjustment": "none",
+          "cluster": "pair"
+        }
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "origin^year",
+          "destination^year"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "wz-joint-applied",
+      "panel": "gravity-diagonal-omitted",
+      "formula": "y ~ 0 + x1 + x2 | pair + origin^year + destination^year",
+      "kwargs": {
+        "bias_correction": "wz",
+        "ssc": "none",
+        "tau": 1,
+        "vcov": {
+          "adjustment": "none",
+          "cluster": "pair"
+        }
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "options.bias_correction.method": "wz",
+        "options.bias_correction.route": "joint_coefficient_current",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "origin^year",
+          "destination^year"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      },
+      "plain_twin": "wz-joint-plain"
+    },
+    {
+      "id": "wz-joint-gamma",
+      "panel": "gravity-diagonal-omitted",
+      "formula": "y ~ 0 + x1 + x2 | pair + origin^year + destination^year",
+      "kwargs": {
+        "bias_correction": "wz",
+        "ssc": "none",
+        "tau": 2,
+        "vcov": {
+          "adjustment": "none",
+          "cluster": "pair"
+        }
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unsupported_inference",
+        "fields": {
+          "method": "WZ coefficient"
+        }
+      }
+    },
+    {
+      "id": "wz-joint-nb2-zero",
+      "panel": "gravity-diagonal-omitted",
+      "formula": "y ~ 0 + x1 + x2 | pair + origin^year + destination^year",
+      "kwargs": {
+        "bias_correction": "wz",
+        "ssc": "none",
+        "variance": {
+          "nb2": 0
+        },
+        "vcov": {
+          "adjustment": "none",
+          "cluster": "pair"
+        }
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unsupported_inference",
+        "fields": {
+          "method": "WZ coefficient"
+        }
+      }
+    },
+    {
+      "id": "wz-pair-adjusted-plain",
+      "panel": "wz-dyadic",
+      "formula": "y ~ 0 + x | pair + exporter^year + importer^year",
+      "kwargs": {
+        "cancel": "pair",
+        "ssc": "none",
+        "tau": 1,
+        "vcov": {
+          "adjustment": "wz",
+          "cluster": "pair"
+        }
+      },
+      "expected": {
+        "solver": "newton (absorbed_tau1)",
+        "options.route": "absorbed_tau1",
+        "trace.route": "absorbed_tau1",
+        "options.absorbed": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "exporter^year",
+          "importer^year"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      },
+      "fixture_warnings": [
+        "CovarianceWarning"
+      ]
+    },
+    {
+      "id": "wz-pair-adjusted-applied",
+      "panel": "wz-dyadic",
+      "formula": "y ~ 0 + x | pair + exporter^year + importer^year",
+      "kwargs": {
+        "bias_correction": "wz",
+        "cancel": "pair",
+        "ssc": "none",
+        "tau": 1,
+        "vcov": {
+          "adjustment": "wz",
+          "cluster": "pair"
+        }
+      },
+      "expected": {
+        "solver": "newton (absorbed_tau1)",
+        "options.route": "absorbed_tau1",
+        "trace.route": "absorbed_tau1",
+        "options.absorbed": "profiled",
+        "options.bias_correction.method": "wz",
+        "options.bias_correction.route": "pair_cancelled_coefficient_current",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "exporter^year",
+          "importer^year"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      },
+      "plain_twin": "wz-pair-adjusted-plain",
+      "fixture_warnings": [
+        "CovarianceWarning"
+      ]
+    },
+    {
+      "id": "gmm1-rectangular",
+      "panel": "jochmans-rectangular",
+      "formula": "y ~ 0 + x2 + x1 | left + right",
+      "kwargs": {
+        "estimator": "gmm1",
+        "fe_layout": "rectangular"
+      },
+      "expected": {
+        "estimator.method": "Jochmans GMM1",
+        "estimator.layout": "rectangular",
+        "covariance.kind": "cell projection",
+        "estimator.mean.omega": 1,
+        "estimator.fixed_effects.differenced": [
+          "left",
+          "right"
+        ]
+      }
+    },
+    {
+      "id": "gmm2-rectangular",
+      "panel": "jochmans-rectangular",
+      "formula": "y ~ 0 + x2 + x1 | left + right",
+      "kwargs": {
+        "estimator": "gmm2",
+        "fe_layout": "rectangular"
+      },
+      "expected": {
+        "estimator.method": "Jochmans GMM2",
+        "estimator.layout": "rectangular",
+        "covariance.kind": "cell projection",
+        "estimator.mean.omega": 1,
+        "estimator.fixed_effects.differenced": [
+          "left",
+          "right"
+        ]
+      }
+    },
+    {
+      "id": "gmm1-directed",
+      "panel": "jochmans-directed",
+      "formula": "y ~ 0 + x2 + x1 | left + right",
+      "kwargs": {
+        "estimator": "gmm1",
+        "fe_layout": "directed"
+      },
+      "expected": {
+        "estimator.method": "Jochmans GMM1",
+        "estimator.layout": "directed",
+        "covariance.kind": "cell projection",
+        "estimator.mean.omega": 1,
+        "estimator.fixed_effects.differenced": [
+          "left",
+          "right"
+        ]
+      }
+    },
+    {
+      "id": "gmm2-directed",
+      "panel": "jochmans-directed",
+      "formula": "y ~ 0 + x2 + x1 | left + right",
+      "kwargs": {
+        "estimator": "gmm2",
+        "fe_layout": "directed"
+      },
+      "expected": {
+        "estimator.method": "Jochmans GMM2",
+        "estimator.layout": "directed",
+        "covariance.kind": "cell projection",
+        "estimator.mean.omega": 1,
+        "estimator.fixed_effects.differenced": [
+          "left",
+          "right"
+        ]
+      }
+    },
+    {
+      "id": "baseline-gravity-20-first",
+      "panel": "gravity-20-first",
+      "formula": "y ~ x1 + x2 | pair + ot + dt",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-gravity-100-last",
+      "panel": "gravity-100-last",
+      "formula": "y ~ x1 + x2 | ot + dt + pair",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt",
+          "pair"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-gravity-500-first",
+      "panel": "gravity-500-first",
+      "formula": "y ~ x1 + x2 | pair + ot + dt",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-gravity-500-last-7",
+      "panel": "gravity-500-last-7",
+      "formula": "y ~ x1 + x2 + x3 + x4 + x5 + x6 + x7 | ot + dt + pair",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt",
+          "pair"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-gravity-500-last-10",
+      "panel": "gravity-500-last-10",
+      "formula": "y ~ x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 | ot + dt + pair",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt",
+          "pair"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-regular-two-100",
+      "panel": "regular-two-100",
+      "formula": "y ~ x1 + x2 + x3 + x4 + x5 + x6 + x7 | ot + dt",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-weak-two-20",
+      "panel": "weak-two-20",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-unbalanced-three-100",
+      "panel": "unbalanced-three-100",
+      "formula": "y ~ x1 + x2 + x3 + x4 + x5 + x6 + x7 | ot + dt + pair",
+      "kwargs": {
+        "omega": 0.5
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 0.5,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt",
+          "pair"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-harmonic-two-20",
+      "panel": "harmonic-two-20",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "omega": -1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": -1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-cancelled-100",
+      "panel": "cancelled-100",
+      "formula": "y ~ x1 + x2 | pair",
+      "kwargs": {
+        "omega": 1,
+        "cancel": "pair"
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "pair"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      }
+    },
+    {
+      "id": "baseline-cancelled-500",
+      "panel": "cancelled-500",
+      "formula": "y ~ x1 + x2 + x3 + x4 + x5 + x6 + x7 | pair",
+      "kwargs": {
+        "omega": 1,
+        "cancel": "pair"
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "pair"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      }
+    },
+    {
+      "id": "baseline-cancelled-unbalanced-20",
+      "panel": "cancelled-unbalanced-20",
+      "formula": "y ~ x1 + x2 | pair",
+      "kwargs": {
+        "omega": -1,
+        "cancel": "pair"
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "estimator.mean.omega": -1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "pair"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      }
+    },
+    {
+      "id": "baseline-mixed-gravity-100",
+      "panel": "mixed-gravity-100",
+      "formula": "y ~ x1 + x2 + x3 + x4 + x5 + x6 + x7 | ot + dt + pair",
+      "kwargs": {
+        "omega": 1,
+        "cancel": "pair"
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt",
+          "pair"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      }
+    },
+    {
+      "id": "baseline-mixed-many-levels-20",
+      "panel": "mixed-many-levels-20",
+      "formula": "y ~ x1 + x2 | cohort + level",
+      "kwargs": {
+        "omega": 1,
+        "cancel": "cohort"
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "cohort",
+          "level"
+        ],
+        "estimator.fixed_effects.cancelled": "cohort"
+      }
+    },
+    {
+      "id": "baseline-joint-one-few-20",
+      "panel": "joint-one-few-20",
+      "formula": "y ~ x1 | pair",
+      "kwargs": {
+        "omega": -1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": -1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "pair"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-joint-one-unbalanced-100",
+      "panel": "joint-one-unbalanced-100",
+      "formula": "y ~ x1 + x2 + x3 + x4 + x5 + x6 + x7 | pair",
+      "kwargs": {
+        "omega": 0.5
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 0.5,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "pair"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-joint-two-balanced-20",
+      "panel": "joint-two-balanced-20",
+      "formula": "y ~ x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 | ot + dt",
+      "kwargs": {
+        "omega": 0.5
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 0.5,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-joint-two-unbalanced-100",
+      "panel": "joint-two-unbalanced-100",
+      "formula": "y ~ x1 | ot + dt",
+      "kwargs": {
+        "omega": 0.5
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 0.5,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-cancelled-one-few-100",
+      "panel": "cancelled-one-few-100",
+      "formula": "y ~ x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 | pair",
+      "kwargs": {
+        "omega": 0.5,
+        "cancel": "pair"
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "estimator.mean.omega": 0.5,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "pair"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      },
+      "fixture_warnings": [
+        "CovarianceWarning"
+      ]
+    },
+    {
+      "id": "baseline-mixed-two-unbalanced-20",
+      "panel": "mixed-two-unbalanced-20",
+      "formula": "y ~ x1 | ot + dt",
+      "kwargs": {
+        "omega": 0.5,
+        "cancel": "ot"
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "estimator.mean.omega": 0.5,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "ot"
+      }
+    },
+    {
+      "id": "baseline-mixed-three-unbalanced-100",
+      "panel": "mixed-three-unbalanced-100",
+      "formula": "y ~ x1 + x2 + x3 + x4 + x5 + x6 + x7 | ot + dt + pair",
+      "kwargs": {
+        "omega": 0.5,
+        "cancel": "pair"
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "estimator.mean.omega": 0.5,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt",
+          "pair"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      }
+    },
+    {
+      "id": "baseline-mixed-two-balanced-500",
+      "panel": "mixed-two-balanced-500",
+      "formula": "y ~ x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 | cohort + level",
+      "kwargs": {
+        "omega": 1,
+        "cancel": "cohort"
+      },
+      "expected": {
+        "solver": "newton (convex_tau2)",
+        "options.route": "convex_tau2",
+        "trace.route": "convex_tau2",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 2,
+        "estimator.fixed_effects.blocks": [
+          "cohort",
+          "level"
+        ],
+        "estimator.fixed_effects.cancelled": "cohort"
+      },
+      "fixture_warnings": [
+        "CovarianceWarning"
+      ]
+    },
+    {
+      "id": "baseline-no-fixed-effects",
+      "panel": "no-fixed-effects",
+      "formula": "y ~ x1 + x2",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1
+      }
+    },
+    {
+      "id": "baseline-state-by-date",
+      "panel": "state-by-date",
+      "formula": "y ~ x1 + x2 | unit + state_date",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "unit",
+          "state_date"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-dense-two-way",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-complete-n-by-t",
+      "panel": "complete-n-by-t",
+      "formula": "y ~ x1 + x2 | unit + date",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "unit",
+          "date"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-additive-three-way",
+      "panel": "additive-three-way",
+      "formula": "y ~ x1 + x2 | a + b + c",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "a",
+          "b",
+          "c"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-additive-four-way",
+      "panel": "additive-four-way",
+      "formula": "y ~ x1 + x2 | a + b + c + d",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "a",
+          "b",
+          "c",
+          "d"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-gravity-diagonal-omitted",
+      "panel": "gravity-diagonal-omitted",
+      "formula": "y ~ x1 + x2 | ot + dt + pair",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt",
+          "pair"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-directed-no-diagonal",
+      "panel": "directed-no-diagonal",
+      "formula": "y ~ x1 + x2 | origin + destination",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "origin",
+          "destination"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-nested-blocks",
+      "panel": "nested-blocks",
+      "formula": "y ~ x1 + x2 | unit + state + date",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "unit",
+          "state",
+          "date"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-aliased-blocks",
+      "panel": "aliased-blocks",
+      "formula": "y ~ x1 + x2 | unit + unit_alias + date",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "unit",
+          "unit_alias",
+          "date"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "baseline-sparse-network",
+      "panel": "sparse-network",
+      "formula": "y ~ x1 + x2 | left + right",
+      "kwargs": {
+        "omega": 1
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "left",
+          "right"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "axis-ordinary-linear",
+      "panel": "no-fixed-effects",
+      "formula": "y ~ x1 + x2",
+      "kwargs": {
+        "omega": 0
+      },
+      "expected": {
+        "solver": "linear least squares (scipy.linalg.lstsq)",
+        "estimator.mean.omega": 0,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1
+      }
+    },
+    {
+      "id": "axis-ordinary-exterior",
+      "panel": "no-fixed-effects",
+      "formula": "y ~ x1 + x2",
+      "kwargs": {
+        "omega": 0.5,
+        "tau": 0.5
+      },
+      "expected": {
+        "solver": "newton",
+        "trace.route": "joint root Newton outside tau in [1, 2]",
+        "estimator.mean.omega": 0.5,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 0.5
+      },
+      "fixture_warnings": [
+        "CoverageWarning"
+      ]
+    },
+    {
+      "id": "axis-ordinary-nb2-weighted",
+      "panel": "no-fixed-effects",
+      "formula": "y ~ x1 + x2",
+      "kwargs": {
+        "variance": {
+          "nb2": 0.5
+        },
+        "weights": "weight"
+      },
+      "expected": {
+        "solver": "newton",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "NB2Variance",
+        "estimator.variance.kappa": 0.5
+      }
+    },
+    {
+      "id": "axis-joint-offset-start-full",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "tau": 1.5,
+        "offset": "offset",
+        "start": [
+          0,
+          0
+        ],
+        "certification": "full",
+        "vcov": "robust"
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1.5,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null,
+        "requested_start.coefficients": [
+          0,
+          0
+        ],
+        "sample.offset_column": "offset",
+        "status": "verified",
+        "certified": true
+      }
+    },
+    {
+      "id": "axis-mixed-offset-start",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "tau": 1.5,
+        "cancel": "dt",
+        "start": [
+          0,
+          0
+        ],
+        "offset": "offset",
+        "cluster": "dt"
+      },
+      "expected": {
+        "solver": "newton (root_newton)",
+        "options.route": "root_newton",
+        "trace.route": "root_newton",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1.5,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": "dt",
+        "requested_start.coefficients": [
+          0,
+          0
+        ],
+        "sample.offset_column": "offset"
+      }
+    },
+    {
+      "id": "axis-joint-weights",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "weights": "weight"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.invalid_value",
+        "fields": {
+          "argument": "weights"
+        }
+      }
+    },
+    {
+      "id": "axis-linear-keep-singletons",
+      "panel": "complete-n-by-t",
+      "formula": "y ~ x1 + x2 | unit + date",
+      "kwargs": {
+        "omega": 0,
+        "keep_singletons": true
+      },
+      "expected": {
+        "solver": "linear absorbed least squares",
+        "estimator.mean.omega": 0,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "unit",
+          "date"
+        ],
+        "estimator.fixed_effects.cancelled": null
+      }
+    },
+    {
+      "id": "axis-cancel-true-tie",
+      "panel": "additive-four-way",
+      "formula": "y ~ x1 + x2 | a + b + c + d",
+      "kwargs": {
+        "cancel": true,
+        "tau": 1
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.invalid_value",
+        "fields": {
+          "argument": "cancel"
+        }
+      }
+    },
+    {
+      "id": "axis-joint-four-explicit-exact",
+      "panel": "additive-four-way",
+      "formula": "y ~ x1 + x2 | a + b + c + d",
+      "kwargs": {
+        "tau": 1,
+        "sample_analysis": "exact"
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "a",
+          "b",
+          "c",
+          "d"
+        ],
+        "estimator.fixed_effects.cancelled": null,
+        "options.sample_analysis": "exact"
+      }
+    },
+    {
+      "id": "axis-cancel-unknown",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "cancel": "absent"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.invalid_value",
+        "fields": {
+          "argument": "cancel"
+        }
+      }
+    },
+    {
+      "id": "axis-joint-expected-bread",
+      "panel": "dense-two-way",
+      "formula": "y ~ x1 + x2 | ot + dt",
+      "kwargs": {
+        "tau": 1.5,
+        "bread": "expected",
+        "vcov": "robust"
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1.5,
+        "estimator.fixed_effects.blocks": [
+          "ot",
+          "dt"
+        ],
+        "estimator.fixed_effects.cancelled": null,
+        "covariance.bread": "expected"
+      }
+    },
+    {
+      "id": "axis-joint-bbp-cell",
+      "panel": "state-by-date",
+      "formula": "y ~ x1 + x2 | unit + state_date",
+      "kwargs": {
+        "tau": 1.5,
+        "bias_correction": "cell"
+      },
+      "expected": {
+        "estimator.fixed_effects.cancelled": null,
+        "options.bias_correction.method": "cell",
+        "options.bias_correction.sampling_name": "independent_rows",
+        "options.bias_correction.status": "applied"
+      },
+      "plain_override": {}
+    },
+    {
+      "id": "axis-joint-bbp-short",
+      "panel": "state-by-date",
+      "formula": "y ~ x1 + x2 | unit + state_date",
+      "kwargs": {
+        "tau": 1.5,
+        "bias_correction": "short_group"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unsupported_inference",
+        "fields": {
+          "method": "BBP",
+          "case": "joint short-group correction requires bias_group"
+        }
+      }
+    },
+    {
+      "id": "axis-no-fe-bbp",
+      "panel": "no-fixed-effects",
+      "formula": "y ~ x1 + x2",
+      "kwargs": {
+        "bias_correction": "cell"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unimplemented",
+        "fields": {
+          "feature": "bias_correction='cell'"
+        }
+      }
+    },
+    {
+      "id": "axis-zero-joint-bbp",
+      "panel": "state-by-date",
+      "formula": "y ~ x1 + x2 | unit + state_date",
+      "kwargs": {
+        "omega": 0,
+        "bias_correction": "short_group"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unsupported_inference",
+        "fields": {
+          "method": "BBP",
+          "case": "bias correction is not needed at omega=0"
+        }
+      }
+    },
+    {
+      "id": "axis-cancel-zero-bbp",
+      "panel": "state-by-date",
+      "formula": "y ~ x1 + x2 | unit + state_date",
+      "kwargs": {
+        "omega": 0,
+        "cancel": "unit",
+        "bias_correction": "cell"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.conflicting",
+        "fields": {
+          "first": "omega=0",
+          "second": "cancel='unit'"
+        }
+      }
+    },
+    {
+      "id": "axis-wz-pair-ordinary-stata",
+      "panel": "wz-dyadic",
+      "formula": "y ~ 0 + x | pair + exporter^year + importer^year",
+      "kwargs": {
+        "tau": 1,
+        "cancel": "pair",
+        "ssc": "stata",
+        "vcov": {
+          "cluster": "pair",
+          "adjustment": "none"
+        },
+        "bias_correction": "wz"
+      },
+      "expected": {
+        "solver": "newton (absorbed_tau1)",
+        "options.route": "absorbed_tau1",
+        "trace.route": "absorbed_tau1",
+        "options.absorbed": "profiled",
+        "options.bias_correction.method": "wz",
+        "options.bias_correction.route": "pair_cancelled_coefficient_current",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "exporter^year",
+          "importer^year"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      },
+      "plain_twin": "axis-wz-pair-ordinary-stata-plain",
+      "fixture_warnings": [
+        "CovarianceWarning"
+      ]
+    },
+    {
+      "id": "axis-wz-pair-omitted-variance",
+      "panel": "wz-dyadic",
+      "formula": "y ~ 0 + x | pair + exporter^year + importer^year",
+      "kwargs": {
+        "cancel": "pair",
+        "bias_correction": "wz"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unsupported_inference",
+        "fields": {
+          "method": "WZ coefficient"
+        }
+      }
+    },
+    {
+      "id": "axis-wz-joint-omitted-variance",
+      "panel": "gravity-diagonal-omitted",
+      "formula": "y ~ 0 + x1 + x2 | pair + origin^year + destination^year",
+      "kwargs": {
+        "bias_correction": "wz"
+      },
+      "expected": {
+        "solver": "newton (profiled)",
+        "trace.organization": "profiled",
+        "options.bias_correction.method": "wz",
+        "options.bias_correction.route": "joint_coefficient_current",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "origin^year",
+          "destination^year"
+        ],
+        "estimator.fixed_effects.cancelled": null,
+        "covariance.adjustment": "wz"
+      },
+      "plain_override": {
+        "vcov": {
+          "cluster": "pair",
+          "adjustment": "wz"
+        }
+      }
+    },
+    {
+      "id": "axis-wz-wrong-mean",
+      "panel": "gravity-diagonal-omitted",
+      "formula": "y ~ 0 + x1 + x2 | pair + origin^year + destination^year",
+      "kwargs": {
+        "omega": 0.5,
+        "tau": 1,
+        "bias_correction": "wz"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unsupported_inference",
+        "fields": {
+          "method": "WZ coefficient"
+        }
+      }
+    },
+    {
+      "id": "axis-wz-expected-bread",
+      "panel": "gravity-diagonal-omitted",
+      "formula": "y ~ 0 + x1 + x2 | pair + origin^year + destination^year",
+      "kwargs": {
+        "tau": 1,
+        "bias_correction": "wz",
+        "bread": "expected"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unsupported_inference",
+        "fields": {
+          "method": "WZ coefficient"
+        }
+      }
+    },
+    {
+      "id": "axis-gmm-extra-option",
+      "panel": "complete-n-by-t",
+      "formula": "y ~ 0 + x1 + x2 | unit + date",
+      "kwargs": {
+        "estimator": "gmm2",
+        "tau": 1
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unknown_option",
+        "fields": {
+          "key": "tau"
+        }
+      }
+    },
+    {
+      "id": "axis-gmm-incomplete",
+      "panel": "sparse-network",
+      "formula": "y ~ 0 + x1 + x2 | left + right",
+      "kwargs": {
+        "estimator": "gmm1"
+      },
+      "refusal": {
+        "type": "SampleError",
+        "identifier": "sample.jochmans",
+        "fields": {}
+      }
+    },
+    {
+      "id": "axis-wz-pair-ordinary-stata-plain",
+      "panel": "wz-dyadic",
+      "formula": "y ~ 0 + x | pair + exporter^year + importer^year",
+      "kwargs": {
+        "tau": 1,
+        "cancel": "pair",
+        "ssc": "stata",
+        "vcov": {
+          "cluster": "pair",
+          "adjustment": "none"
+        }
+      },
+      "expected": {
+        "solver": "newton (absorbed_tau1)",
+        "options.route": "absorbed_tau1",
+        "trace.route": "absorbed_tau1",
+        "options.absorbed": "profiled",
+        "estimator.mean.omega": 1,
+        "estimator.variance.type": "PowerVariance",
+        "estimator.variance.tau": 1,
+        "estimator.fixed_effects.blocks": [
+          "pair",
+          "exporter^year",
+          "importer^year"
+        ],
+        "estimator.fixed_effects.cancelled": "pair"
+      },
+      "fixture_warnings": [
+        "CovarianceWarning"
+      ]
+    },
+    {
+      "id": "fallback-t-cell",
+      "panel": "few-groups",
+      "formula": "y ~ x_t | unit + t",
+      "kwargs": {
+        "tau": 1.5,
+        "cancel": "t",
+        "bias_correction": "cell"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unsupported_inference",
+        "fields": {
+          "method": "BBP",
+          "case": "joint BBP requires an identified slope"
+        }
+      }
+    },
+    {
+      "id": "axis-joint-bbp-no-slope",
+      "panel": "few-groups",
+      "formula": "y ~ x_t | unit + t",
+      "kwargs": {
+        "tau": 1.5,
+        "bias_correction": "cell"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unsupported_inference",
+        "fields": {
+          "method": "BBP",
+          "case": "joint BBP requires an identified slope"
+        }
+      }
+    },
+    {
+      "id": "fallback-t-short_group",
+      "panel": "few-groups",
+      "formula": "y ~ x_t | unit + t",
+      "kwargs": {
+        "tau": 1.5,
+        "cancel": "t",
+        "bias_correction": "short_group"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unsupported_inference",
+        "fields": {
+          "method": "BBP",
+          "case": "joint short-group correction requires bias_group"
+        }
+      }
+    },
+    {
+      "id": "gmm1-extra-block",
+      "panel": "jochmans-extra",
+      "formula": "y ~ 0 + x2 + x1 | left + right + third",
+      "kwargs": {
+        "estimator": "gmm1",
+        "fe_layout": "rectangular"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unimplemented",
+        "fields": {
+          "feature": "Jochmans GMM1 with additional absorbed fixed-effect blocks 'third'"
+        }
+      }
+    },
+    {
+      "id": "gmm2-extra-block",
+      "panel": "jochmans-extra",
+      "formula": "y ~ 0 + x2 + x1 | left + right + third",
+      "kwargs": {
+        "estimator": "gmm2",
+        "fe_layout": "rectangular"
+      },
+      "refusal": {
+        "type": "SpecificationError",
+        "identifier": "specification.unimplemented",
+        "fields": {
+          "feature": "Jochmans GMM2 with additional absorbed fixed-effect blocks 'third'"
+        }
+      }
+    }
+  ]
+}

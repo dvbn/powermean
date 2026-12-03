@@ -629,6 +629,7 @@ class RawInputs:
         offset: ArrayLike | None = None,
         exposure: ArrayLike | None = None,
         metadata: Mapping[str, ArrayLike | Column] | None = None,
+        _allow_empty: bool = False,
     ) -> None:
         """Check shapes, alignment and types, and store every array owned."""
         if np.iscomplexobj(np.asarray(y)) or np.iscomplexobj(np.asarray(design)):
@@ -640,7 +641,7 @@ class RawInputs:
         rows = int(outcome.size)
         if matrix.ndim != 2 or matrix.shape[0] != rows:
             raise ValueError("design must have one row per input row")
-        if not matrix.shape[1]:
+        if not matrix.shape[1] and not _allow_empty:
             raise ValueError("design must have at least one column")
         if offset is not None and exposure is not None:
             raise ValueError("specify offset or exposure, not both")

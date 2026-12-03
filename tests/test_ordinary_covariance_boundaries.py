@@ -18,7 +18,7 @@ def test_covariance_uses_scores_before_rounding_the_bread_action(keep):
     fit = pm.fit("y ~ 0 + x", data, omega=0, offset="o",
                  vcov="HC0", ssc="none", keep_influence=keep)
 
-    assert fit.provenance.certified
+    assert fit.success
     np.testing.assert_array_equal(fit.sample.positions, np.arange(4))
     assert fit.vcov().loc["x", "x"] == 2.0**-105
     if keep:
@@ -32,17 +32,20 @@ def test_covariance_rounds_the_reported_subnormal_once(increment):
     residuals = [0.0, 0.0, 0.5, -0.5, increment, -increment, 0.0, 0.0]
     data = pd.DataFrame({"y": 1.0 + np.array(residuals), "x": 2.0**534})
 
-    def fit():
+    def fit(**options):
         return pm.fit("y ~ 0 + x", data, omega=1, tau=1, start=[0.0],
-                      vcov="HC0", ssc="none")
+                      vcov="HC0", ssc="none", **options)
 
     if not increment:
         with pytest.raises(FloatingPointError, match="reported covariance"):
-            fit().vcov()
+            fit(certification="full").vcov()
+        with pytest.raises(pm.ConvergenceError, match="reported covariance") as caught:
+            fit()
+        assert caught.value.identifier == "convergence.inference_failed"
         return
 
     fitted = fit()
-    assert fitted.provenance.certified
+    assert fitted.success
     np.testing.assert_array_equal(fitted.sample.positions, np.arange(8))
     assert fitted.vcov().loc["x", "x"] == math.ulp(0.0)
 
@@ -63,7 +66,7 @@ def test_disjoint_rounded_influences_can_have_nonzero_covariance(keep, clustered
     fit = pm.fit("y ~ 0 + x + z", data, omega=0, offset="o",
                  vcov=request, ssc="none", keep_influence=keep)
 
-    assert fit.provenance.certified
+    assert fit.success
     np.testing.assert_array_equal(fit.sample.positions, np.arange(8))
     assert fit.vcov().loc["x", "z"] == 2.0**-951
     if keep:

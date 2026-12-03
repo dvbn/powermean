@@ -87,7 +87,7 @@ def test_cancelled_and_mixed_fits_run_nothing_exact_when_nothing_is_flagged(
     """D3, R80: on a design the screens do not flag, the cancelled and mixed routes
     run the light sequence only (at 0a235bd: the exact M1.7 analysis at tau != 2)."""
     result = _fit(route, tau, _randfe(plain=True))
-    assert result.provenance.status == "verified"
+    assert result.provenance.status == "converged"
     assert not any(entries.values()), entries
     record = result.provenance.to_dict()
     assert record["options"]["controls"]["sample_analysis"] == "light"
@@ -104,7 +104,7 @@ def test_a_flag_on_cancelled_and_mixed_fits_lets_the_exact_analysis_decide(
     separation sees only the columns the collinearity check keeps, x3 is omitted
     and the 1,200 rows stay, as under "exact" and on the base."""
     result = _fit(route, tau)
-    assert result.provenance.status == "verified"
+    assert result.provenance.status == "converged"
     assert entries["analyze_support"] > 0
     assert entries["analyze_recession"] == 0
     record = result.provenance.to_dict()
@@ -125,7 +125,7 @@ def test_exact_on_request_keeps_the_exact_walk(entries, route, tau, rows, suppor
     the closure alone at tau = 2 (the joint recession analysis is not the cancelled
     equation's), as on the base."""
     result = _fit(route, tau, sample_analysis="exact")
-    assert result.provenance.status == "verified"
+    assert result.provenance.status == "converged"
     assert (entries["analyze_support"] > 0) is support
     assert entries["analyze_recession"] == 0
     record = result.provenance.to_dict()
@@ -192,8 +192,8 @@ def test_no_fe_route_screens_detect_and_the_exact_analysis_decides(
         light = pm.fit("y ~ x1 + x2", plain, on_failure="return", **kw)
         assert not calls
         result = pm.fit("y ~ x1 + x2", _nofe(), on_failure="return", **kw)
-    assert light.provenance.status == "verified"
-    assert result.provenance.status == "verified"
+    assert light.provenance.status == "converged"
+    assert result.provenance.status == "converged"
     assert "analyze_support" in calls
     assert "recession" not in calls
     counts = result.provenance.to_dict()["sample"]["counts"]
@@ -216,13 +216,13 @@ def test_no_fe_exact_keeps_the_exact_analysis():
             on_failure="return",
             sample_analysis="exact",
         )
-    assert ppml.provenance.status == "verified"
+    assert ppml.provenance.status == "converged"
     assert len(np.asarray(ppml.sample.positions)) == 794
     assert gamma.provenance.status == "no_finite_root"
 
 
 def test_no_stored_entry_count_refuses_an_estimable_gamma_fit(monkeypatch):
-    """A no-FE Gamma fit with one zero and
+    """R74 (Codex's Mac worker, updates of 21:00: a no-FE Gamma fit with one zero and
     10,400,000 constraint entries refused ``recession_unresolved`` by S6's
     10,000,000-entry guard).  The guard is shrunk to one entry here so that a small
     panel crosses it: the exact analysis still runs its programs and the fit
@@ -241,7 +241,7 @@ def test_no_stored_entry_count_refuses_an_estimable_gamma_fit(monkeypatch):
             fit = pm.fit(
                 formula, df, tau=2.0, on_failure="return", sample_analysis=analysis
             )
-            assert fit.provenance.status == "verified", analysis
+            assert fit.provenance.status == "converged", analysis
             assert abs(float(np.asarray(fit.coef())[1]) - 0.1) < 1e-2
 
 
@@ -368,11 +368,33 @@ def test_flagged_fits_take_the_exact_sample(label, formula, rows, x3):
     estimated (at 0a235bd: 1,194 rows, x3 = 374.5); repro_exact keeps its 1,200 rows
     and omits x3 (at 0a235bd: 1,194 rows)."""
     data = _near() if label == "d1" else _combination(float(label.split()[1]))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         light = pm.fit(formula, data, on_failure="return")
         exact = pm.fit(formula, data, on_failure="return", sample_analysis="exact")
-    assert light.provenance.status == "verified"
+    if label == "d1":
+        assert light.provenance.status == exact.provenance.status
+        for result in (light, exact):
+            check = result.provenance.convergence
+            assert check["native_converged"] and result.certificate is None
+            step, = [x for x in check["equations"] if x["name"] == "one more Newton step"]
+            if result.success:
+                assert result.provenance.status == "converged"
+                assert not step["reason"]
+                assert np.isfinite(step["residual"]) and step["residual"] <= step["bound"]
+            else:
+                assert result.provenance.status == "equation_check_failed"
+                assert "unavailable" in step["reason"] or step["residual"] > step["bound"]
+                with pytest.raises(pm.ConvergenceError):
+                    result.se()
+        if light.success:
+            np.testing.assert_array_equal(light.se(), exact.se())
+    else:
+        assert light.provenance.status == "converged"
+    for note in caught:
+        if isinstance(note.message, pm.NumericalWarning) and note.message.status == "converged":
+            assert "strict certification" not in str(note.message)
+            assert note.message.certificate is None
     assert light.provenance.to_dict()["options"]["sample_analysis"] == "light_flagged"
     kept = np.asarray(light.sample.positions)
     assert kept.size == rows
@@ -413,8 +435,8 @@ def test_an_unresolved_ppml_separation_refuses_no_gamma_fit():
         exact = pm.fit(
             formula, _mixcomb(), tau=2.0, on_failure="return", sample_analysis="exact"
         )
-    assert light.provenance.status == "verified"
-    assert exact.provenance.status == "verified"
+    assert light.provenance.status == "converged"
+    assert exact.provenance.status == "converged"
     assert np.array_equal(
         np.asarray(light.sample.positions), np.asarray(exact.sample.positions)
     )
@@ -444,7 +466,7 @@ def test_gamma_ignores_a_separation_through_an_omitted_regressor(formula, kw):
             sample_analysis="exact",
             **kw,
         )
-    assert light.provenance.status == "verified"
+    assert light.provenance.status == "converged"
     assert len(np.asarray(light.sample.positions)) == 1200
     assert np.array_equal(
         np.asarray(light.sample.positions), np.asarray(exact.sample.positions)
@@ -499,7 +521,7 @@ def test_an_undecided_flag_removes_the_flagged_rows_with_a_warning():
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         fit = pm.fit("y ~ x1 + x2 | g1 + g2", _chain(), tau=1.5, on_failure="return")
-    assert fit.provenance.status == "verified"
+    assert fit.provenance.status == "converged"
     record = fit.provenance.to_dict()
     assert record["options"]["sample_analysis"] == "light_flagged_unresolved"
     notes = [w for w in caught if 'sample_analysis="exact"' in str(w.message)]

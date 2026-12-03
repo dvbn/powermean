@@ -59,9 +59,10 @@ ordinary acceleration is an explicit, recorded projection control.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
+from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -76,7 +77,12 @@ from powermean.fe.absorb_numeric import (
 from powermean.fe.reductions import immutable_array
 from powermean.model.variance import FloatArray
 from powermean.solve.support_problem import SupportProblem, require_same
-from powermean.solve.support_projection import Projection, ProjectionControls, project
+from powermean.solve.support_projection import (
+    Projection,
+    ProjectionControls,
+    _RectifierDesign,
+    project,
+)
 from powermean.solve.support_witness import (
     DualWitness,
     PrimalWitness,
@@ -96,6 +102,7 @@ if TYPE_CHECKING:
 REFINEMENTS = 5
 SIGNIFICAND_BITS = int(np.finfo(np.float64).nmant) + 1
 EXPONENT_LIMIT = int(np.finfo(np.float64).maxexp)
+_ORIGINAL_PROJECT = project
 
 
 @dataclass(frozen=True)
@@ -224,10 +231,11 @@ def _summary(index: int, final: Final, residuals: Sequence[Projection] = ()) -> 
     projection, primal, dual = final.projection, final.primal, final.dual
     refinement = projection.refinement
     refined = None if refinement is None else refinement.result
-    counts = [0, 0, 0, 0]
+    counts = list(projection.discarded_work)
     extra = []
     for residual in residuals:
         extra.append(residual.absorption)
+        counts = [a + b for a, b in zip(counts, residual.discarded_work, strict=True)]
         if residual.refinement is not None:
             extra.append(residual.refinement.result)
     for work in (projection.absorption, refined, *extra):
@@ -271,13 +279,15 @@ def _step(
     witnessed: tuple[PrimalWitness, ...],
     *,
     set_aside: bool,
+    _project: Callable[..., Projection] | None = None,
 ) -> _Step:
     """The projection of ``u``, the fresh checks, the verdict and the rectified ``u``.
 
     ``witnessed`` are the valid witnesses before this attempt; ``set_aside`` is that of
     :func:`iterative_rectifier`, passed to every projection.
     """
-    projection = project(
+    project_rhs = project if _project is None else _project
+    projection = project_rhs(
         problem,
         u,
         weights,
@@ -288,7 +298,8 @@ def _step(
     refined: list[Projection] = []
     if projection.status == "wls_uncertain":
         projection = _refined_projection(
-            problem, controls, projection, weights, refined, set_aside=set_aside
+            problem, controls, projection, weights, refined,
+            set_aside=set_aside, _project=_project,
         )
     final = Final(immutable_array(u), projection)
     slopes, effects = projection.slopes, projection.effects
@@ -333,7 +344,7 @@ def _step(
         # a valid primal the attempt stops on its witness and a fresh invocation
         # follows the removal, so nothing is refined for it.
         projection, again = _refined_residual(
-            problem, controls, residual, weights, set_aside=set_aside
+            problem, controls, residual, weights, set_aside=set_aside, _project=_project,
         )
         refined.append(projection)
         if again is None:
@@ -467,6 +478,7 @@ def _refined_projection(
     work: list[Projection],
     *,
     set_aside: bool,
+    _project: Callable[..., Projection] | None = None,
 ) -> Projection:
     """A projection whose equations miss the tolerance, refined on its residual.
 
@@ -484,8 +496,9 @@ def _refined_projection(
     fitted, residual = first.fitted, first.residual
     if slopes is None or effects is None or fitted is None or residual is None:
         return first
+    project_rhs = project if _project is None else _project
     for _ in range(REFINEMENTS):
-        step = project(
+        step = project_rhs(
             problem,
             np.array(residual, dtype=np.float64),
             weights,
@@ -530,6 +543,7 @@ def _refined_residual(
     weights: FloatArray,
     *,
     set_aside: bool,
+    _project: Callable[..., Projection] | None = None,
 ) -> tuple[Projection, tuple[FloatArray, FloatArray] | None]:
     """One step of iterative refinement of the weighted least-squares residual.
 
@@ -542,7 +556,8 @@ def _refined_residual(
     least-squares residual.  The refined ``w r`` is checked afresh by the same dual
     witness; a projection that does not solve leaves the first residual in place.
     """
-    projection = project(
+    project_rhs = project if _project is None else _project
+    projection = project_rhs(
         problem,
         np.array(residual, dtype=np.float64),
         weights,
@@ -568,6 +583,7 @@ def iterative_rectifier(
     initial: Sequence[PrimalWitness],
     *,
     set_aside: bool = False,
+    _design: _RectifierDesign | None = None,
 ) -> RectifierOutcome:
     """The iterative rectifier of one fresh invocation on the current sample.
 
@@ -602,8 +618,22 @@ def iterative_rectifier(
     k = penalty(int(zero.size), controls.threshold)
     if not representable(k):
         return RectifierOutcome(controls, k, None, 0, (), None, (), None, "", "range")
-    weights = np.ones(problem.n_rows)
-    weights[problem.positive] = float(k)
+    design = (
+        _design if project is _ORIGINAL_PROJECT and _design is not None
+        and _design.problem is problem and _design.controls is controls.projection
+        and _design.dual_tolerance == controls.tolerance and not _design.declined
+        and (_design.weights is None or _design.penalty == k)
+        else None
+    )
+    if design is not None and design.weights is not None:
+        weights = design.weights
+    else:
+        weights = np.ones(problem.n_rows)
+        weights[problem.positive] = float(k)
+        if design is not None:
+            weights = design.weights = immutable_array(weights)
+            design.penalty = k
+    project_rhs = None if design is None else partial(project, _design=design)
     u = np.zeros(problem.n_rows)
     u[zero] = 1.0
     attempts: list[Attempt] = []
@@ -623,9 +653,10 @@ def iterative_rectifier(
                 problem,
                 controls,
                 u,
-                immutable_array(weights),
+                immutable_array(weights) if design is None else weights,
                 witnessed,
                 set_aside=set_aside,
+                _project=project_rhs,
             )
             final = step.final
             attempts.append(_summary(charged, final, step.refined))

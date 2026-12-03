@@ -257,6 +257,13 @@ class Start:
     ledger: RowLedger
 
 
+@dataclass(frozen=True, eq=False)
+class OwnedStart(Start):
+    """The privately validated numeric rows before closure and transformation."""
+
+    data: RegressionData
+
+
 def start(prepared: PreparedFrame, request: SampleRequest) -> Start:
     """Steps 3 and 4, their exact weights and the blocks; refusals as accepted."""
     if prepared.frame.parts.instruments is not None:
@@ -270,6 +277,7 @@ def _numeric_start(
     request: SampleRequest,
     *,
     order_parts: tuple[OrderSample, OrderRows] | None = None,
+    retain_start_data: bool = False,
 ) -> Start:
     """The same start of a private owned producer, without exporting its rich frame."""
     if prepared._frame.parts.instruments is not None:
@@ -277,7 +285,7 @@ def _numeric_start(
             "specification.unimplemented", {"feature": "instruments"}
         )
     if order_parts is None:
-        return _start_rows(prepared, request)
+        return _start_rows(prepared, request, own_data=retain_start_data)
     order, rows = order_parts
     effects, base = prepared.effects, prepared.base
     if (effects is None) != (request.collinearity is None):
@@ -293,7 +301,9 @@ def _numeric_start(
     return Start(rows, immutable_array(outcome), fixed, ledger)
 
 
-def _start_rows(prepared: PreparedFrame, request: SampleRequest) -> Start:
+def _start_rows(
+    prepared: PreparedFrame, request: SampleRequest, *, own_data: bool = False
+) -> Start:
     """The existing order/weight/block start, shared without changing any operation."""
     effects, base = prepared.effects, prepared.base
     if (effects is None) != (request.collinearity is None):
@@ -302,8 +312,16 @@ def _start_rows(prepared: PreparedFrame, request: SampleRequest) -> Start:
     data = _regression_data(base.inputs, rows.positions)
     outcome = np.zeros(rows.nobs)
     outcome[rows.positions] = data.y
-    fixed = None if effects is None else effects.fixed(rows.positions)
+    fixed = None
+    if effects is not None:
+        fixed = (
+            _owned_fixed(effects, rows.positions, _encoder=_integer_key_codes)
+            if own_data
+            else effects.fixed(rows.positions)
+        )
     ledger = ledger_of(rows, base.missing, replicas_of(data, rows))
+    if own_data:
+        return OwnedStart(rows, immutable_array(outcome), fixed, ledger, data)
     return Start(rows, immutable_array(outcome), fixed, ledger)
 
 
@@ -502,6 +520,30 @@ class CollinearityInvocation:
     controls: DiagnosticControls | None
     mode: str
     analysis: CollinearityAnalysis
+
+    @classmethod
+    def _from_owned(
+        cls,
+        problem: CollinearityProblem,
+        controls: DiagnosticControls | None,
+        mode: str,
+        analysis: CollinearityAnalysis,
+    ) -> CollinearityInvocation:
+        """Bind the actual private result without serializing its own buffers."""
+        if not (
+            type(problem) is CollinearityProblem
+            and type(analysis) is CollinearityAnalysis
+            and analysis.problem is problem
+            and analysis.controls is controls
+            and analysis.mode == mode
+        ):
+            return cls(problem, controls, mode, analysis)
+        invocation = object.__new__(cls)
+        object.__setattr__(invocation, "problem", problem)
+        object.__setattr__(invocation, "controls", controls)
+        object.__setattr__(invocation, "mode", mode)
+        object.__setattr__(invocation, "analysis", analysis)
+        return invocation
 
     def __post_init__(self) -> None:
         """The analysis's own problem, controls and mode are this invocation's."""

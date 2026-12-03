@@ -48,8 +48,9 @@ def test_operator_allowance_declines_to_the_dense_fit():
             "controls": replace(default_cancelled_controls(), geometry_bytes=limit)
         },
     )
-    assert result.provenance.certified
-    assert result.provenance.status == "verified"
+    assert result.success
+    assert result.certificate is None
+    assert result.provenance.status == "converged"
     assert result.sample.count == int(kept.sum())
     assert np.isfinite(result.coef().to_numpy()).all()
     assert np.isfinite(result.vcov().to_numpy()).all()

@@ -533,6 +533,14 @@ def _add_retained_gram_tiles(
             ].T
 
 
+def _pair_assembly_available(design: CenteredDesign) -> bool:
+    """Whether either ordered-pair Gram kernel can pass the shared cost check."""
+    counts = design.structure.counts
+    p = design.n_columns
+    n_pairs = float(np.dot(counts, counts.astype(np.float64)))
+    return not (n_pairs > float(p) * p)
+
+
 def assembled_gram(
     design: CenteredDesign, *, max_bytes: int, work: AssemblyWork | None = None
 ) -> tuple[FloatArray, GeometryBudget, GeometryPasses] | None:
@@ -546,14 +554,27 @@ def assembled_gram(
     None where the pairs of rows number more than ``p**2`` (keeping pair buffers
     inside the already reserved ``p**2`` slots of :func:`geometry_budget`).
     """
+    return _assembled_gram(design, max_bytes=max_bytes, work=work, pair_available=None)
+
+
+def _assembled_gram(
+    design: CenteredDesign,
+    *,
+    max_bytes: int,
+    work: AssemblyWork | None,
+    pair_available: bool | None,
+) -> tuple[FloatArray, GeometryBudget, GeometryPasses] | None:
+    """Use the caller's fit-local decision when already evaluated for this design."""
     budget = reserve_geometry(design, max_bytes)
     if work is not None:
         work.attempts += 1
+    if pair_available is None:
+        pair_available = _pair_assembly_available(design)
+    if not pair_available:
+        return None
     structure, x = design.structure, design.centered_slopes
     p, k = design.n_columns, design.n_slopes
     counts = structure.counts
-    if float(np.dot(counts, counts.astype(np.float64))) > float(p) * p:
-        return None
     n_pairs = int(np.dot(counts.astype(np.int64), counts.astype(np.int64)))
     gram = np.zeros((p, p), dtype=np.float64)
     gram[:k, :k] = x.T @ x

@@ -594,6 +594,21 @@ def _owned_input(
     )
 
 
+def _owns_initial_native_grouping(grouping: Grouping) -> bool:
+    """Whether the native first encoding still owns these exact rows and blocks."""
+    if type(grouping) is not Derived or not _owned_source_original():
+        return False
+    source = grouping.source
+    return (
+        type(source) is Source
+        and "_native_columns" in vars(source)
+        and grouping.blocks is source.blocks
+        and type(grouping.positions) is np.ndarray
+        and grouping.positions.base is source.rows
+        and grouping.positions.shape == source.rows.shape
+    )
+
+
 def _owned_source_original() -> bool:
     """One existing-style identity boundary, not per-row reauthentication."""
     return (
@@ -640,6 +655,7 @@ _OWNED_SOURCE_GLOBALS = tuple(
         "_owned_encoded",
         "_owned_derived",
         "_owned_input",
+        "_owns_initial_native_grouping",
         "_owned_source_original",
         "_native_encoded",
         "_native_source_parts",

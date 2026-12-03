@@ -29,6 +29,7 @@ from powermean.solve.absorbed_certificate_scale import (
     CovarianceRequest,
     EstimateRecord,
     FEScaleDetails,
+    FEScaleEvidence,
     FEScaleResult,
     IntegerArray,
     Kind,
@@ -38,6 +39,7 @@ from powermean.solve.absorbed_certificate_scale import (
     owned_estimate,
     owned_reported,
 )
+from powermean.solve.absorbed_convergence_records import FERequestedInference
 from powermean.solve.absorbed_scale_details import owned_record
 from powermean.solve.reported import ReportedScale
 
@@ -286,14 +288,19 @@ class RetainedInitialScaleCache:
 
 
 def snapshot_initial_scale(
-    scale: FEScaleResult,
+    scale: FEScaleResult | FERequestedInference,
     *,
     keep_influence: bool = True,
 ) -> RetainedInitialScaleCache:
     """Snapshot an admitted :class:`FEScaleResult` into an owned initial cache."""
-    ev = scale.evidence
+    ev: FEScaleEvidence | FERequestedInference
+    if isinstance(scale, FERequestedInference):
+        ev = scale
+        order = scale.order
+    else:
+        ev = scale.evidence
+        order = scale.input.order
     rep = ev.reported
-    order = scale.input.order
     if ev.details is not None:
         rep_cov = ev.details.reported_covariance
         cov_err = ev.details.covariance_error

@@ -19,7 +19,7 @@ from powermean.interface.fe_cancelled_result import CancelledResultBackend
 from powermean.model.variance import NB2Variance, PowerVariance
 from powermean.results.cancelled_retained import RetainedCancelledEnvelope
 from powermean.results.result import Result
-from powermean.systems.joint import JointEvaluation
+from powermean.systems.joint import JointEvaluation, JointReplay
 
 
 def _cancelled_envelope(fit: Result) -> RetainedCancelledEnvelope:
@@ -84,9 +84,8 @@ def _explicit_expected_sandwich(
 ) -> npt.NDArray[np.float64]:
     """Compute exact BBP expected bread ``factor * H_exp^-1 Omega H_exp^-1``."""
     retained = fit._retained
-    assert retained.certificate is not None
-    evaluation = retained.certificate.evaluation
-    assert isinstance(evaluation, JointEvaluation)
+    evaluation = retained.evaluation
+    assert isinstance(evaluation, (JointEvaluation, JointReplay))
     scale = retained.sample.order_scale
     h_theta = evaluation.information
     a_theta = np.linalg.inv(h_theta)
@@ -108,7 +107,7 @@ def _explicit_expected_sandwich(
 def test_cancelled_interior_power_keeps_gamma_initializer_root() -> None:
     """#23 routing is held: tau=1.5 keeps the 72c77f3 Gamma-initialized root.
 
-    20-row multiple-root witness: the zero start selects another
+    Codex's 20-row multiple-root witness: the zero start selects another
     certified root (x = 0.6077), so the default route must stay unchanged until
     the root-selection policy is decided.
     """
@@ -127,7 +126,7 @@ def test_cancelled_interior_power_keeps_gamma_initializer_root() -> None:
             cluster="g",
             ssc="none",
         )
-    assert fit.provenance.certified
+    assert fit.provenance.status == "converged"
     np.testing.assert_allclose(fit.coef().to_numpy(), [7.64206651], rtol=0, atol=1e-7)
     env = _cancelled_envelope(fit)
     assert env.initializer is not None
@@ -181,7 +180,8 @@ def test_ordinary_expected_bread_matches_explicit_fisher_and_joint_fe(
         vcov="HC0",
         bread="expected",
     )
-    assert fit_hc0.provenance.certified
+    assert fit_hc0.success
+    assert fit_hc0.certificate is None
     assert fit_hc0.provenance.covariance is not None
     assert fit_hc0.provenance.covariance["method"] == "HC0"
     assert fit_hc0.provenance.covariance["bread"] == "expected"
@@ -313,12 +313,14 @@ def test_ordinary_expected_bread_iols_logols_weights_views_and_cache() -> None:
         vcov="HC0",
         bread="expected",
     )
-    assert fit_nb2_hc0.provenance.certified
+    assert fit_nb2_hc0.success
+    assert fit_nb2_hc0.certificate is None
     np.testing.assert_allclose(
         fit_nb2_hc0.vcov(), _explicit_expected_sandwich(fit_nb2_hc0), rtol=1e-12, atol=0
     )
     fit_lin_hc1 = pm.logols("y ~ 1 + x1 + x2", df, vcov="HC1", bread="expected")
-    assert fit_lin_hc1.provenance.certified
+    assert fit_lin_hc1.success
+    assert fit_lin_hc1.certificate is None
 
     # Log-OLS (omega=0): observed and expected breads coincide.
     fit_lin = pm.logols("y ~ 1 + x1 + x2", df, vcov="robust", bread="expected")
@@ -409,7 +411,7 @@ def test_inference_round_trip_conditioned_qr_and_route_boundaries() -> None:
         "z ~ t",
         cond_df,
         weights="w",
-        start=np.zeros(2),
+        start=np.zeros(2), certification="full",
         vcov="robust",
         ssc="none",
         bread="expected",
@@ -417,7 +419,7 @@ def test_inference_round_trip_conditioned_qr_and_route_boundaries() -> None:
     assert fit_qr.provenance.certified
     np.testing.assert_allclose(fit_qr.vcov(), inf_ref.T @ inf_ref, rtol=1e-8, atol=0)
     obs_qr = pm.gpml(
-        "z ~ t", cond_df, weights="w", start=np.zeros(2), vcov="robust", ssc="none"
+        "z ~ t", cond_df, weights="w", start=np.zeros(2), certification="full", vcov="robust", ssc="none"
     )
     np.testing.assert_allclose(
         obs_qr.vcov("robust", ssc="none", bread="expected"),
@@ -431,7 +433,7 @@ def test_inference_round_trip_conditioned_qr_and_route_boundaries() -> None:
         "z ~ t",
         cond_df,
         weights="w",
-        start=np.zeros(2),
+        start=np.zeros(2), certification="full",
         cluster="pair",
         ssc="none",
         bread="expected",
@@ -444,7 +446,7 @@ def test_inference_round_trip_conditioned_qr_and_route_boundaries() -> None:
         "z ~ t",
         cond_df_42,
         weights="w",
-        start=np.zeros(2),
+        start=np.zeros(2), certification="full",
         vcov="robust",
         bread="expected",
         tau=1.0,
@@ -501,7 +503,7 @@ def _overflow_panel(rows: int) -> pd.DataFrame:
 
 @pytest.mark.parametrize("vcov", ["robust", "HC0"])
 def test_expected_bread_replays_overflowing_working_influence(vcov: str) -> None:
-    """r/H ~ 2^1029 in working units, reported variance 2^999."""
+    """Codex P2 witness: r/H ~ 2^1029 in working units, reported variance 2^999."""
     df = _overflow_panel(2)
     options: dict[str, Any] = {"omega": 1.0, "tau": 1.5, "offset": "o", "ssc": "none"}
     with warnings.catch_warnings():
@@ -509,7 +511,8 @@ def test_expected_bread_replays_overflowing_working_influence(vcov: str) -> None
         fit = pm.fit("y ~ 0 + x", df, vcov=vcov, bread="expected", **options)
         base = pm.fit("y ~ 0 + x", df, **options)
         retained = base.vcov(vcov, bread="expected", ssc="none")
-    assert fit.provenance.certified
+    assert fit.success
+    assert fit.certificate is None
     np.testing.assert_array_equal(fit.coef().to_numpy(), [0.0])
     np.testing.assert_allclose(
         fit.vcov().to_numpy()[0, 0], 2.0**999, rtol=1e-12, atol=0.0
@@ -520,7 +523,8 @@ def test_expected_bread_replays_overflowing_working_influence(vcov: str) -> None
     )
     assert fit.vcov().to_numpy()[0, 0] == retained.to_numpy()[0, 0]
     # The observed bread and its public influence rows are unchanged.
-    assert base.provenance.certified
+    assert base.success
+    assert base.certificate is None
     assert np.isfinite(base.influence().to_numpy()).all()
 
 
@@ -538,7 +542,8 @@ def test_expected_bread_cluster_replays_overflowing_influence(
         fit = pm.fit("y ~ 0 + x", df, vcov=spec, bread="expected", **options)
         base = pm.fit("y ~ 0 + x", df, vcov=spec, **options)
         retained = base.vcov(spec, bread="expected", ssc="none")
-    assert fit.provenance.certified
+    assert fit.success
+    assert fit.certificate is None
     np.testing.assert_allclose(
         fit.vcov().to_numpy()[0, 0], ratio * 2.0**999, rtol=1e-12, atol=0.0
     )

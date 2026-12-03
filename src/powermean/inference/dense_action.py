@@ -6,7 +6,7 @@ import numpy as np
 from scipy.linalg import solve_triangular
 
 from powermean.model.variance import FloatArray, _finite_result
-from powermean.systems.joint import JointEvaluation
+from powermean.systems.joint import JointEvaluation, JointReplay
 
 # A direct solve at this condition can lose half the working digits. This
 # selects an evaluation of the same inverse action after its usual rank check.
@@ -21,7 +21,7 @@ def needs_orthogonal_action(jacobian: FloatArray, mapping: FloatArray) -> bool:
 
 def orthogonal_rows(
     design: FloatArray,
-    evaluation: JointEvaluation,
+    evaluation: JointEvaluation | JointReplay,
     *,
     expected: bool,
     factors: tuple[FloatArray, FloatArray] | None = None,

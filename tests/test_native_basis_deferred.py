@@ -232,7 +232,7 @@ def test_a_compiled_fit_with_the_large_block_last_runs_no_python_kernel(
     data = threeway_data("wz2", countries=25, years=6)
     for order in ((1, 2, 0), (0, 1, 2)):
         formula = _reordered(data.formula, order)
-        options: dict[str, Any] = {"omega": 1.0, "tau": tau, "cluster": "pair"}
+        options: dict[str, Any] = {"omega": 1.0, "tau": tau, "cluster": "pair", "certification": "full"}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             reference = pm.fit(formula, data.frame, **options, **_PYTHON)
@@ -258,6 +258,7 @@ def test_retained_expected_covariance_only_materializes_basis_on_fallback() -> N
     fit = pm.fit(
         _reordered(data.formula, (1, 2, 0)),
         data.frame,
+        certification="full",
         tau=1.5,
         vcov="robust",
         retain=("exporter", "importer"),

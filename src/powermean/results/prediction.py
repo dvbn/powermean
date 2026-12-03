@@ -58,9 +58,12 @@ from powermean.model.order import IndexArray
 from powermean.model.variance import FloatArray
 from powermean.results import naming
 
-PredictionKind = Literal["power_mean", "fixed_effects", "residual"]
-PREDICTION_KINDS: tuple[PredictionKind, ...] = (
+PredictionKind = Literal["power_mean", "raw_outcome", "fixed_effects", "residual"]
+type PublicPredictionKind = Literal[PredictionKind, "expected_outcome"]
+PREDICTION_KINDS: tuple[PublicPredictionKind, ...] = (
     "power_mean",
+    "expected_outcome",
+    "raw_outcome",
     "fixed_effects",
     "residual",
 )
@@ -69,9 +72,9 @@ PREDICTION_KEYWORDS: tuple[str, ...] = ("type",)
 
 
 class PredictionOptions(TypedDict, total=False):
-    """Choose fitted power means, normalized FE levels, or response residuals."""
+    """Choose fitted means, raw-outcome predictions, FE levels, or residuals."""
 
-    type: PredictionKind
+    type: PublicPredictionKind
 
 
 type Prediction = pd.Series[float] | dict[str, pd.Series[float]]
@@ -92,7 +95,7 @@ def prediction_kind(options: Mapping[str, object]) -> PredictionKind:
     kind = options.get("type", DEFAULT_PREDICTION)
     for valid in PREDICTION_KINDS:
         if kind == valid:
-            return valid
+            return "raw_outcome" if valid == "expected_outcome" else valid
     raise SpecificationError(
         "specification.invalid_value",
         {
@@ -220,7 +223,7 @@ def prediction_data(data: pd.DataFrame | None, kind: PredictionKind) -> None:
     """Only fitted means can take a replacement covariate frame."""
     if data is not None and not isinstance(data, pd.DataFrame):
         raise TypeError("data must be a pandas DataFrame")
-    if data is not None and kind != "power_mean":
+    if data is not None and kind not in ("power_mean", "raw_outcome"):
         raise SpecificationError(
             "specification.invalid_value",
             {
@@ -252,12 +255,8 @@ def slope_index(matrix: FloatArray, beta: FloatArray) -> FloatArray:
     return index
 
 
-def check_fitted_groups(
-    data: pd.DataFrame,
-    labels: pd.Index[Any],
-    blocks: Iterable[tuple[tuple[str, ...], Iterable[object], IndexArray]],
-) -> None:
-    """When FE identifiers are provided, verify their original row membership."""
+def check_fitted_rows(data: pd.DataFrame, labels: pd.Index[Any]) -> None:
+    """Verify the retained labels in order before evaluating counterfactuals."""
     if not data.index.equals(labels):
         raise SpecificationError(
             "specification.invalid_value",
@@ -269,6 +268,31 @@ def check_fitted_groups(
         )
     if not data.columns.is_unique:
         raise ValueError("counterfactual data must have unique column names")
+
+
+def check_fitted_membership(
+    data: pd.DataFrame, name: str, expected: pd.Index[Any]
+) -> None:
+    """Compare one supplied fixed-effect column to its fitted row identifiers."""
+    supplied = pd.Index(_column(data, name), dtype=object, tupleize_cols=False)
+    if not expected.equals(supplied):
+        raise SpecificationError(
+            "specification.invalid_value",
+            {
+                "argument": name,
+                "value": "different fixed-effect identifiers",
+                "valid": "the fitted identifiers in retained row order",
+            },
+        )
+
+
+def check_fitted_groups(
+    data: pd.DataFrame,
+    labels: pd.Index[Any],
+    blocks: Iterable[tuple[tuple[str, ...], Iterable[object], IndexArray]],
+) -> None:
+    """When FE identifiers are provided, verify their original row membership."""
+    check_fitted_rows(data, labels)
     for names, levels, codes in blocks:
         for position, name in enumerate(names):
             if name not in data:
@@ -279,16 +303,7 @@ def check_fitted_groups(
             expected = pd.Index(list(values), dtype=object, tupleize_cols=False).take(
                 codes
             )
-            supplied = pd.Index(_column(data, name), dtype=object, tupleize_cols=False)
-            if not expected.equals(supplied):
-                raise SpecificationError(
-                    "specification.invalid_value",
-                    {
-                        "argument": name,
-                        "value": "different fixed-effect identifiers",
-                        "valid": "the fitted identifiers in retained row order",
-                    },
-                )
+            check_fitted_membership(data, name, expected)
 
 
 def counterfactual_index(
@@ -406,16 +421,45 @@ def fitted_series(
     counterfactual: bool = False,
 ) -> pd.Series[float]:
     """A fitted mean from the transformed or log-outcome index."""
-    with np.errstate(over="ignore", invalid="ignore"):
-        index = q if omega == 0 else q / omega
-    if np.any(np.isfinite(q) & ~np.isfinite(index)):
-        raise FloatingPointError("a prediction index is not representable in float64")
+    index = q
+    if omega not in (0.0, 1.0):
+        with np.errstate(over="ignore", invalid="ignore"):
+            index = q / omega
+        if np.any(np.isfinite(q) & ~np.isfinite(index)):
+            raise FloatingPointError(
+                "a prediction index is not representable in float64",
+            )
     series = pd.Series(
         exp_index(index, boundary=boundary),
         index=labels.copy(deep=True),
         name="power_mean",
     )
     series.attrs.update(label=naming.prediction_label(omega), omega=omega)
+    if counterfactual:
+        series.attrs["counterfactual"] = True
+    return series
+
+
+def raw_outcome_series(
+    index: FloatArray,
+    labels: pd.Index[Any],
+    *,
+    boundary: bool = False,
+    counterfactual: bool = False,
+) -> pd.Series[float]:
+    """Convert an original-scale log index to a labeled raw-outcome prediction."""
+    return raw_outcome_values(
+        exp_index(index, boundary=boundary), labels.copy(deep=True),
+        counterfactual=counterfactual,
+    )
+
+
+def raw_outcome_values(
+    fitted: FloatArray, labels: pd.Index[Any], *, counterfactual: bool = False
+) -> pd.Series[float]:
+    """Label fitted values already expressed on the original outcome scale."""
+    series = pd.Series(fitted, index=labels, name="expected_outcome")
+    series.attrs["label"] = "raw-outcome prediction"
     if counterfactual:
         series.attrs["counterfactual"] = True
     return series

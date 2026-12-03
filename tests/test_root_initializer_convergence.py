@@ -46,12 +46,20 @@ def test_initializer_has_convergence_history_and_no_certificate(
         tau=tau,
         cluster="pair",
         ssc="none",
+        on_failure="return",
         solver_options={
             "absorbed_options": {"absorbed": organization},
             "gradient_tol": gradient_tol,
         },
     )
-    assert fit.provenance.certified
+    if gradient_tol == 1e-4:
+        assert not fit.success and fit.provenance.status == "equation_check_failed"
+        failed, = [x for x in fit.provenance.convergence["equations"] if x["name"] == "all original fixed-effect levels"]
+        assert failed["residual"] > failed["bound"]
+    else:
+        assert fit.success, fit.provenance.status
+        assert fit.provenance.status == "converged"
+    assert fit.certificate is None
     (candidate,) = seen
     start = candidate.initializer
     assert start.converged
@@ -147,7 +155,9 @@ def test_foreign_index_initializer_binds_its_recovered_effects(
 
     if damage is None:
         result = fit()
-        assert result.provenance.certified
+        assert result.success, result.provenance.status
+        assert result.provenance.status == "converged"
+        assert result.certificate is None
         assert np.isfinite(result.coef()).all()
     else:
         with pytest.raises(ValueError, match=absorbed_binding.UNBOUND):

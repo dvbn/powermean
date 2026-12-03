@@ -35,7 +35,7 @@ def test_conditioned_named_covariance_matches_group_equations(tau, omega, bread)
     reference = influence.T @ influence / omega**2
     with pytest.warns(pm.CoverageWarning) if tau == .7 else nullcontext():
         fit = pm.fit("y ~ t", data, weights="w", omega=omega, tau=tau,
-                     start=np.zeros(2), vcov="HC0", bread=bread, ssc="none")
+                     start=np.zeros(2), certification="full", vcov="HC0", bread=bread, ssc="none")
     assert fit.provenance.certified
     np.testing.assert_array_equal(fit.sample.positions, np.arange(len(data)))
     np.testing.assert_allclose(fit.predict(), 1., rtol=0, atol=1e-11)
@@ -49,7 +49,7 @@ def test_conditioned_robust_and_cluster_use_the_same_influences(weight_type):
     scale = np.sqrt(data.w.to_numpy())[:, None] if weight_type == "frequency" else 1.
     replicated = influence / scale
     reference = replicated.T @ replicated
-    opts = dict(weights="w", weight_type=weight_type, omega=1., tau=1., start=np.zeros(2))
+    opts = dict(certification="full", weights="w", weight_type=weight_type, omega=1., tau=1., start=np.zeros(2))
     robust = pm.fit("z ~ t", data, **opts, vcov="robust", ssc="none")
     np.testing.assert_allclose(robust.vcov(), reference, rtol=1e-8, atol=0)
     np.testing.assert_allclose(robust.vcov("HC0", ssc="none"), reference, rtol=1e-8, atol=0)
@@ -62,7 +62,7 @@ def test_conditioned_robust_and_cluster_use_the_same_influences(weight_type):
 
 def test_conditioned_covariance_keeps_the_outer_rank_refusal():
     data, _ = _panel(42)
-    result = pm.fit("z ~ t", data, weights="w", start=np.zeros(2), vcov="HC0",
+    result = pm.fit("z ~ t", data, weights="w", start=np.zeros(2), certification="full", vcov="HC0",
                     bread="expected", tau=1., on_failure="return")
     assert result.provenance.status == "singular_system"
 
@@ -82,7 +82,8 @@ def test_conditioned_covariance_preserves_admitted_signed_cancellation(covarianc
     with pytest.warns(pm.CoverageWarning):
         fitted = pm.fit("y ~ 0 + l + r", frame, weights="w", start=np.zeros(2),
                         tau=.5, vcov=covariance, ssc="none")
-    assert fitted.provenance.certified
+    assert fitted.success
+    assert fitted.certificate is None
     np.testing.assert_array_equal(fitted.sample.positions, np.arange(len(frame)))
     np.testing.assert_array_equal(fitted.predict(), np.ones(len(frame)))
     np.testing.assert_allclose(fitted.influence(), influence, rtol=1e-12, atol=0)
@@ -107,7 +108,8 @@ def test_conditioned_covariance_ignores_curvature_on_zero_design_row():
         with pytest.warns(pm.CoverageWarning):
             fitted = pm.fit("y ~ 0 + x + z", data, start=np.zeros(2), tau=.5,
                             vcov="HC0", ssc="none")
-        assert fitted.provenance.certified
+        assert fitted.success
+        assert fitted.certificate is None
         np.testing.assert_array_equal(fitted.sample.positions, np.arange(len(data)))
         np.testing.assert_array_equal(fitted.predict(), np.ones(len(data)))
         np.testing.assert_allclose(fitted.vcov(), influence.T @ influence, rtol=1e-8, atol=0)

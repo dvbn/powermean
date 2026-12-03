@@ -124,6 +124,14 @@ __all__ = [
 ]
 
 
+@dataclass(frozen=True, slots=True)
+class RetainedIolsWork:
+    """Work reported directly by the joint IOLS solver."""
+
+    map_evaluations: int
+    projection_fallbacks: tuple[str, ...]
+
+
 @dataclass(frozen=True)
 class RetainedHistorySnapshot:
     """Detached snapshot of an admitted ``CandidateHistory`` across all four routes."""
@@ -146,7 +154,7 @@ class RetainedHistorySnapshot:
     unreached: tuple[str, ...]
     alarm: RetainedAlarm | None
     trigger: RetainedTriggerSnapshot | None
-    work: SolveWork | IndexWork | LinearWork | AbsorbedRootWork
+    work: SolveWork | IndexWork | LinearWork | AbsorbedRootWork | RetainedIolsWork
     timing: Timing | None
     point: RetainedPointSnapshot | None
     linear_state: RetainedLinearState | None

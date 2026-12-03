@@ -87,13 +87,17 @@ from powermean._prepare.compose import _owned_index
 from powermean.data.request_values import OMITTED, choice, given
 from powermean.data.specs import Estimator
 from powermean.effects.targets import (
-    CovarianceProjection, IntervalKind, ReportingContext, ReportingPoint, rounded_coordinate,
+    CovarianceProjection,
+    IntervalKind,
+    ReportingContext,
+    ReportingPoint,
+    rounded_coordinate,
 )
 from powermean.errors import ConvergenceError, SpecificationError
 from powermean.model.log_affine import AffinePoint
 from powermean.model.represented_point import response_residuals
 from powermean.model.variance import FloatArray
-from powermean.results import covariance, naming, prediction
+from powermean.results import citations, covariance, naming, prediction
 from powermean.results.absorbed_owned import RetainedCertificateSnapshot
 from powermean.results.active_covariance import (
     answer,
@@ -120,7 +124,7 @@ from powermean.results.owned import (
     owned_linear,
 )
 from powermean.results.prediction import Prediction, PredictionOptions, prediction_kind
-from powermean.results.provenance import Provenance, provenance
+from powermean.results.provenance import Provenance, _frozen, provenance
 from powermean.results.restriction_reporting import (
     CombinationResult,
     RestrictionResult,
@@ -132,9 +136,9 @@ from powermean.results.restriction_reporting import (
 from powermean.results.retained import AnyCertificate, CovarianceRecord, RetainedFit
 from powermean.results.retained_gamma import RetainedGammaResult
 from powermean.results.sample import SampleView
-from powermean.results.summary import render
+from powermean.results.summary import convergence_text, render
+from powermean.results.table_frame import cite_frame
 from powermean.solve.cancelled_records import CancelledCertificate
-from powermean.solve.certificate import Certificate
 from powermean.solve.iols.normalization import IolsScaleFailure
 
 if TYPE_CHECKING:
@@ -226,6 +230,22 @@ class Result:
                         "retained must be a RetainedFit or a fixed-effect backend"
                     ) from error
                 raise
+            covariance_record = self._provenance.covariance or {}
+            bias = self._provenance.options.get("bias_correction")
+            if (
+                covariance_record.get("adjustment") == "wz"
+                or (
+                    isinstance(bias, Mapping)
+                    and bias.get("method") == "wz"
+                    and bias.get("status") == "applied"
+                )
+            ):
+                self._provenance = replace(
+                    self._provenance,
+                    references=(
+                        *self._provenance.references, citations.REGISTRY[citations.WZ]
+                    ),
+                )
 
     @property
     def _retained(self) -> RetainedFit:
@@ -261,6 +281,11 @@ class Result:
         certificate = retained.certificate
         return None if certificate is None else owned_any_certificate(certificate)
 
+    @property
+    def success(self) -> bool:
+        """Whether the fitted point was admitted under its requested policy."""
+        return self._retained.admitted if self._fe is None else self._fe.success
+
     def _indefinite_root(self) -> bool:
         """Whether the fit is a certified root of indefinite curvature (ruling 78).
 
@@ -285,6 +310,17 @@ class Result:
     def provenance(self) -> Provenance:
         """What ran."""
         return self._provenance
+
+    def _record_gppml(self, record: Mapping[str, object]) -> None:
+        """Bind the observed variance stages before returning the fit."""
+        provenance = self._provenance
+        references = provenance.references
+        reference = citations.REGISTRY[citations.GPPML]
+        if reference not in references:
+            references = (*references, reference)
+        self._provenance = replace(
+            provenance, gppml=_frozen(record), references=references
+        )
 
     # ---------------------------------------------------------------- gates
 
@@ -323,6 +359,21 @@ class Result:
             last_state = detached_record(retained.sample_failure)
         identifier = "convergence.not_certified"
         fields: dict[str, object] | None = None
+        if retained.certification == "convergence":
+            if retained.inference_failure is not None:
+                identifier = "convergence.inference_failed"
+                detail = retained.inference_failure
+            elif retained.convergence is not None:
+                identifier = ("convergence.equation_check_failed" if status == "equation_check_failed"
+                              else "convergence.not_converged")
+                detail = retained.convergence.message
+            else:
+                identifier = "convergence.not_converged"
+                detail = getattr(retained.failure, "message", None) or status
+            fields = {"reason": detail}
+        if retained.unusable_coefficients:
+            identifier = "convergence.unusable_covariance"
+            fields = {"coefficients": messages.format_keys(retained.unusable_coefficients)}
         selected_certificate = retained.certificate
         if (
             selected_certificate is not None
@@ -372,7 +423,7 @@ class Result:
         retained = self._retained
         if retained.estimator.route == "linear" and retained.status is None:
             raise self._linear_refusal(need)
-        if not retained.certified:
+        if not retained.admitted:
             raise self._withheld()
         if retained.default is None:
             raise self._withheld()
@@ -454,7 +505,8 @@ class Result:
             record.reported,
             record.distribution,
             self.estimator.mean.omega,
-            point=ReportingPoint(str(self._retained.status)),
+            point=(ReportingPoint("converged", "converged uncorrected point", "converged uncorrected point")
+                   if self._retained.status == "converged" else ReportingPoint(str(self._retained.status))),
             metadata=record.to_dict(),
             exact_beta=() if point is None else point.exact,
             beta_radius=radius,
@@ -664,6 +716,8 @@ class Result:
         ----------
         spec, ssc, bread
             The request, as :meth:`vcov` takes it.
+            On a paired G-PPML result, ``"fixed_shape"`` and
+            ``"estimated_shape"`` select the two stored fit-time covariances.
 
         Returns
         -------
@@ -681,15 +735,40 @@ class Result:
         ConvergenceError, SpecificationError
             As :meth:`vcov`.
         """
+        self._shape_covariance_request(spec)
         if self._fe is not None:
             fe_keywords(ssc, bread)
-            return Result(self._fe.with_vcov(spec))
+            view = Result(self._fe.with_vcov(spec))
+            if self.provenance.gppml is not None:
+                stage = dict(self.provenance.gppml)
+                if view.provenance.covariance is not None:
+                    mode = view.provenance.covariance.get("variance_covariance")
+                    if mode is not None:
+                        stage["variance_covariance"] = mode
+                view._record_gppml(stage)
+            return view
         default = self._certified_default("a covariance")
         record = answer(self._retained, default, spec, ssc=ssc, bread=bread)
         view = copy.copy(self)
         view._view = record
         view._provenance = view_provenance(self._provenance, record)
         return view
+
+    def _shape_covariance_request(self, spec: object) -> None:
+        """Give an explicit availability error for a named G-PPML covariance view."""
+        if not isinstance(spec, str) or spec not in ("fixed_shape", "estimated_shape"):
+            return
+        stage = self.provenance.gppml
+        if stage is not None and not stage.get("variance_covariance_available"):
+            raise SpecificationError(
+                "specification.unsupported_inference",
+                {
+                    "method": spec,
+                    "case": stage.get(
+                        "variance_covariance_reason", "no paired G-PPML covariance",
+                    ),
+                },
+            )
 
     def vcov(
         self, spec: object = None, *, ssc: object = OMITTED, bread: object = OMITTED
@@ -747,16 +826,39 @@ class Result:
             estimation sample, ``"psd"`` outside a signed multiway request, a request
             that needs the discarded influence contributions, HC1 with ``N = K``, a
             second correction beside a named method, structural unit leverage.
+
+        Notes
+        -----
+        A paired G-PPML result accepts ``"fixed_shape"`` and ``"estimated_shape"``
+        for the stored fit-time covariances. A matching explicit request keeps
+        the selected shape treatment. Requests for a different covariance use
+        their ordinary fixed-shape calculation. The table attributes identify
+        which calculation supplied the covariance.
         """
+        self._shape_covariance_request(spec)
         if self._fe is not None:
             fe_keywords(ssc, bread)
-            return self._fe.vcov(spec)
-        default = self._certified_default("a covariance")
-        if spec is None and not given(ssc) and not given(bread):
-            record = default if self._view is None else self._view
+            frame = self._fe.vcov(spec)
         else:
-            record = answer(self._retained, default, spec, ssc=ssc, bread=bread)
-        return covariance.frame(record, self._retained.names)
+            default = self._certified_default("a covariance")
+            if spec is None and not given(ssc) and not given(bread):
+                record = default if self._view is None else self._view
+            else:
+                record = answer(self._retained, default, spec, ssc=ssc, bread=bread)
+            frame = covariance.frame(record, self._retained.names)
+        stage = self.provenance.gppml
+        if stage is not None:
+            frame.attrs.setdefault("variance_covariance", "fixed_shape")
+            reason = stage.get("variance_covariance_reason")
+            if reason is not None:
+                frame.attrs["variance_covariance_reason"] = reason
+            derivative = stage.get("variance_covariance_pilot_derivative")
+            if (
+                derivative is not None
+                and frame.attrs["variance_covariance"] == "estimated_shape"
+            ):
+                frame.attrs["variance_covariance_pilot_derivative"] = derivative
+        return cite_frame(frame)
 
     def confint(self, level: float = 0.95) -> pd.DataFrame:
         """The intervals ``beta_j -/+ q se_j`` of the active covariance.
@@ -774,10 +876,12 @@ class Result:
             covariance's reference: normal, or ``t`` with its degrees of freedom.
         """
         if self._fe is not None:
-            return self._fe.confint(level)
+            return cite_frame(self._fe.confint(level))
         table = self.tidy(level)
         frame = table[["conf_low", "conf_high"]].to_numpy(dtype=np.float64)
-        return pd.DataFrame(frame, index=self._names(), columns=["lower", "upper"])
+        return cite_frame(
+            pd.DataFrame(frame, index=self._names(), columns=["lower", "upper"])
+        )
 
     def tidy(self, level: float = 0.95) -> pd.DataFrame:
         """One row per coefficient: estimate, standard error, ratio, p-value, interval.
@@ -797,7 +901,7 @@ class Result:
             degrees of freedom.
         """
         if self._fe is not None:
-            return self._fe.tidy(level)
+            return cite_frame(self._fe.tidy(level))
         quantile = normal_quantile(level)
         record = self._active("an interval")
         estimate = np.array(self._beta())
@@ -820,7 +924,7 @@ class Result:
                 lower[j] = rounded_coordinate(point.exact[j] - Fraction(half[j]))
                 upper[j] = rounded_coordinate(point.exact[j] + Fraction(half[j]))
         status = np.where(usable, "ok", np.where(errors == 0, "degenerate", "missing"))
-        return pd.DataFrame(
+        table = pd.DataFrame(
             {
                 "term": list(self._retained.names),
                 "estimate": estimate,
@@ -832,32 +936,50 @@ class Result:
                 "inference": status.astype(object),
             }
         )
+        return cite_frame(table)
 
     def summary(self, level: float = 0.95) -> str:
-        """The printed summary, as text; no warning."""
-        if self._fe is not None:
-            return self._fe.summary(level)
-        normal_quantile(level)  # the level is checked whether or not a table forms
-        retained = self._retained
-        table: pd.DataFrame | None = None
-        beta: pd.Series[float] | None = None
-        record: CovarianceRecord | SaturatedCovariance | None = None
-        if retained.certified and retained.default is not None:
-            record = self._active("an interval")
+        """Format the fitted point and the active retained inference."""
+        record = self.provenance
+        success = self.success
+        table = None
+        beta = None
+        if success and (self._fe is not None or record.covariance is not None):
             table = self.tidy(level)
-        elif retained.theta is not None and np.isfinite(retained.theta).all():
-            beta = self.coef()
+        else:
+            normal_quantile(level)
+            if self._fe is None:
+                theta = self._retained.theta
+                if theta is not None and np.isfinite(theta).all():
+                    beta = self.coef()
+        notes = []
+        check = record.convergence or {}
+        inference_failure = check.get("inference_failure")
+        if inference_failure is None and self._fe is None:
+            inference_failure = self._retained.inference_failure
+        if inference_failure:
+            notes.append(f"Inference unavailable ({inference_failure}).")
+        if self._indefinite_root():
+            notes.append("The selected root has indefinite curvature.")
+        bias = record.options.get("bias_correction")
+        if isinstance(bias, Mapping) and bias.get("reason"):
+            notes.append(f"Bias correction unavailable ({bias['reason']}).")
         return render(
-            retained,
-            self._provenance,
-            table=table,
+            record,
+            self.sample,
+            table,
+            level,
+            outcome=str(record.formula["outcome"]),
+            convergence=convergence_text(record, success),
             beta=beta,
-            level=level,
-            record=record,
+            notes=tuple(notes),
         )
 
     def influence(self, *, unit: InfluenceUnit = "sampling") -> pd.DataFrame:
         """The coefficient influences ``A s_u`` on the reported scale.
+
+        For G-PPML these are the final mean-stage influences with variance held
+        fixed. The estimated-shape covariance also uses the other stage scores.
 
         Parameters
         ----------
@@ -877,33 +999,39 @@ class Result:
             to the first-order change of ``beta`` (sum normalization); frequency
             weights give one row per stored row.  After cancellation, one row per
             cancelled group unless ``unit="row"``; the rows are those of the
-            certified uncorrected root, also after a coefficient correction.
+            admitted uncorrected root, also after a coefficient correction.
 
         Raises
         ------
         ConvergenceError
-            The point is not certified.
+            The point did not pass the requested admission checks.
         SpecificationError
             The influence contributions were discarded (``keep_influence=False``), a
             bare linear candidate has no certificate, or ``unit`` is neither value.
         """
         by_row = choice("unit", unit, INFLUENCE_UNITS) == "row"
         if self._fe is not None:
-            return self._fe.influence_rows() if by_row else self._fe.influence()
+            table = self._fe.influence_rows() if by_row else self._fe.influence()
+            if self.provenance.gppml is not None:
+                table.attrs["variance_covariance"] = "fixed_shape"
+            return cite_frame(table)
         self._certified_default("an influence")
         retained = self._retained
-        influence = retained.influence
+        influence = retained.observed_influence
         if influence is None:
             raise SpecificationError(
                 "specification.influence_discarded", {"request": "the influences"}
             )
         rows = covariance.influences(influence, retained.sample.order_scale)
         positions = retained.sample.positions[influence.units.identifiers]
-        return pd.DataFrame(
+        table = pd.DataFrame(
             np.array(rows),
             index=pd.Index(positions.tolist(), name="position"),
             columns=self._names(),
         )
+        if self.provenance.gppml is not None:
+            table.attrs["variance_covariance"] = "fixed_shape"
+        return cite_frame(table)
 
     def fixef(self) -> dict[str, pd.Series[float]]:
         """The normalized absorbed fixed effects per block on the reported scale."""
@@ -923,7 +1051,9 @@ class Result:
     @overload
     def predict(
         self, data: pd.DataFrame | None = None, *,
-        type: Literal["power_mean", "residual"] = "power_mean",
+        type: Literal[
+            "power_mean", "expected_outcome", "raw_outcome", "residual"
+        ] = "power_mean",
     ) -> pd.Series[float]: ...
 
     @overload
@@ -934,7 +1064,14 @@ class Result:
     def predict(
         self, data: pd.DataFrame | None = None, **options: Unpack[PredictionOptions]
     ) -> Prediction:
-        """Fitted power means, fixed-effect levels, or response residuals."""
+        """Predict power means, raw outcomes, fixed-effect levels, or residuals.
+
+        Nonlinear fixed-effect fits calibrate the combined index to the original
+        response for ``type="expected_outcome"``, holding the reported slopes fixed.
+        ``type="raw_outcome"`` is an alias.
+        Without fixed effects both mean views evaluate the fitted mean formula.
+        Log OLS exponentiates its linear fitted index for both mean views.
+        """
         if self._fe is not None:
             return self._fe.predict(data, **options)
         kind = prediction_kind(options)
@@ -944,21 +1081,25 @@ class Result:
         retained = self._retained
         if retained.estimator.route == "linear" and retained.status is None:
             raise self._linear_refusal("a prediction")
-        if not retained.certified:
+        if not retained.admitted:
             raise self._withheld()
         point = self._affine_point()
         beta = self._beta() if point is None else point.high
         sample = retained.sample
         precise = retained.represented_point
         if kind == "residual" and precise is not None:
-            assert isinstance(retained.certificate, Certificate)
-            evaluation = retained.certificate.evaluation
-            assert evaluation is not None
+            from powermean.systems.joint import JointEvaluation, JointReplay
+
+            evaluation = retained.evaluation
+            assert isinstance(evaluation, (JointEvaluation, JointReplay))
             residual = response_residuals(sample, evaluation, precise, self.estimator.variance)
             return prediction.residual_values(residual, self._sample.labels, sample.omega)
         if kind == "residual" and (retained.linear_offset_resolved or retained.linear_chart is not None):
-            assert retained.certificate is not None and retained.certificate.evaluation is not None
-            residual = retained.certificate.evaluation.residual
+            residual = retained.original_residual
+            if residual is None:
+                evaluation = retained.evaluation
+                assert evaluation is not None
+                residual = evaluation.residual
             return prediction.residual_series(
                 np.zeros_like(residual), residual, self._sample.labels, 0.0
             )
@@ -995,6 +1136,10 @@ class Result:
             )
         else:
             fitted = prediction.power_mean(matrix, beta, offset)
+        if kind == "raw_outcome":
+            return prediction.raw_outcome_values(
+                fitted, index, counterfactual=data is not None,
+            )
         series = pd.Series(fitted, index=index, name=kind)
         series.attrs["label"] = naming.prediction_label(retained.estimator.mean.omega)
         series.attrs["omega"] = retained.estimator.mean.omega

@@ -72,7 +72,9 @@ from powermean.fe.absorb_numeric import (
     Attempted,
     Coefficients,
     FreshCheck,
+    InputReductions,
     PreparedWeights,
+    _PresolveRows,
     added,
     candidate,
     checked_quotient,
@@ -86,6 +88,7 @@ from powermean.fe.absorb_numeric import (
     walk,
     weighted_inner,
 )
+from powermean.fe.groups import Grouping
 from powermean.fe.reductions import immutable_array
 from powermean.model.order import IndexArray
 from powermean.model.variance import FloatArray
@@ -244,10 +247,7 @@ def evaluate_point(
     coefficients: Coefficients,
     prepared: PreparedWeights,
     *,
-    _inputs: (
-        Callable[[FloatArray], Callable[[IndexArray, int, int], FloatArray] | None]
-        | None
-    ) = None,
+    _inputs: InputReductions | None = None,
 ) -> Point:
     """The residual ``Y - lift(a)`` and the fresh check of all blocks at it.
 
@@ -255,7 +255,11 @@ def evaluate_point(
     candidate exists then.  A range failure inside the check leaves a point without
     a check, its reason and the evaluations attempted recorded.
     """
-    residual = candidate(values, coefficients, prepared.grouping)
+    residual = (
+        candidate(values, coefficients, prepared.grouping, _inputs=_inputs)
+        if type(_inputs) is _PresolveRows and candidate is _INPUT_CANDIDATE
+        else candidate(values, coefficients, prepared.grouping)
+    )
     attempted = Attempted()
     try:
         check = (
@@ -351,10 +355,7 @@ def _operator(
     prepared: PreparedWeights,
     attempted: Attempted,
     *,
-    _inputs: (
-        Callable[[FloatArray], Callable[[IndexArray, int, int], FloatArray] | None]
-        | None
-    ) = None,
+    _inputs: InputReductions | None = None,
 ) -> Coefficients:
     """``A`` applied to ``rows``, as block coefficients: the literal symmetric walk.
 
@@ -369,16 +370,32 @@ def _operator(
     return coefficients
 
 
+def _recurrence_lift(
+    coefficients: Coefficients, grouping: Grouping, inputs: InputReductions | None
+) -> FloatArray:
+    if type(inputs) is _PresolveRows and lift is _INPUT_LIFT:
+        return lift(coefficients, grouping, _inputs=inputs)
+    return lift(coefficients, grouping)
+
+
+def _recurrence_inner(
+    prepared: PreparedWeights,
+    a: FloatArray,
+    b: FloatArray,
+    inputs: InputReductions | None,
+) -> FloatArray:
+    if type(inputs) is _PresolveRows and weighted_inner is _INPUT_INNER:
+        return weighted_inner(prepared, a, b, _inputs=inputs)
+    return weighted_inner(prepared, a, b)
+
+
 def _initialize(
     point: Point,
     active: IndexArray,
     prepared: PreparedWeights,
     attempted: Attempted,
     *,
-    _inputs: (
-        Callable[[FloatArray], Callable[[IndexArray, int, int], FloatArray] | None]
-        | None
-    ) = None,
+    _inputs: InputReductions | None = None,
 ) -> tuple[Recurrence, str | None]:
     """``r = A z``, ``p = r``, ``rho = <r, r>_w`` on the active columns.
 
@@ -391,8 +408,8 @@ def _initialize(
         if _inputs is not None and _operator is _INPUT_OPERATOR
         else _operator(point.residual[:, active], prepared, attempted)
     )
-    rows = lift(r, grouping)
-    rho = weighted_inner(prepared, rows, rows)
+    rows = _recurrence_lift(r, grouping, _inputs)
+    rho = _recurrence_inner(prepared, rows, rows, _inputs)
     reason = None
     if not _positive_finite(rho):
         reason = (
@@ -409,10 +426,7 @@ def _advance(
     recurrence: Recurrence,
     attempted: Attempted,
     *,
-    _inputs: (
-        Callable[[FloatArray], Callable[[IndexArray, int, int], FloatArray] | None]
-        | None
-    ) = None,
+    _inputs: InputReductions | None = None,
 ) -> tuple[Point, Coefficients, str | None]:
     """One CG update of the coefficients: ``v``, ``den``, ``alpha``, ``a``, ``r``.
 
@@ -421,13 +435,15 @@ def _advance(
     point and ``r`` are those given.  ``attempted`` counts the operator's visits.
     """
     grouping = prepared.grouping
-    p_rows = lift(recurrence.p, grouping)
+    p_rows = _recurrence_lift(recurrence.p, grouping, _inputs)
     v = (
         _operator(p_rows, prepared, attempted, _inputs=_inputs)
         if _inputs is not None and _operator is _INPUT_OPERATOR
         else _operator(p_rows, prepared, attempted)
     )
-    den = weighted_inner(prepared, p_rows, lift(v, grouping))
+    den = _recurrence_inner(
+        prepared, p_rows, _recurrence_lift(v, grouping, _inputs), _inputs,
+    )
     if not _positive_finite(den):
         reason = (
             "nonpositive or nonfinite curvature <p, A p>_w for a column whose "
@@ -455,6 +471,8 @@ def _continue(
     recurrence: Recurrence,
     r: Coefficients,
     still: IndexArray,
+    *,
+    _inputs: InputReductions | None = None,
 ) -> tuple[Recurrence, str | None]:
     """``rho_new``, ``beta`` and ``p`` on the columns ``still`` active (positions).
 
@@ -462,8 +480,8 @@ def _continue(
     finite for a column that still fails the fresh check.
     """
     r_kept = select_columns(r, still)
-    rows = lift(r_kept, prepared.grouping)
-    rho_new = weighted_inner(prepared, rows, rows)
+    rows = _recurrence_lift(r_kept, prepared.grouping, _inputs)
+    rho_new = _recurrence_inner(prepared, rows, rows, _inputs)
     if not _positive_finite(rho_new):
         reason = (
             "zero or nonfinite recurrence residual norm for a column whose weighted "
@@ -495,10 +513,7 @@ def conjugate_gradient(
     tolerance: float,
     max_sweeps: int,
     requirement: Requirement | None = None,
-    _inputs: (
-        Callable[[FloatArray], Callable[[IndexArray, int, int], FloatArray] | None]
-        | None
-    ) = None,
+    _inputs: InputReductions | None = None,
 ) -> Outcome:
     """Absorb ``values`` from the coefficients by lifted per-column symmetric CG.
 
@@ -591,10 +606,7 @@ def _start(
     tolerance: float,
     max_sweeps: int,
     requirement: Requirement | None,
-    _inputs: (
-        Callable[[FloatArray], Callable[[IndexArray, int, int], FloatArray] | None]
-        | None
-    ) = None,
+    _inputs: InputReductions | None = None,
 ) -> Outcome | Progress:
     """The initial check and, if a column fails it and the budget admits, ``A z``.
 
@@ -642,10 +654,7 @@ def _iterate(
     tolerance: float,
     max_sweeps: int,
     requirement: Requirement | None,
-    _inputs: (
-        Callable[[FloatArray], Callable[[IndexArray, int, int], FloatArray] | None]
-        | None
-    ) = None,
+    _inputs: InputReductions | None = None,
 ) -> Outcome | Progress:
     """One CG update: the reserved operator, the candidate, its check, ``beta``.
 
@@ -680,7 +689,11 @@ def _iterate(
     else:
         still = _still_active(recurrence, point.check, tolerance)
     try:
-        recurrence, reason = _continue(prepared, recurrence, r, still)
+        recurrence, reason = (
+            _continue(prepared, recurrence, r, still, _inputs=_inputs)
+            if type(_inputs) is _PresolveRows and _continue is _INPUT_CONTINUE
+            else _continue(prepared, recurrence, r, still)
+        )
     except FloatingPointError as error:
         return Outcome(point, RANGE, str(error), work)
     if reason is not None:
@@ -688,6 +701,8 @@ def _iterate(
     return Progress(point, recurrence, work)
 
 
+_INPUT_CANDIDATE, _INPUT_LIFT, _INPUT_INNER = candidate, lift, weighted_inner
+_INPUT_CONTINUE = _continue
 _INPUT_FRESH, _INPUT_WALK = fresh_check, walk
 _INPUT_OPERATOR, _INPUT_EVALUATE = _operator, evaluate_point
 _INPUT_INITIALIZE, _INPUT_ADVANCE = _initialize, _advance

@@ -12,7 +12,7 @@ from powermean.model.variance import (
     NB2Variance,
     PowerVariance,
 )
-from powermean.solve.cancelled_certificate import CertifiedCancelledPoint
+from powermean.solve.cancelled_certificate import CancelledEndpoint
 from powermean.solve.root_kernel import (
     RootRun,
     StageOutcome,
@@ -23,13 +23,13 @@ from powermean.systems.identified import IdentifiedState
 
 
 def ppml_continuation(
-    run: RootRun[IdentifiedState, CertifiedCancelledPoint],
+    run: RootRun[IdentifiedState, CancelledEndpoint],
     target: CancelledFamily,
     opening: FloatArray,
-    direct: StageOutcome[CertifiedCancelledPoint],
+    direct: StageOutcome[CancelledEndpoint],
 ) -> tuple[
-    tuple[StageOutcome[CertifiedCancelledPoint], ...],
-    StageOutcome[CertifiedCancelledPoint],
+    tuple[StageOutcome[CancelledEndpoint], ...],
+    StageOutcome[CancelledEndpoint],
     bool,
 ]:
     """Try a certified PPML origin, with the caller's live stage/solve budgets.
@@ -44,7 +44,7 @@ def ppml_continuation(
         return (direct,), direct, False
     strict = replace(
         run,
-        kernel=replace(run.kernel, certified_stop=True),
+        kernel=replace(run.kernel, certified_stop=not run.native_admission),
         attempt=None,
         stage=None,
         continuation_origin_ready=True,

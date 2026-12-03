@@ -66,6 +66,7 @@ from powermean.model.variance import FloatArray, _finite_result
 from powermean.solve.linear import LinearCandidate
 from powermean.systems.joint import (
     JointEvaluation,
+    JointReplay,
     JointSystem,
     SamplingUnits,
     _weighted_contributions,
@@ -215,7 +216,7 @@ def _check_frequency(frequency: object) -> None:
 
 
 def _verify_system_rows(
-    evaluation: JointEvaluation, system: JointSystem, *, expected: bool
+    evaluation: JointEvaluation | JointReplay, system: JointSystem, *, expected: bool
 ) -> None:
     """Bind ``evaluation`` to ``system``'s active rows and requested bread."""
     target = evaluation.information if expected else evaluation.bread
@@ -242,14 +243,14 @@ def _verify_system_rows(
 
 
 def _joint_influence_record(
-    evaluation: JointEvaluation,
+    evaluation: JointEvaluation | JointReplay,
     *,
     frequency: bool,
     expected: bool,
     system: JointSystem | None = None,
 ) -> Influence:
     """Build an ``Influence`` record under observed or expected bread."""
-    if type(evaluation) is not JointEvaluation:
+    if type(evaluation) not in (JointEvaluation, JointReplay):
         raise TypeError("evaluation must be a JointEvaluation")
     _check_frequency(frequency)
     count = statistical_count(evaluation.weights, frequency=frequency)
@@ -273,7 +274,7 @@ def _joint_influence_record(
 
 
 def joint_influence(
-    evaluation: JointEvaluation, *, frequency: bool, system: JointSystem | None = None
+    evaluation: JointEvaluation | JointReplay, *, frequency: bool, system: JointSystem | None = None
 ) -> Influence:
     """The influence record of an evaluation of the joint system without effects.
 
@@ -308,7 +309,7 @@ def joint_influence(
 
 
 def expected_joint_influence(
-    evaluation: JointEvaluation, *, frequency: bool, system: JointSystem | None = None
+    evaluation: JointEvaluation | JointReplay, *, frequency: bool, system: JointSystem | None = None
 ) -> Influence:
     """The expected-bread influence record of an evaluation of the joint system.
 

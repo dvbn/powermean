@@ -7,7 +7,7 @@ the ``d`` identified parameters, followed by a single range-checked
 """
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Self
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -154,6 +154,24 @@ class ResolvedSelector:
 
 
 @dataclass(frozen=True, slots=True)
+class CellCovariance:
+    """The small raw covariance at the uncorrected root, before and after mapping."""
+
+    working: FloatStorage
+    reported: FloatStorage
+    errors: FloatStorage
+
+    @classmethod
+    def from_working(cls, covariance: NDArray[np.float64], order: OrderScale) -> Self:
+        """Own the target matrix and apply its reporting map once."""
+        return cls(
+            FloatStorage.store(covariance),
+            FloatStorage.store(order.covariance(covariance)),
+            FloatStorage.store(direct_errors(covariance, order)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class OrderMappedBias:
     """Detached outputs before and after applying ``OrderScale`` once."""
 
@@ -217,6 +235,11 @@ class OrderMappedBias:
     def se(self) -> NDArray[np.float64]:
         """Reported first-order standard errors at the uncorrected point."""
         return self._se.view()
+
+    @property
+    def cell_covariance(self) -> CellCovariance:
+        """Reuse the selected covariance without another copy or order map."""
+        return CellCovariance(self._vcov_transformed, self._vcov, self._se)
 
 
 def _selector_from_indices(

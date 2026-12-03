@@ -1,13 +1,14 @@
 """The light pre-solve separation screens against Stata's dropped rows (R60).
 
-The fixtures cover the sample, simplex and ReLU screens and a 49-row
-fixed-effect bridge.
+Fixtures: review-evidence/r60-stata-prefit/native.do at e655cd2e (rows numbered from 1),
+and the 49-row bridge of review-evidence/r54-deferred-support (7a1cf8e1).
 """
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from powermean.solve import support_light
 from powermean.solve.support_light import light_separation
 
 
@@ -91,6 +92,36 @@ def test_graph_check_removes_the_bridge_before_relu():
     assert found.relu == ()
 
 
+@pytest.mark.parametrize(
+    ("case", "expected_sizes", "expected_removed"),
+    [
+        ("unchanged", [36], []),
+        ("simplex", [36, 33], [12, 24, 36]),
+        ("graph", [50, 49], [49]),
+    ],
+)
+def test_screen_recodes_only_when_the_sample_changes(
+    monkeypatch, case, expected_sizes, expected_removed
+):
+    original = support_light._codes
+    sizes = []
+
+    def record(groups):
+        sizes.append(groups[0].size)
+        return original(groups)
+
+    monkeypatch.setattr(support_light, "_codes", record)
+    if case == "graph":
+        df = _bridge()
+        df.loc[len(df)] = [0.0, 1.0, 0, 0]
+        removed, _ = _dropped(df, ["x"], ["sender", "receiver"])
+    else:
+        design = ["x1", "one"] if case == "simplex" else ["x1"]
+        removed, _ = _dropped(_simplex(), design, ["a"])
+    assert removed == expected_removed
+    assert sizes == expected_sizes
+
+
 @pytest.mark.parametrize("analysis", ["light", "exact"])
 def test_fit_drops_statas_rows_through_the_walk(analysis):
     import powermean as pm  # noqa: PLC0415
@@ -99,7 +130,35 @@ def test_fit_drops_statas_rows_through_the_walk(analysis):
     fit = pm.fit("y ~ x1 | a + b", df, omega=1.0, tau=1.0, sample_analysis=analysis)
     kept = set(np.asarray(fit.sample.positions).tolist())
     assert sorted(i + 1 for i in range(len(df)) if i not in kept) == [54, 55]
-    assert fit.provenance.certified
+    assert fit.success
+    assert fit.certificate is None
+
+
+@pytest.mark.parametrize(
+    ("formula", "regressor"),
+    [("y ~ x1 + one | a", "one"), ("y ~ 0 + x1 + Intercept | a", "Intercept")],
+)
+def test_fit_simplex_omits_only_the_formula_intercept(monkeypatch, formula, regressor):
+    import powermean as pm  # noqa: PLC0415
+    from powermean.solve import support_light  # noqa: PLC0415
+
+    df = _simplex().rename(columns={"one": regressor})
+    original = support_light._simplex
+    designs = []
+
+    def record(zero, x, blocks, controls):
+        designs.append(x.copy())
+        return original(zero, x, blocks, controls)
+
+    monkeypatch.setattr(support_light, "_simplex", record)
+    omission = f"The regressor '{regressor}' is omitted"
+    with pytest.warns(pm.CoverageWarning, match=omission):
+        fit = pm.fit(formula, df, omega=1.0, tau=1.0)
+    np.testing.assert_array_equal(designs[0], df[["x1", regressor]].to_numpy())
+    kept = set(fit.sample.positions.tolist())
+    assert sorted(set(range(len(df))) - kept) == [11, 23, 35]
+    assert fit.success
+    assert fit.certificate is None
 
 
 def test_sample_analysis_refuses_another_value():

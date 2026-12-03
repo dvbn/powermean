@@ -345,6 +345,26 @@ REGISTRY: Mapping[str, Message] = _catalog(
             "No certified solution within the budget: status {status!r}; the last "
             "state is attached to this error.",
         ),
+        (
+            "existence.no_finite_root_recession",
+            "No finite root of the estimating equation on this sample: the "
+            "attached recession analysis establishes nonexistence; status {status!r}.",
+        ),
+        (
+            "convergence.not_converged",
+            "Solver convergence rule not met: status {status!r}; {reason}. "
+            "The last state is attached to this error.",
+        ),
+        (
+            "convergence.equation_check_failed",
+            "Fresh original-equation check failed: {reason}; status {status!r}. "
+            "The last state is attached to this error.",
+        ),
+        (
+            "convergence.inference_failed",
+            "Requested inference could not be formed at the converged point: "
+            "{reason}; status {status!r}. The last state is attached to this error.",
+        ),
         # ConvergenceError (decision D65): the root gates hold, but the covariance
         # requested at the fit gives a coefficient no usable standard error, so the
         # coefficient gate of D49 fails.  The status is that of the accepted status
@@ -380,6 +400,16 @@ REGISTRY: Mapping[str, Message] = _catalog(
             "The regressor {name!r} is omitted because of collinearity with the other "
             "regressors or the fixed effects on the estimation sample; it has no "
             "coefficient.",
+        ),
+        (
+            "coverage.cancel_no_slope",
+            "No slope remains after collinearity screening for cancellation of {block!r}. "
+            "The request uses the joint fixed-effect route.",
+        ),
+        (
+            "coverage.cancel_effects_only",
+            "The slope-free formula requested cancellation of {block!r}. "
+            "The request uses the joint fixed-effect route.",
         ),
         # CoverageWarning: rows flagged by the light separation screens that the
         # bounded exact analysis did not confirm, removed as Stata removes them (R85).
@@ -427,6 +457,13 @@ REGISTRY: Mapping[str, Message] = _catalog(
             "original row positions {positions}. Fresh support checks confirmed "
             "overlap on the same sample, and the polished fit passed strict "
             "certification (status {status!r}).",
+        ),
+        (
+            "numerical.zero_row_native_stop",
+            "Low fitted means for zero outcomes triggered a separation check at "
+            "original row positions {positions}. Fresh support checks confirmed "
+            "overlap on the same sample, and the fit passed native convergence "
+            "and the required original-equation checks (status {status!r}).",
         ),
         # NumericalWarning: a merit metric that the caller stated, replaced at the zero
         # start of a cancelled root solve (solve_cancelled_root), once per fit.

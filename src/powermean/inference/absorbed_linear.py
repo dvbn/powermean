@@ -317,7 +317,8 @@ def exact_count(
 
 
 def within_influence(
-    within: FloatArray, weights: FloatArray, scores: FloatArray
+    within: FloatArray, weights: FloatArray, scores: FloatArray,
+    *, gram: FloatArray | None = None, factor: tuple | None = None,
 ) -> tuple[FloatArray, FloatArray]:
     """The slope influence rows and the slope map of the within regression.
 
@@ -333,8 +334,15 @@ def within_influence(
         A value that is not representable in float64.
     """
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        weighted = weights[:, None] * within
-        solved = np.linalg.solve(within.T @ weighted, within.T).T
+        if factor is None:
+            if gram is None:
+                weighted = weights[:, None] * within
+                gram = within.T @ weighted
+            solved = np.linalg.solve(gram, within.T).T
+        else:
+            from scipy.linalg import lu_solve
+
+            solved = lu_solve(factor, within.T, check_finite=False).T
         influence = scores[:, None] * solved
         slope_map = weights[:, None] * solved
     if not (np.isfinite(influence).all() and np.isfinite(slope_map).all()):

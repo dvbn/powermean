@@ -134,7 +134,7 @@ def test_an_absent_or_broken_build_runs_python_by_default_only(
         data.formula, data.frame, omega=1.0, tau=1.0, **_backend("python")
     )
     fit = pm.fit(data.formula, data.frame, omega=1.0, tau=1.0)
-    assert fit.provenance.certified
+    assert fit.success
     assert np.array_equal(fit.coef().to_numpy(), reference.coef().to_numpy())
     assert np.array_equal(fit.vcov().to_numpy(), reference.vcov().to_numpy())
     with pytest.raises(ModuleNotFoundError):
@@ -249,7 +249,7 @@ def test_a_stale_compiled_module_runs_python_by_default_and_refuses_cpp(
 ) -> None:
     """A module without the interface the adapter calls is incompatible (VERIFY-W10 A2).
 
-    With an older native module beside the new sources a
+    PR #78, issuecomment-7241705886: with the 16df775 module beside the new sources a
     default fit raised ``TypeError`` from ``attempt_from_mapped``.  The resolution now
     reads the interface from ``backend_info()``: the default and ``"auto"`` run the
     Python kernel, silently, as for an absent module; an explicit ``"cpp"`` is refused
@@ -259,14 +259,14 @@ def test_a_stale_compiled_module_runs_python_by_default_and_refuses_cpp(
     options: dict[str, Any] = {"omega": 1.0, "tau": tau}
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        reference = pm.fit(data.formula, data.frame, **options, **_backend("python"))
+        reference = pm.fit(data.formula, data.frame, certification="full", **options, **_backend("python"))
     expected = _record(reference, caught)
     stale, calls = _stale_module()
     monkeypatch.setitem(sys.modules, cb.NATIVE_ECHELON_MODULE_NAME, stale)
     for extra in ({}, _backend("auto")):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            fit = pm.fit(data.formula, data.frame, **options, **extra)
+            fit = pm.fit(data.formula, data.frame, certification="full", **options, **extra)
         assert _record(fit, caught) == expected
         assert _bits(fit) == _bits(reference)
         assert _basis_step(fit) == _basis_step(reference)
@@ -274,7 +274,7 @@ def test_a_stale_compiled_module_runs_python_by_default_and_refuses_cpp(
     with pytest.raises(ImportError, match="incompatible"):
         cb._resolve_native_echelon()
     with pytest.raises(ImportError, match="incompatible"):
-        pm.fit(data.formula, data.frame, **options, **_backend("cpp"))
+        pm.fit(data.formula, data.frame, certification="full", **options, **_backend("cpp"))
     assert calls == []
 
 
@@ -380,7 +380,7 @@ def _same_route_as_python(
         extra = {} if name == "default" else _backend(name)
         with warnings.catch_warnings(record=True) as caught, _route() as found:
             warnings.simplefilter("always")
-            fit = pm.fit(formula, frame, tau=tau, vcov="robust", **extra)
+            fit = pm.fit(formula, frame, certification="full", tau=tau, vcov="robust", **extra)
         assert fit.provenance.certified
         record = (_record(fit, caught), _bits(fit))
         if expected is None:

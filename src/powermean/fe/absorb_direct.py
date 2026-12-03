@@ -233,7 +233,7 @@ SPLU: dict[str, object] = {
 
 @dataclass(frozen=True, eq=False)
 class DirectSystem:
-    """The factored grounded system of one offer; local to it, never stored.
+    """The factored grounded system for one weight metric.
 
     Attributes
     ----------
@@ -382,6 +382,7 @@ def _ordered_csc(
     *,
     order: IndexArray,
     sparse: Any,
+    request_limit: int | None = None,
 ) -> tuple[Any, int, int, int] | None:
     """Check the RCM envelopes and the request estimate; assemble the CSC.
 
@@ -419,7 +420,8 @@ def _ordered_csc(
     pivoted = int(np.sum(rows - squared))
     del squared, rows
     request = superlu_request_estimate(n_free + 2 * ol.size, n_free, pivoted)
-    if request > MAX_FACTOR_BYTES:
+    allowance = MAX_FACTOR_BYTES if request_limit is None else min(MAX_FACTOR_BYTES, request_limit)
+    if request > allowance:
         return None
     diag = np.arange(n_free, dtype=np.int32)
     rows = np.concatenate((diag, ol, or_))
@@ -494,19 +496,36 @@ def factored(prepared: PreparedWeights) -> DirectSystem | None:
     SciPy's sparse modules are imported on the first offer only.
     """
     sparse: Any = importlib.import_module("scipy.sparse")
-    csgraph: Any = importlib.import_module("scipy.sparse.csgraph")
     n_first = prepared.grouping.blocks[0].n_levels
-    n_total = n_first + prepared.grouping.blocks[1].n_levels
     edges = _unique_edges(prepared, sparse)
     if edges is None:
         return None
+    return _factored_occupied(n_first, np.concatenate(prepared.totals), edges, sparse)
+
+
+def _factored_occupied(
+    n_first: int,
+    totals: FloatArray,
+    edges: tuple[Int32Array, Int32Array, FloatArray],
+    sparse: Any,
+    *,
+    labels: IndexArray | None = None,
+    request_limit: int | None = None,
+) -> DirectSystem | None:
+    """Share PM-023 admission on unique positive-weight pairs and level totals."""
+    csgraph: Any = importlib.import_module("scipy.sparse.csgraph")
+    n_total = totals.size
     u0, u1, uw = edges
     del edges
-    adj = _pattern_csr(n_total, u0, u1 + np.int32(n_first), sparse)
-    count, found = csgraph.connected_components(adj, directed=False)
-    del adj
-    labels: IndexArray = np.asarray(found, dtype=np.intp)
-    totals = np.concatenate(prepared.totals)
+    if u0.size > max_edges(n_first):
+        return None
+    if labels is None:
+        adj = _pattern_csr(n_total, u0, u1 + np.int32(n_first), sparse)
+        count, found = csgraph.connected_components(adj, directed=False)
+        del adj
+        labels = np.asarray(found, dtype=np.intp)
+    else:
+        count = int(labels.max()) + 1
     free = _grounded(labels, totals, n_first)
     if not free.size:
         return None
@@ -532,7 +551,10 @@ def factored(prepared: PreparedWeights) -> DirectSystem | None:
         csgraph.reverse_cuthill_mckee(pattern, symmetric_mode=True), dtype=np.intp
     )
     del pattern
-    built = _ordered_csc(free.size, fl, fr, off_vals, order=order, sparse=sparse)
+    built = _ordered_csc(
+        free.size, fl, fr, off_vals, order=order, sparse=sparse,
+        request_limit=request_limit,
+    )
     del fl, fr, off_vals
     if built is None:
         return None
@@ -616,10 +638,7 @@ def correction(
     stacked = _level_sums(residual, prepared, columns)
     with np.errstate(over="raise", invalid="raise", divide="raise"):
         try:
-            rhs = np.asfortranarray(stacked[system.free] * system.scale[:, None])
-            solved = np.asarray(system.factor.solve(rhs), dtype=np.float64)
-            delta = np.zeros_like(stacked)
-            delta[system.free] = solved.reshape(rhs.shape) * system.scale[:, None]
+            delta = _grounded_action(system, stacked)
             n_first = prepared.grouping.blocks[0].n_levels
             balanced = _balanced(system, delta, n_first)
         except FloatingPointError as error:
@@ -627,6 +646,15 @@ def correction(
     if not all(np.isfinite(part).all() for part in balanced):
         raise FloatingPointError("direct correction: the solution is not finite")
     return balanced
+
+
+def _grounded_action(system: DirectSystem, stacked: FloatArray) -> FloatArray:
+    """Solve stacked weighted level margins in the factor's grounded gauge."""
+    rhs = np.asfortranarray(stacked[system.free] * system.scale[:, None])
+    solved = np.asarray(system.factor.solve(rhs), dtype=np.float64)
+    delta = np.zeros_like(stacked)
+    delta[system.free] = solved.reshape(rhs.shape) * system.scale[:, None]
+    return delta
 
 
 def _evaluated(

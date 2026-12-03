@@ -135,6 +135,7 @@ def refine_original(
     system: JointSystem, sample: OrderSample, start: FloatArray, iterations: int, budget: Budget,
     provider: NewtonProvider,
     *, options: SolverOptions, reported: ReportedScaleProvider | None, frequency: bool,
+    native_admission: bool = False,
 ) -> NewtonAttempt | None:
     """Reevaluate and advance the accepted ordinary point within its allowance."""
     source = OriginalRows.from_sample(sample, system)
@@ -173,7 +174,7 @@ def refine_original(
             evaluations=EvaluationCount.spent(before, budget.calls),
             warnings=(),
             timing=Timing(time.perf_counter() - wall, time.process_time() - cpu),
-            assessment=Assessment(False, np.nan, np.nan),
+            assessment=None if native_admission else Assessment(False, np.nan, np.nan),
         )
     tally = Tally()
     controls = certificate_controls(options)
@@ -191,17 +192,22 @@ def refine_original(
     )
     solver: Solver | None = None
     notes: list[str] = []
-    checked: Certificate
+    checked: Certificate | None = None
+    native_decrement = None
     while True:
-        checked = certify(
-            point.equation, point.gamma, controls,
-            reported=reported, frequency=frequency,
-        )
-        if checked.correction is None:
-            reason = "factorization_failure"
-            break
-        decrement = -0.5 * float(point.gradient @ checked.correction)
-        if checked.accepted and np.max(np.abs(point.gradient)) <= threshold and decrement <= threshold:
+        if not native_admission:
+            checked = certify(
+                point.equation, point.gamma, controls,
+                reported=reported, frequency=frequency,
+            )
+            if checked.correction is None:
+                reason = "factorization_failure"
+                break
+            decrement = -0.5 * float(point.gradient @ checked.correction)
+            if checked.accepted and np.max(np.abs(point.gradient)) <= threshold and decrement <= threshold:
+                reason = "native_stop"
+                break
+        if native_admission and not np.any(point.gradient):
             reason = "native_stop"
             break
         if tally.steps >= iterations:
@@ -240,6 +246,13 @@ def refine_original(
             break
         point = next_point
         tally.steps += 1
+        if native_admission:
+            # Use the accepted gradient and the actual incoming direction, as
+            # the provider does. No fresh final Hessian direction is needed.
+            native_decrement = 0.5 * float(solver.coef_newton @ solver.hessian @ solver.coef_newton)
+            if np.max(np.abs(point.gradient)) <= threshold and native_decrement <= threshold:
+                reason = "native_stop"
+                break
     # The search uses the deviance, but the trace retains the original criterion.
     try:
         loss = point.equation.criterion(point.gamma) / size
@@ -259,5 +272,6 @@ def refine_original(
         evaluations=EvaluationCount.spent(before, budget.calls),
         warnings=tuple(notes),
         timing=Timing(time.perf_counter()-wall, time.process_time()-cpu),
-        assessment=assessment(checked),
+        assessment=None if checked is None else assessment(checked),
+        native_half_decrement=native_decrement,
     )

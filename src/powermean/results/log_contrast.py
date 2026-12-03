@@ -19,7 +19,7 @@ from powermean.model.log_partial import scaled_component
 from powermean.model.represented_point import RepresentedPoint
 from powermean.model.variance import FloatArray
 from powermean.results.covariance import cluster_codes, frequency_of
-from powermean.systems.joint import JointEvaluation, _weighted_product
+from powermean.systems.joint import JointEvaluation, JointReplay, _weighted_product
 
 if TYPE_CHECKING:
     from powermean.results.retained import CovarianceRecord, RetainedFit
@@ -105,7 +105,7 @@ def _target_rhs(
 
 def _component_influence(
     retained: RetainedFit, record: CovarianceRecord, targets: FloatArray, point: RepresentedPoint,
-    evaluation: JointEvaluation,
+    evaluation: JointEvaluation | JointReplay,
 ) -> tuple[FloatArray, tuple[int, ...]]:
     """Contract each target against the proved component chart before forming its meat."""
     active, sample = evaluation.units.identifiers, retained.sample
@@ -164,9 +164,8 @@ def projector(retained: RetainedFit, record: CovarianceRecord) -> CovarianceProj
         return None
     precise = retained.represented_point
     basis = None if precise is None else precise.basis
-    cert = retained.certificate
-    evaluation = None if cert is None else cert.evaluation
-    joint = evaluation if isinstance(evaluation, JointEvaluation) and basis is not None else None
+    evaluation = retained.evaluation
+    joint = evaluation if isinstance(evaluation, (JointEvaluation, JointReplay)) and basis is not None else None
     if joint is not None:
         active = joint.units.identifiers
     elif normal is not None and linear is not None:

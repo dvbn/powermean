@@ -140,6 +140,8 @@ class NativeProjection:
         """Bind a validated immutable grouping; allocate native structure lazily."""
         self.grouping, self.columns = grouping, columns
         self._design: within.Design | None = None
+        # A declined tighter first offer retires it for this projection.
+        self.tight_slopes_first = True
 
     def solver(self, weights: FloatArray) -> within.Solver:
         """Refresh only weights/preconditioning; prepare the group layout once."""

@@ -57,7 +57,10 @@ the package's absorber
 ``absorb_tol_final``, from the coefficients of the previous step's slope demeaning
 (Stata's reuse of the within-transformed variables), a step column to the inner
 accuracy relative to its opening group means, never below the rounding of a mean
-(:data:`ROUNDING_MEAN`).  Only that absorber's failure is a failed absorption.
+(:data:`ROUNDING_MEAN`). A finite native slope offer can seed that same absorber
+when its original group means are closer to zero than the previous step's at the
+current weights. If that attempt fails, the previous step's seed is used as before.
+Only the absorber's failure on the original fallback is a failed absorption.
 
 The step's effects are mapped to the kept coordinates of the accepted basis by
 :func:`~powermean.fe.certificate_coordinates.coordinates`, so that the root solve keeps
@@ -73,8 +76,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from powermean.fe.absorb import AbsorptionState, absorb
-from powermean.fe.absorb_numeric import prepare_weights
+from powermean.fe.absorb import AbsorptionResult, AbsorptionState, absorb
+from powermean.fe.absorb_numeric import (
+    Coefficients,
+    candidate,
+    fresh_check,
+    prepare_weights,
+)
 from powermean.fe.certificate_basis import CertificateBasis
 from powermean.fe.certificate_coordinates import coordinates
 from powermean.fe.groups import Grouping
@@ -123,7 +131,8 @@ class AbsorbedStep:
     iterations, ``demeanings`` the columns demeaned, ``sweeps`` the absorber's sweeps;
     ``forcing`` is the step's forcing term, ``lsmr`` the iterations of ``within``
     and ``slopes`` the coefficients of its slope demeaning, the start of the next
-    step's absorber where ``within`` declines (module docstring).
+    step's absorber where ``within`` declines (module docstring). Its original
+    column scaling can reconstruct that state once for expected bread.
     """
 
     tau: float
@@ -134,6 +143,7 @@ class AbsorbedStep:
     forcing: float = MAX_FORCING
     lsmr: int = 0
     slopes: AbsorptionState | None = None
+    slope_scale: FloatArray | None = None
 
 
 class _Projector:
@@ -166,6 +176,7 @@ class _Projector:
         self.lsmr = 0
         self.relative = INNER_FLOOR
         self.slopes_state: AbsorptionState | None = None
+        self.slope_scale: FloatArray | None = None
         if design.shape[1]:
             residual, coefficients = self._demeaned(design, warm=warm)
             try:
@@ -213,10 +224,10 @@ class _Projector:
         tolerance = self.options.absorb_tol_final
         names = tuple(f"c{j}" for j in range(columns.shape[1]))
         if relative:
-            lsmr = self._within(columns, self.relative)
-            if lsmr is not None:
+            fitted, coefficients = self._within(columns, self.relative)
+            if fitted is not None:
+                assert coefficients is not None
                 self.demeanings += 1
-                fitted, coefficients = lsmr
                 return columns - fitted, [np.asarray(a) for a in coefficients]
             opening, rounding = self._means(columns[:, 0])
             scale = np.array([rounding if rounding > 0 else 1.0])
@@ -231,27 +242,24 @@ class _Projector:
                 warm = None
         if not np.isfinite(scale).all() or not math.isfinite(tolerance):
             raise FloatingPointError("a demeaned column is not representable")
+        if not relative:
+            self.slope_scale = scale
         columns = columns / scale
-        lsmr = None if relative else self._within(columns, SLOPE_LSMR)
-        if lsmr is not None:
-            fitted, coefficients = lsmr
+        fitted, coefficients = (
+            (None, None) if relative else self._within(columns, SLOPE_LSMR)
+        )
+        if fitted is not None:
+            assert coefficients is not None
             self.demeanings += columns.shape[1]
-            if not relative:
-                self.slopes_state = AbsorptionState(self.grouping, names, coefficients)
+            self.slopes_state = AbsorptionState(self.grouping, names, coefficients)
             residual = (columns - fitted) * scale
             return residual, [np.asarray(a) * scale for a in coefficients]
-        result = absorb(
-            columns,
-            self.prepared,
-            names,
-            tolerance=tolerance,
-            max_sweeps=self.options.absorb_max_sweeps,
-            acceleration=self.options.absorb_acceleration,
-            state=warm,
-        )
+        seed = self._native_seed(columns, warm, coefficients)
+        result = self._absorbed(columns, names, tolerance, seed)
+        if seed is not warm and not result.converged:
+            result = self._absorbed(columns, names, tolerance, warm)
         self.demeanings += columns.shape[1]
-        self.sweeps += int(result.sweeps)
-        if result.status != "converged":
+        if not result.converged:
             raise AbsorptionFailedError(
                 f"the absorbed step's demeaning ended {result.status}: {result.reason}"
             )
@@ -261,16 +269,55 @@ class _Projector:
         effects = [np.asarray(a) * scale for a in result.state.coefficients]
         return residual, effects
 
+    def _native_seed(
+        self,
+        columns: FloatArray,
+        warm: AbsorptionState | None,
+        coefficients: Coefficients | None,
+    ) -> AbsorptionState | None:
+        """Use a declined native slope state only after a better fresh group check."""
+        if warm is None or coefficients is None:
+            return warm
+        try:
+            offered = candidate(columns, coefficients, self.grouping)
+            offered_error = fresh_check(offered, self.prepared).maximum
+            del offered
+            current = candidate(columns, warm.coefficients, self.grouping)
+            if offered_error < fresh_check(current, self.prepared).maximum:
+                return AbsorptionState(self.grouping, warm.columns, coefficients)
+        except (FloatingPointError, MemoryError, ValueError):
+            pass  # The optional offer does not own the original fallback.
+        return warm
+
+    def _absorbed(
+        self,
+        columns: FloatArray,
+        names: tuple[str, ...],
+        tolerance: float,
+        state: AbsorptionState | None,
+    ) -> AbsorptionResult:
+        """Run the existing absorber and charge all of its attempted sweeps."""
+        result = absorb(
+            columns,
+            self.prepared,
+            names,
+            tolerance=tolerance,
+            max_sweeps=self.options.absorb_max_sweeps,
+            acceleration=self.options.absorb_acceleration,
+            state=state,
+        )
+        self.sweeps += int(result.sweeps)
+        return result
+
     def _within(
         self, columns: FloatArray, tolerance: float
-    ) -> tuple[FloatArray, tuple[FloatArray, ...]] | None:
-        """The fitted component and block coefficients of ``columns`` by ``within``.
+    ) -> tuple[FloatArray | None, Coefficients | None]:
+        """The accepted fitted component and any finite native block coefficients.
 
         LSMR on the weighted normal equations of the indicators with the diagonal
         (Jacobi) preconditioner only, to the relative normal-equation residual
-        ``tolerance`` (module docstring); ``None`` where it raises, does not
-        converge or returns a value that is not finite, and the package's absorber
-        then demeans the columns.
+        ``tolerance`` (module docstring). A batch ending without convergence can
+        supply a starting point for the slope fallback, never its result.
         """
         calls = self.metric.step.calls
         before = len(calls)
@@ -278,13 +325,15 @@ class _Projector:
         # Count returned solver work even when its coefficients are declined.
         if len(calls) > before:
             self.lsmr += sum(calls[before].iterations)
-        if found is None or not all(found.converged):
-            return None
+        if found is None:
+            return None, None
+        if not all(found.converged):
+            return None, found.coefficients
         fitted = np.zeros_like(columns)
         for block, a in zip(self.grouping.blocks, found.coefficients, strict=True):
             fitted += a[block.codes]
         if not np.isfinite(fitted).all():
-            return None
+            return None, None
         return fitted, found.coefficients
 
     def project(self, values: FloatArray) -> JointVector:
@@ -395,5 +444,6 @@ def absorbed_step(
         eta,
         projector.lsmr,
         projector.slopes_state,
+        projector.slope_scale,
     )
     return delta, record

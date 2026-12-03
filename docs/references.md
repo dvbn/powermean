@@ -16,6 +16,13 @@ from that same revision. [Paper](https://arxiv.org/abs/2203.11820v4) ·
 | [Bias from retained effects](methods/bias-correction.md) | §5.2, Theorem 2 and Appendix C.2. Equation (5.7) is the empirical group correction. |
 | [Delete-group and higher-order covariance](methods/covariance-refinements.md#delete-group-and-higher-order-covariance) | Supplemental Appendix S3.4.2, Proposition S12, and S3.4.3, Proposition S13. |
 
+## Adaptive working variance
+
+Kwon, Ohyun, Jangsu Yoon and Yoto V. Yotov (2026).
+*A Generalized Poisson-Pseudo Maximum Likelihood Estimator*.
+Journal of Business & Economic Statistics 44(2), 560–573.
+[Published article](https://doi.org/10.1080/07350015.2025.2544190)
+
 ## Two-way exponential regression
 
 Jochmans, Koen (2017). *Two-Way Models for Gravity*. The Review of

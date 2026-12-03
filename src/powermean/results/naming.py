@@ -5,8 +5,7 @@ rules); ``DESIGN.md``, Section 4.4 (the label of a prediction); decisions D41 an
 
 - "PPML" and "GPML" name ``omega = 1`` with ``tau = 1`` and ``tau = 2`` only; the
   other cases are described by their indices.  "Log OLS" names ``omega = 0``.  An NB2
-  working variance is named with its ``kappa`` and marked as an element of the design
-  that is not in BBP (file 01, Section 8, item 7).
+  working variance is named by its family and mean order (file 01, Section 8).
 - A prediction is the fitted conditional power mean of order ``omega``: the conditional
   mean of ``Y`` at ``omega = 1`` only, the geometric mean at ``omega = 0``, the harmonic
   mean at ``omega = -1``.
@@ -60,16 +59,6 @@ def mean_label(omega: float) -> str:
     return f"power mean of order {order_text(omega)}"
 
 
-def variance_text(estimator: Estimator) -> str:
-    """The working variance as printed; none on the linear route."""
-    if estimator.route == "linear":
-        return "none (log OLS)"
-    variance = estimator.variance
-    if isinstance(variance, NB2Variance):
-        return f"NB2, m + kappa m^2 with kappa = {variance.kappa!r} ({NOT_IN_BBP})"
-    return f"m^tau, tau = {order_text(variance.tau)}"
-
-
 def estimator_name(estimator: Estimator) -> str:
     """The name of the estimator by the rules of file 01, Section 7."""
     omega = estimator.mean.omega
@@ -97,7 +86,7 @@ def prediction_label(omega: float) -> str:
     )
 
 
-def coverage(estimator: Estimator) -> Coverage:
+def coverage(estimator: Estimator, *, certification: str = "full") -> Coverage:
     """The coverage label of a no-FE fit and its basis (file 01, Section 6; D58)."""
     omega = estimator.mean.omega
     formulation = estimator.fixed_effects
@@ -113,7 +102,9 @@ def coverage(estimator: Estimator) -> Coverage:
             return Coverage("unique_root", basis)
         return Coverage(
             "selected_root",
-            "BBP prop:fe-growing-selection; certified regular root, not uniqueness",
+            ("BBP prop:fe-growing-selection; certified regular root, not uniqueness"
+             if certification == "full" else
+             "BBP prop:fe-growing-selection; the root selected by the recorded path"),
         )
     if estimator.route == "linear":
         return Coverage("unique_root", "log OLS, least squares on log Y")
@@ -124,6 +115,14 @@ def coverage(estimator: Estimator) -> Coverage:
             "joint NB2: a convexity argument, " + NOT_IN_BBP,
         )
     if not 1 <= variance.tau <= 2:
+        if certification == "convergence":
+            return Coverage(
+                "selected_root",
+                "joint estimation with tau outside [1, 2]: the root reached by Newton "
+                "from the nearest convex fit of the same sample (PPML below 1, Gamma "
+                "above 2) or from the caller's recorded start; prop:fe-growing-selection "
+                "concerns the Gamma-weighted start",
+            )
         return Coverage(
             "selected_root",
             "joint estimation with tau outside [1, 2]: the root reached by Newton "

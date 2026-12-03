@@ -33,6 +33,7 @@ from powermean.results.absorbed_binding import (
     AdmittedAbsorbedGraph,
     admit_absorbed_graph,
 )
+from powermean.results.absorbed_convergence import snapshot_convergence
 from powermean.results.absorbed_geometry_records import _OperationalBasisSnapshot
 from powermean.results.absorbed_groupings import GroupingIdentityMap
 from powermean.results.absorbed_history import (
@@ -314,11 +315,13 @@ def compose_absorbed_envelope(
     candidate = admitted.audit.history.candidate
     root = isinstance(candidate, AbsorbedRootCandidate)
     cert = admitted.audit.certificate
+    convergence = admitted.audit.convergence
+    source = cert if cert is not None else convergence
     capture_history = (
         _capture_profiled_history
         if type(candidate) is ProfiledCandidate
-        and cert is not None
-        and _operational_data(cert.basis) is not None
+        and source is not None
+        and _operational_data(source.basis) is not None
         else snapshot_candidate_history
     )
     history_snap = capture_history(
@@ -349,7 +352,12 @@ def compose_absorbed_envelope(
     initial_scale: RetainedInitialScaleCache | None = None
     obs_inf: FloatArray | None = None
     w_map: FloatArray | None = None
-    if raw_scale is not None:
+    if convergence is not None and convergence.inference is not None:
+        requested = convergence.inference
+        initial_scale = snapshot_initial_scale(requested, keep_influence=keep_influence)
+        if keep_influence and requested.request.bread == "observed":
+            obs_inf = requested.influence
+    elif raw_scale is not None:
         initial_scale = snapshot_initial_scale(raw_scale, keep_influence=keep_influence)
         if keep_influence:
             obs_inf = raw_scale.evidence.influence
@@ -374,6 +382,12 @@ def compose_absorbed_envelope(
             sample_map=sample_map,
             grouping_map=grouping_map,
         )
+    # A failed return-point check can exist before there is an admitted point.
+    evidence = (
+        root_snap.convergence
+        if convergence is None and root_snap is not None
+        else convergence
+    )
     return RetainedAbsorbedEnvelope(
         history_snap.route,
         keep_influence,
@@ -388,6 +402,13 @@ def compose_absorbed_envelope(
         obs_inf,
         w_map,
         root_snap,
+        convergence=(
+            None
+            if evidence is None
+            else snapshot_convergence(
+                evidence, sample_snapshot, keep_influence=keep_influence
+            )
+        ),
     )
 
 
@@ -438,6 +459,7 @@ def _profiled_attempt_data(
         detached,
         _owned_alarm(attempt.alarm),
         attempt.assessment,
+        attempt.native_converged,
     )
 
 

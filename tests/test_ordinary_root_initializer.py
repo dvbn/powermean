@@ -50,7 +50,7 @@ def test_ordinary_start_uses_native_convergence_without_a_certificate(
             positive,
             omega=omega,
             tau=tau,
-            cluster="firm",
+            certification="full", cluster="firm",
             ssc="none",
             solver_options={"gradient_tol": gradient_tol},
         )
@@ -87,7 +87,7 @@ def test_an_already_converged_opening_needs_no_line_search(monkeypatch):
     monkeypatch.setattr(joint_root, "_initializer", capture)
     data = pd.DataFrame({"y": np.array([1.0, 2.0, 7.0]) * 1e12})
     result = pm.fit("y ~ 1", data, omega=1, tau=2.1, vcov="robust", ssc="none")
-    assert result.provenance.certified
+    assert result.success
     (start,) = seen
     assert start.converged
     assert start.newton.native_opening
@@ -132,7 +132,7 @@ def test_foreign_ordinary_initializer_binds_the_native_point_under_gram(
         positive,
         omega=1,
         tau=2.1,
-        solver_options={"merit_metric": "gram"},
+        certification="full", solver_options={"merit_metric": "gram"},
     )
     assert result.provenance.certified
     (record,) = seen
@@ -185,7 +185,7 @@ def _captured_handoff(data, monkeypatch, *, tau, retry=0, formula="y ~ x1 + x2 +
 
     with monkeypatch.context() as patch:
         patch.setattr(dispatch, "bind", capture)
-        fit = pm.fit(formula, data, omega=1, tau=tau, solver_options={"retry": retry})
+        fit = pm.fit(formula, data, omega=1, tau=tau, certification="full", solver_options={"retry": retry})
     assert fit.provenance.certified
     (record,) = seen
     return record

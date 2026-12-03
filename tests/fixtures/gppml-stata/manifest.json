@@ -1,0 +1,534 @@
+[
+ {
+  "panel": "ex_sub",
+  "file": "ex_sub.csv",
+  "y": "trade",
+  "x": [
+   "BRDR",
+   "CLNY",
+   "CNTG",
+   "DIST",
+   "DIST_INTRA",
+   "EU_DGD",
+   "LANG",
+   "RTA_DGD",
+   "WTO_DGD"
+  ],
+  "absorb": [
+   "expc#year",
+   "impc#year"
+  ],
+  "vce": "cluster pair_id",
+  "lambdas": []
+ },
+ {
+  "panel": "nofe_1",
+  "file": "nofe_1.csv",
+  "y": "y",
+  "x": [
+   "x1",
+   "x2"
+  ],
+  "absorb": [],
+  "vce": "robust",
+  "lambdas": [
+   0.5,
+   1.5,
+   2.5
+  ]
+ },
+ {
+  "panel": "nofe_2",
+  "file": "nofe_2.csv",
+  "y": "y",
+  "x": [
+   "x1",
+   "x2"
+  ],
+  "absorb": [],
+  "vce": "robust",
+  "lambdas": []
+ },
+ {
+  "panel": "nofe_3",
+  "file": "nofe_3.csv",
+  "y": "y",
+  "x": [
+   "x1",
+   "x2"
+  ],
+  "absorb": [],
+  "vce": "robust",
+  "lambdas": []
+ },
+ {
+  "panel": "kyy_0",
+  "file": "kyy_0.csv",
+  "y": "y",
+  "x": [
+   "x1",
+   "x2",
+   "x3",
+   "x4",
+   "x5",
+   "x6"
+  ],
+  "absorb": [
+   "oi",
+   "dj"
+  ],
+  "vce": "cluster pair",
+  "lambdas": [
+   0.5,
+   2.0
+  ]
+ },
+ {
+  "panel": "kyy_1",
+  "file": "kyy_1.csv",
+  "y": "y",
+  "x": [
+   "x1",
+   "x2",
+   "x3",
+   "x4",
+   "x5",
+   "x6"
+  ],
+  "absorb": [
+   "oi",
+   "dj"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "kyy_2",
+  "file": "kyy_2.csv",
+  "y": "y",
+  "x": [
+   "x1",
+   "x2",
+   "x3",
+   "x4",
+   "x5",
+   "x6"
+  ],
+  "absorb": [
+   "oi",
+   "dj"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_01",
+  "file": "wz1_01.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": [
+   0.0,
+   0.5,
+   1.0,
+   2.0
+  ]
+ },
+ {
+  "panel": "wz4_01",
+  "file": "wz4_01.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_02",
+  "file": "wz1_02.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz4_02",
+  "file": "wz4_02.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_03",
+  "file": "wz1_03.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz4_03",
+  "file": "wz4_03.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_04",
+  "file": "wz1_04.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_05",
+  "file": "wz1_05.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_06",
+  "file": "wz1_06.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_07",
+  "file": "wz1_07.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_08",
+  "file": "wz1_08.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_09",
+  "file": "wz1_09.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_10",
+  "file": "wz1_10.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_11",
+  "file": "wz1_11.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_12",
+  "file": "wz1_12.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_13",
+  "file": "wz1_13.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_14",
+  "file": "wz1_14.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_15",
+  "file": "wz1_15.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_16",
+  "file": "wz1_16.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_17",
+  "file": "wz1_17.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_18",
+  "file": "wz1_18.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_19",
+  "file": "wz1_19.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_20",
+  "file": "wz1_20.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_21",
+  "file": "wz1_21.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_22",
+  "file": "wz1_22.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_23",
+  "file": "wz1_23.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ },
+ {
+  "panel": "wz1_24",
+  "file": "wz1_24.csv",
+  "y": "y",
+  "x": [
+   "x"
+  ],
+  "absorb": [
+   "oi",
+   "dj",
+   "pair"
+  ],
+  "vce": "cluster pair",
+  "lambdas": []
+ }
+]

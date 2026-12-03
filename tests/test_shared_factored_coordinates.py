@@ -332,7 +332,8 @@ def test_public_gravity_routes_take_shared_factored_actions_without_witness_walk
             )
     finally:
         sys.setprofile(previous)
-    assert fitted.provenance.certified
+    assert fitted.success
+    assert fitted.certificate is None
     np.testing.assert_array_equal(fitted.sample.positions, np.arange(o.size))
     if cancel is not None:
         assert caught is not None

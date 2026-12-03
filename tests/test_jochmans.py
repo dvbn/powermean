@@ -182,7 +182,11 @@ def test_public_fit_and_literal_full_covariance(method, layout):
     )
     assert_allclose(fit.tidy().p_value, 2 * norm.sf(abs(expected.x) / fit.se()))
     assert fit.certificate.status == "local_solution"
-    assert "local root" in fit.summary()
+    summary = fit.summary()
+    assert f"Converged: yes ({fit.certificate.iterations} iterations)" in summary
+    assert summary.endswith("Benatia et al. (2026); Jochmans (2017).")
+    for table in (fit.tidy(), fit.confint(), fit.vcov(), fit.effects()):
+        assert table.attrs["table_note"] == "Benatia et al. (2026)."
     assert f"Jochmans {method.upper()}" in repr(pm.etable(fit))
     assert "Differenced" in repr(pm.etable(fit, scale="effect"))
     # Centering used by author programs alters a common scale on valid cells.

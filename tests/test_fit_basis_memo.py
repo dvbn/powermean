@@ -1,6 +1,6 @@
 """A fit validates each held basis construction once (PERFA item 1).
 
-grouping records that differ only in their
+Codex 19#issuecomment-7226807506: grouping records that differ only in their
 original-row positions, (3, 5, 7, 9) against (4, 6, 8, 10), or only in their block
 names, share a codes-only digest; the complete content distinguishes them and a
 held basis is refused against the changed grouping.  A memo may find a candidate;
@@ -180,7 +180,7 @@ def _arrays(fit):
 def test_a_root_fit_builds_one_basis_and_reports_the_same_bits(
     monkeypatch, omega, tau, order
 ):
-    # the basis route depends on the order of
+    # Advisor 19#issuecomment-7227696559: the basis route depends on the order of
     # the FE terms; both orders must report the base route's bits.
     data = threeway_data("wz2", countries=20, years=5)
     formula = data.formula
@@ -198,7 +198,7 @@ def test_a_root_fit_builds_one_basis_and_reports_the_same_bits(
     monkeypatch.setattr(cb, "_proposal", lambda g: proposals.append(g) or original(g))
     calls = _counted(monkeypatch)
     fit = pm.fit(formula, data.frame, omega=omega, tau=tau, cluster="pair")
-    assert fit.provenance.certified
+    assert fit.success
     assert (fit.provenance.status, fit.provenance.level) == (
         reference.provenance.status,
         reference.provenance.level,

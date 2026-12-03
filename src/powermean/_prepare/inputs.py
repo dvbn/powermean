@@ -175,5 +175,6 @@ def _inputs(
         offset=offset,
         exposure=exposure,
         metadata=metadata,
+        _allow_empty=bool(frame.parts.fixed_effects),
     )
     return inputs, missing

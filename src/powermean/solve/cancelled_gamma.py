@@ -125,7 +125,6 @@ class GammaInverse:
             else None
         )
         self.limit = min(_CG_LIMIT, max_sweeps // 2)
-
     def index(self, change: FloatArray) -> FloatArray:
         """Map an admitted direction to its sorted row index."""
         return self.design.matvec_sorted(self.geometry.expand(change))
@@ -213,3 +212,28 @@ class GammaInverse:
                 return change * scale
         except INVERSE_ERRORS:
             return None
+
+
+def matching_inverse(
+    inverse: GammaInverse | None,
+    geometry: NumericalGeometry,
+    diagonal: FloatArray,
+    max_sweeps: int,
+    *,
+    weight: FloatArray | None = None,
+) -> GammaInverse | None:
+    """Reuse one point's preconditioner only for its exact metric and allowance."""
+    if inverse is None or inverse.geometry is not geometry:
+        return None
+    actual_weight = (
+        (segment_sum(geometry.design.structure, diagonal)
+         / geometry.design.structure.counts)[geometry.design.structure.sorted_codes]
+        if weight is None else weight
+    )
+    if (
+        inverse.limit == min(_CG_LIMIT, max_sweeps // 2)
+        and np.array_equal(inverse.diagonal.view(np.uint64), diagonal.view(np.uint64))
+        and np.array_equal(inverse.weight.view(np.uint64), actual_weight.view(np.uint64))
+    ):
+        return inverse
+    return None

@@ -108,6 +108,7 @@ from powermean.solve.newton_convex import solve as newton_solve
 from powermean.solve.newton_trace import NativeReason, NewtonCandidate, Timing
 from powermean.solve.no_point import StartFailure
 from powermean.solve.options import SolverOptions, root_initializer_options
+from powermean.solve.ordinary_convergence import StagePoint, joint_check, nonlinear_status
 from powermean.solve.reported import ReportedScaleProvider
 from powermean.solve.root_kernel import (
     PathEnd,
@@ -355,19 +356,23 @@ class _StageCertifier:
             ),
         )
 
-    def accepted(self, certified: Certificate) -> bool:
+    def accepted(self, certified: Certificate | StagePoint) -> bool:
         """Whether the certificate passes at either level."""
         return certified.accepted
 
-    def assessment(self, certified: Certificate) -> Assessment:
+    def assessment(self, certified: Certificate | StagePoint) -> Assessment:
         """The retry reading of the certificate (:func:`certificate.assessment`)."""
+        if isinstance(certified, StagePoint):
+            raise ValueError("a native stage has no certificate assessment")
         return assessment(certified)
 
-    def status(self, certified: Certificate, native: NativeReason) -> Status:
+    def status(self, certified: Certificate | StagePoint, native: NativeReason) -> Status:
         """The accepted status composition of the certificate and the reason."""
+        if isinstance(certified, StagePoint):
+            return nonlinear_status(certified.check, native)
         return compose_status(certified, native)
 
-    def point(self, certified: Certificate) -> FloatArray:
+    def point(self, certified: Certificate | StagePoint) -> FloatArray:
         """The point that the certificate assessed."""
         return certified.gamma
 
@@ -386,6 +391,7 @@ class _Fit:
     frequency: bool
     work: WorkLog
     clock: tuple[float, float]
+    native_admission: bool = False
 
     def timing(self) -> Timing:
         """The time since the solve began."""
@@ -567,7 +573,7 @@ def _without_root(
 def _root_conclusion(
     candidate: JointRootCandidate,
     certificate: Certificate,
-    stages: tuple[StageOutcome[Certificate], ...],
+    stages: tuple[StageOutcome[Certificate | StagePoint], ...],
 ) -> Conclusion:
     """Keep the solve's conditioning diagnostics until its handoff has been bound."""
     estimates: dict[str | StageSummary, RootConditionEstimate] = {}
@@ -581,6 +587,8 @@ def _root_conclusion(
         ):
             estimates[key] = estimate
     for index, stage in enumerate(stages):
+        if not isinstance(stage.certified, Certificate):
+            raise ValueError("a full root solve requires the stage certificate")
         if stage.certified is certificate:
             estimate = estimates.get("target")
         elif index > 0 or index == candidate.target_stage:
@@ -590,7 +598,9 @@ def _root_conclusion(
         else:
             continue
         if estimate is not None:
-            estimates[candidate.stages[index].summary] = estimate
+            summary = candidate.stages[index].summary
+            assert summary is not None
+            estimates[summary] = estimate
     object.__setattr__(candidate, "_condition_estimates", MappingProxyType(estimates))
     return Conclusion(
         candidate,
@@ -600,7 +610,7 @@ def _root_conclusion(
     )
 
 
-def _stage(outcome: StageOutcome[Certificate]) -> JointRootStage:
+def _stage(outcome: StageOutcome[Certificate | StagePoint]) -> JointRootStage:
     """The record of one stage outcome, with the summary of its retained point."""
     variance = outcome.variance
     if not isinstance(variance, PowerVariance):
@@ -609,16 +619,17 @@ def _stage(outcome: StageOutcome[Certificate]) -> JointRootStage:
         variance,
         outcome.attempts,
         outcome.retained,
-        summary_of(outcome.certified),
+        summary_of(outcome.certified) if isinstance(outcome.certified, Certificate) else None,
         outcome.status,
         outcome.iterations,
         outcome.evaluations,
+        outcome.certified.check if isinstance(outcome.certified, StagePoint) else None,
     )
 
 
 def _root(
     fit: _Fit, initializer: JointRootInitializer, merit: FloatArray
-) -> tuple[tuple[StageOutcome[Certificate], ...], int, PathEnd, Certificate]:
+) -> tuple[tuple[StageOutcome[Certificate | StagePoint], ...], int, PathEnd, Certificate | StagePoint]:
     """The stages, the target stage's index, how the path ended, its certificate."""
     target = fit.system.variance
     if not isinstance(target, PowerVariance):
@@ -653,7 +664,25 @@ def _root(
         runaway=runaway_stop(system.active_z, system.active_weights, target, opening),
     )
     iterations = RootBudget(max(0, options.max_iter - initializer.iterations))
-    run = RootRun(kernel, iterations, certifier, initializer.converged)
+    def replay(variance: CancelledFamily, gamma: FloatArray, reason: NativeReason) -> tuple[StagePoint, Status]:
+        stage = same_system(system, variance)
+        endpoint = None
+        try:
+            if variance == target:
+                endpoint = work.run("root_equation_replay", lambda: stage.replay(gamma))
+                moment = endpoint.moment
+            else:
+                moment = work.run("root_equation_replay", lambda: stage.moment(gamma))
+        except (FloatingPointError, ValueError):
+            moment = None
+        check = joint_check(stage, moment, options, reason, "root")
+        return StagePoint(gamma, check, endpoint), nonlinear_status(check, reason)
+
+    run: RootRun[JointPoint, Certificate | StagePoint] = RootRun(
+        kernel, iterations, certifier, initializer.converged,
+        native_admission=fit.native_admission,
+        replay=replay if fit.native_admission else None,
+    )
     _, origin = nearest_convex(target)
     # D1 (R41, R67): the path in the power is the outer algorithm; the direct stage
     # at the target runs only where the path ends before it.
@@ -717,7 +746,8 @@ def solve_joint_root(
     intercept: int | None,
     reported: ReportedScaleProvider | None,
     frequency: bool,
-) -> Conclusion | StartFailure:
+    native_admission: bool = False,
+) -> Conclusion | JointRootCandidate | StartFailure:
     """Solve the joint equation outside ``[1, 2]`` and conclude (module docstring).
 
     Parameters
@@ -758,12 +788,20 @@ def solve_joint_root(
     """
     _check(system, options, root_options, start)
     clock = (time.perf_counter(), time.process_time())
-    fit = _Fit(system, options, root_options, reported, frequency, WorkLog(), clock)
+    fit = _Fit(system, options, root_options, reported, frequency, WorkLog(), clock, native_admission)
     initializer = _initializer(fit, start, intercept)
     if isinstance(initializer, StartFailure):
         return initializer
     merit, absence = _merit(fit, initializer)
     if merit is None:
+        if native_admission:
+            return JointRootCandidate(
+                start=_opening(initializer, start), options=options, root_options=root_options,
+                initializer=initializer, merit_metric=root_options.merit_metric, _merit_cholesky=None,
+                stages=(), target_stage=None, continuation_used=False,
+                _point=FloatStorage.store(initializer.point), reason=absence,
+                work=fit.work.snapshot(), timing=fit.timing(), _native_system=system,
+            )
         return _without_root(fit, initializer, start, absence)
     stages, index, ended, certificate = _root(fit, initializer, merit)
     used = len(stages) > 1
@@ -784,5 +822,9 @@ def solve_joint_root(
         work=fit.work.snapshot(),
         timing=fit.timing(),
         path_end=ended,
+        _native_system=system if native_admission else None,
     )
+    if isinstance(certificate, StagePoint):
+        object.__setattr__(candidate, "_native_endpoint", certificate.evaluation)
+        return candidate
     return _root_conclusion(candidate, certificate, stages)

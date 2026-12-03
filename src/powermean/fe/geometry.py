@@ -21,6 +21,7 @@ original-space checks; general structural admission remains outside this layer.
 
 from __future__ import annotations
 
+import sys
 from typing import Protocol, cast
 
 import numpy as np
@@ -53,8 +54,9 @@ from powermean.fe.geometry_gram import (
     GeometryPasses,
     SelectionOutcome,
     SelectionPreparation,
+    _assembled_gram,
     _checked_controls,
-    assembled_gram,
+    _pair_assembly_available,
     geometry_gram,
     reserve_geometry,
     reserve_operator_geometry,
@@ -126,6 +128,8 @@ def numerical_geometry(
     """
     with np.errstate(over="raise", invalid="raise"):
         controls = _checked_controls(gram_rtol, gap_min, max_bytes)
+        if type(design) is not CenteredDesign:
+            raise TypeError("design must come from centered_design")
         selected, ledger, exact, basis_kind = _try_selected(
             design, nuisance_basis, controls, original_slopes
         )
@@ -408,11 +412,15 @@ def _attempt_assembled(
     limit: int,
     q_work: AdmissionWork,
     tracker: SelectionTracker,
+    *,
+    pair_available: bool | None,
 ) -> tuple[Ledger | None, tuple[int, int, int, int]]:
     """Retain attempt evidence on an assembly refusal without changing its error."""
     work = AssemblyWork()
     try:
-        assembled = assembled_gram(design, max_bytes=limit, work=work)
+        assembled = _assembled_gram(
+            design, max_bytes=limit, work=work, pair_available=pair_available
+        )
     except (ValueError, FloatingPointError, np.linalg.LinAlgError) as error:
         prep = _make_selection_prep(
             "assembly_refused",
@@ -425,6 +433,29 @@ def _attempt_assembled(
         _attach_selection_preparation(error, prep)
         raise
     return assembled, work.snapshot()
+
+
+def _operator_offer(design: CenteredDesign, max_bytes: int) -> tuple[bool, bool | None]:
+    """Offer the wider canonical proof only under the default policies."""
+    eligible = operator_candidate(design)
+    check_pairs = max_bytes == sys.maxsize and (
+        eligible or operator_candidate(design, min_levels=1000)
+    )
+    # User budgets and inherited policies keep their existing route. An
+    # operator success bypasses the dense reservation and its arithmetic.
+    if check_pairs:
+        errors = np.geterr()
+        check_pairs = errors["under"] == "ignore" and errors["divide"] == "warn"
+    if not (eligible or check_pairs):
+        return False, None
+    try:
+        reserve_operator_geometry(design, max_bytes, n_kept=0, n_dependent=0)
+    except GeometryBudgetError:
+        return False, None
+    if not check_pairs:
+        return True, None
+    pair_available = _pair_assembly_available(design)
+    return eligible or not pair_available, pair_available
 
 
 def _try_selected(
@@ -445,12 +476,7 @@ def _try_selected(
     if kind != "exact_selection":
         return None, None, None, kind
     rtol, gmin, limit = controls
-    eligible = operator_candidate(design)
-    if eligible:
-        try:
-            reserve_operator_geometry(design, limit, n_kept=0, n_dependent=0)
-        except GeometryBudgetError:
-            eligible = False
+    eligible, pair_available = _operator_offer(design, limit)
     if not eligible:
         reserve_geometry(design, limit)
     tracker = SelectionTracker()
@@ -488,11 +514,20 @@ def _try_selected(
         )
         return None, _fallback_ledger(design, limit, None, prep), exact, "gram_eigh"
     if eligible:
-        operator = _operator_geometry(design, exact, controls, active, tracker)
+        operator = _operator_geometry(
+            design,
+            exact,
+            controls,
+            active,
+            tracker,
+            canonical_only=pair_available is False,
+        )
         if operator is not None:
             return operator, None, exact, kind
     reserve_geometry(design, limit)
-    assembled, asm_info = _attempt_assembled(design, limit, q_work, tracker)
+    assembled, asm_info = _attempt_assembled(
+        design, limit, q_work, tracker, pair_available=pair_available
+    )
     if assembled is not None:
         found, canon = assembled, None
         canon_builds = 0
@@ -624,6 +659,8 @@ def _operator_geometry(
     controls: tuple[float, float, int],
     active: IndexArray,
     tracker: SelectionTracker,
+    *,
+    canonical_only: bool = False,
 ) -> NumericalGeometry | None:
     """Try operator bounds before paying for any retained-square array."""
     quotient, quotient_work = exact
@@ -636,7 +673,12 @@ def _operator_geometry(
             design, limit, n_kept=quotient.rank, n_dependent=dependent
         )
         proven = prove_operator_geometry(
-            design, quotient, active, (rtol, gmin), tracker
+            design,
+            quotient,
+            active,
+            (rtol, gmin),
+            tracker,
+            canonical_only=canonical_only,
         )
     except (
         GeometryBudgetError,

@@ -246,6 +246,7 @@ class RetainedProfiledAttempt:
     final: RetainedProfiledFinal | None
     alarm: RetainedAlarm | None
     assessment: Assessment | None
+    native_converged: bool = False
 
     @property
     def iterations(self) -> int:
@@ -313,7 +314,7 @@ def snapshot_profiled_attempt(
     loss = None if att.loss is None else float(att.loss)
     head = (_owned_iteration(att.iteration), att.reason, str(att.message), op, pt)
     return RetainedProfiledAttempt(
-        *head, loss, fin, _owned_alarm(att.alarm), att.assessment
+        *head, loss, fin, _owned_alarm(att.alarm), att.assessment, att.native_converged
     )
 
 

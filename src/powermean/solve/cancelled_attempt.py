@@ -26,6 +26,7 @@ from powermean.solve.cancelled_loss import (
 )
 from powermean.solve.cancelled_operator import CancelledProblem
 from powermean.solve.cancelled_sparse import positive_definite_solve
+from powermean.solve.convergence import Certification
 from powermean.solve.newton_convex import (
     Solver,
     resolve_provider,
@@ -196,6 +197,7 @@ def run_cancelled_attempts(
     *,
     assess: Callable[[FloatArray], Assessment] | None,
     gamma: GammaAttemptControls | None = None,
+    certification: Certification = "full",
 ) -> Attempts:
     """Resolve the existing provider and run actual same-allowance attempts.
 
@@ -246,7 +248,7 @@ def run_cancelled_attempts(
         attempt,
         assess,
         start,
-        retry=options.retry,
+        retry=options.retry if certification == "full" else 0,
         max_iter=options.max_iter,
         evaluations_remain=lambda: budget.used < budget.limit,
         tol=options.tol,

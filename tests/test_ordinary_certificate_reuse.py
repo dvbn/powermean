@@ -17,7 +17,7 @@ def test_ordinary_ppml_certifies_and_replays_retained_point(counts, monkeypatch,
 
     monkeypatch.setattr(JointSystem, "evaluate", record)
     fitted = pm.ppml(
-        "y ~ x1 + x2 + d", counts, solver_options={"retry": retry}, ssc="none"
+        "y ~ x1 + x2 + d", counts, certification="full", solver_options={"retry": retry}, ssc="none"
     )
 
     assert fitted.provenance.certified

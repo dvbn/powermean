@@ -18,9 +18,12 @@ from powermean.fe.groups import Grouping, encode_blocks
 from powermean.model.variance import FloatArray, PowerVariance
 from powermean.solve import (
     joint_absorbed_step,
+    joint_newton_check,
     joint_weighted_metric,
     warm_joint_projection,
 )
+from powermean.solve.absorbed_certificate_factor import factor_record
+from powermean.solve.absorbed_certificate_point import FreshRows, InnerControls
 from powermean.solve.compact_assembly import JointLayout
 from powermean.solve.compact_matrix import CompactMatrix
 from powermean.solve.reduced_execution import JointFactor, ReducedExecution
@@ -126,6 +129,62 @@ def _assert_direction(
 
 def _unexpected(*_args: object, **_kwargs: object) -> Never:
     raise AssertionError("an absorbed direction reached factor-only setup")
+
+
+@pytest.mark.parametrize("factor_state", ["available", "refused", "nonfinite"])
+def test_cold_endpoint_uses_one_factor_then_the_original_absorbed_fallback(
+    monkeypatch: pytest.MonkeyPatch, factor_state: str
+) -> None:
+    case = _case(2, 2)
+    execution = case.execution
+    sample = Mock(
+        grouping=execution.problem.grouping, active_names=execution.problem.columns
+    )
+    sample.design.matrix = execution.problem.design
+    point = Mock(
+        sample=sample, inner=InnerControls(_TOLERANCE, 24, True, None),
+        _numeric_problem=execution.problem,
+    )
+    rows = FreshRows(case.score, case.curvature, np.ones_like(case.score), False)
+    score = case.canonical.T @ rows.b
+    factored = Mock(wraps=joint_newton_check.block_factorized)
+    absorbed = Mock(wraps=joint_newton_check.solve)
+    if factor_state == "available":
+        monkeypatch.setattr(joint_newton_check, "_workspace", _unexpected)
+    elif factor_state == "refused":
+        record = factor_record("ordinary", "refused", "unavailable")
+        factored.return_value = record, None
+    else:
+        record = factor_record("ordinary", "factored", "")
+        unusable = Mock()
+        unusable.solve.return_value = np.full_like(score, np.nan)
+        factored.return_value = record, unusable
+    monkeypatch.setattr(joint_newton_check, "block_factorized", factored)
+    monkeypatch.setattr(joint_newton_check, "solve", absorbed)
+
+    checked = joint_newton_check.joint_check(
+        point, execution.basis, rows, 1e-8,
+        native=execution.native, score=score, layout=execution.layout,
+    )
+
+    factored.assert_called_once()
+    if factor_state == "available":
+        absorbed.assert_not_called()
+        assert checked.factor is not None
+    else:
+        absorbed.assert_called_once()
+        assert absorbed.call_args.kwargs["score"] is score
+        assert absorbed.call_args.args[4] is rows.b
+        assert absorbed.call_args.kwargs["max_sweeps"] == 24
+        assert checked.factor is None
+        assert [(w.name, w.status) for w in checked.work if w.counters is not None] == [
+            ("Newton check factor", "refused"), ("Newton check absorption", "completed")
+        ]
+    assert checked.correction is not None
+    change = case.canonical @ checked.correction
+    _assert_direction(case, case.curvature, checked.correction, change)
+    assert checked.equation.residual == pytest.approx(np.sqrt(np.mean(change**2)))
+    assert checked.equation.residual > checked.equation.bound == 1e-8
 
 
 def _decline_native_row(*_args: object, **_kwargs: object) -> None:

@@ -206,13 +206,13 @@ def resolve_fe_variance(
     return resolve_cancelled_variance(variance=variance, tau=tau)
 
 
-def resolve_fe_solver(value: object | None) -> Literal["newton"]:
+def resolve_fe_solver(value: object | None) -> Literal["newton", "iols"]:
     """Validate solver for FE models."""
     if value is None or value == "newton":
         return "newton"
     if value == "iols":
-        raise _unimplemented('solver="iols"')
-    raise _invalid("solver", value, messages.format_keys(["newton"]))
+        return "iols"
+    raise _invalid("solver", value, messages.format_keys(["newton", "iols"]))
 
 
 def _cluster_dimensions(cluster: object) -> tuple[str, ...]:

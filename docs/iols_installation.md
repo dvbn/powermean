@@ -3,6 +3,8 @@
 Powermean provides a compiled implementation of the complete no-fixed-effects
 IOLS iteration loop and a corresponding NumPy implementation. Newton remains
 the default solver; installing an IOLS extension does not change that default.
+For the joint fixed-effect route, see
+[joint FE IOLS controls](reference/solver-options.md#joint-fe-iols).
 
 ## Choose the artifact before installing
 
@@ -102,7 +104,7 @@ project still declares the C++ language.
 | `iols_backend="auto"` is refused | Omit the option for automatic availability-based selection. `"auto"` is an internal request label, not a public literal. |
 | A typed default works but its `.to_dict()` mapping fails without C++ | The complete mapping made C++ explicit. Pass the typed record to preserve omission, or explicitly request NumPy. |
 | A budget of one constructs successfully but is refused when fitting | Construction and execution have distinct domains: `max_phase1_iterations` and `stopcrit` require at least two for execution; `max_phase2_evaluations=1` remains valid. Values are not silently clamped. |
-| IOLS refuses FE, weights, offsets, exposure, instruments or a supplied start | This no-FE solver does not support those requests. This is a capability refusal, not a broken installation or a reason for hidden solver substitution. |
+| The no-FE IOLS route refuses weights, offsets, exposure, instruments or a supplied start | These inputs are outside the supported domain of this route. |
 | A fitted solution fails its convergence or inference checks | An installed extension is not a guarantee of a verified fit. Keep the failure visible; changing implementation or weakening a check is not an automatic recovery step. |
 
 The supported IOLS domain uses positive `omega`, power working variance with

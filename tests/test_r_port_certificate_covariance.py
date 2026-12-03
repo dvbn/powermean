@@ -46,6 +46,7 @@ def test_signed_fe_zero_se_certifies_at_the_paired_slope_root(monkeypatch):
         "y ~ 0 + x | g",
         data,
         tau=2.3,
+        certification="full",
         offset="offset",
         cluster="g",
         on_failure="return",
@@ -104,7 +105,8 @@ def test_ddg_rank_uses_the_working_covariance_scale(fit_time, amplitude):
             request, ssc="none"
         )
 
-    assert fit.provenance.certified
+    assert fit.success
+    assert fit.certificate is None
     covariance = fit.vcov().to_numpy()
     assert np.isfinite(covariance).all()
     assert covariance[0, 0] > 0

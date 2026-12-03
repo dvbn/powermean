@@ -10,6 +10,7 @@ import numpy as np
 from powermean.data.inference_requests import Multiway
 from powermean.fe.absorb_numeric import checked_product
 from powermean.inference.absorbed_constant import ConstantRow, constant_influence
+from powermean.inference.absorbed_convergence_input import RequestedInput
 from powermean.inference.absorbed_preflight import (
     AbsorbedFrameRecord,
     AbsorbedPreflight,
@@ -29,7 +30,7 @@ from powermean.solve.sparse_matrix import SparseMatrix
 class D4Input:
     """Current inputs, not an acceptance flag."""
 
-    scale_input: FEScaleInput
+    scale_input: FEScaleInput | RequestedInput
     pre: AbsorbedPreflight
     active_rows: FloatArray
     exp_curv: FloatArray | None

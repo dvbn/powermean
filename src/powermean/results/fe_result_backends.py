@@ -28,6 +28,11 @@ class FEBackend(Protocol):
         ...
 
     @property
+    def success(self) -> bool:
+        """Whether the actual retained fit met its requested admission policy."""
+        ...
+
+    @property
     def certificate(self) -> RetainedCertificateSnapshot | CancelledCertificate | None:
         """The authentic certificate, absent if none formed."""
         ...
@@ -75,10 +80,6 @@ class FEBackend(Protocol):
         ...
 
     def tidy(self, level: float = 0.95) -> pd.DataFrame:
-        """Serve the actual retained capability."""
-        ...
-
-    def summary(self, level: float = 0.95) -> str:
         """Serve the actual retained capability."""
         ...
 

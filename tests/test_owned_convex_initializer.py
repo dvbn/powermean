@@ -57,8 +57,10 @@ def test_automatic_initializer_uses_the_requested_owned_backend(
                 bread="expected",
                 solver_options=controls,
             )
-    assert result.provenance.certified
-    assert reference.provenance.certified
+    assert result.success
+    assert result.certificate is None
+    assert reference.success
+    assert reference.certificate is None
     assert [str(w.message) for w in own_warnings] == [
         str(w.message) for w in old_warnings
     ]

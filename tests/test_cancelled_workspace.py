@@ -131,7 +131,7 @@ def test_selected_reduction_uses_only_the_owned_witnesses(
 
 
 def _cancelling_geometry() -> NumericalGeometry:
-    """one group of four rows, x = (1, 1, -1, -1) and two
+    """discussion_r4715462951: one group of four rows, x = (1, 1, -1, -1) and two
     identical retained two-level blocks labelled (0, 1, 0, 1); full columns
     [x, h, -h, h, -h] with h = (.5, -.5, .5, -.5), x and h kept, witnesses
     (1, -1, 1, -1)."""

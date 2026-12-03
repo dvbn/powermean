@@ -257,7 +257,8 @@ def test_default_positive_gamma_fit_reuses_its_issued_connectivity_witness() -> 
     finally:
         sys.setprofile(previous)
 
-    assert fit.provenance.certified, fit.provenance.status
+    assert fit.success, fit.provenance.status
+    assert fit.certificate is None
     np.testing.assert_array_equal(fit.sample.positions, np.arange(group.size))
     assert len(rows_using_memo) >= 2
     basis, memo = rows_using_memo[0]

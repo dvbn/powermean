@@ -78,6 +78,19 @@ def test_modern_legacy_fixest_and_raw_multiway_end_to_end() -> None:
                 ssc="none",
             )
     assert exc_info.value.identifier == "convergence.unusable_covariance"
+    assert "'x'" in str(exc_info.value)
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        refused = pm.ppml(
+            "y ~ 1 + x", df, vcov={"cluster": "a + b", "psd": "none"},
+            ssc="none", on_failure="return",
+        )
+    assert not refused.success and refused.certificate is None
+    assert refused.provenance.convergence["unusable_coefficients"] == ("x",)
+    with pytest.raises(pm.ConvergenceError) as withheld:
+        refused.se()
+    assert withheld.value.identifier == "convergence.unusable_covariance"
+
 
     # Explicit psd="cgm" under ssc="none", ssc="regression", and custom pm.ssc
     # select the modern reghdfe sequence and name reghdfe in covariance.psd_adjusted.
@@ -119,7 +132,8 @@ def test_modern_legacy_fixest_and_raw_multiway_end_to_end() -> None:
     # psd="fixest" floors eigenvalues below 1e-12 directly on the reported matrix.
     with warnings.catch_warnings(record=True) as caught_fixest:
         warnings.simplefilter("always")
-        fixest_mat = base.vcov({"cluster": "a + b", "psd": "fixest"}, ssc="none")
+        adjusted_view = base.with_vcov({"cluster": "a + b", "psd": "fixest"}, ssc="none")
+        fixest_mat = adjusted_view.vcov()
     fixest_adj = [
         item.message
         for item in caught_fixest
@@ -129,6 +143,12 @@ def test_modern_legacy_fixest_and_raw_multiway_end_to_end() -> None:
     assert len(fixest_adj) == 1
     assert "as fixest does" in str(fixest_adj[0])
     assert np.min(np.linalg.eigvalsh(fixest_mat.to_numpy())) >= FIXEST_TOL * 0.999
+
+    table = pm.etable(base, adjusted_view, names=("Base", "Adjusted"))
+    assert (
+        "Multiway covariance eigenvalues were adjusted under the fixest rule in Adjusted."
+        in table.notes
+    )
 
 
 def test_absorbed_fe_multiway_psd_notes_name_sequence() -> None:
@@ -175,7 +195,7 @@ def test_retained_expected_cgm_uses_one_assembly(
     monkeypatch.setattr(absorbed_constant, "_expected_slope_rows", lambda *_: None)
     df = _indefinite_multiway_frame()
     df["fe"] = np.arange(len(df)) % 2
-    fit = pm.fit("y ~ x | fe", df, tau=1.5, vcov="robust", retain=("a", "b"))
+    fit = pm.fit("y ~ x | fe", df, certification="full", tau=1.5, vcov="robust", retain=("a", "b"))
     request = {"cluster": "a + b", "psd": "cgm", "ssc": "stata", "bread": "expected"}
 
     if route == "pivoted":
@@ -244,6 +264,7 @@ def test_initial_expected_cgm_reuses_its_slope_factor(
         fit = pm.fit(
             "y ~ x | fe",
             df,
+            certification="full",
             tau=1.5,
             bread="expected",
             ssc="stata",
@@ -283,6 +304,7 @@ def test_expected_cgm_absorbs_slopes_in_fit_and_retained_covariance() -> None:
         return pm.fit(
             "y ~ x | fe",
             data,
+            certification="full",
             tau=1.5,
             bread="expected",
             ssc="stata",
@@ -324,6 +346,7 @@ def test_expected_cgm_absorbs_slopes_in_fit_and_retained_covariance() -> None:
     robust = pm.fit(
         "y ~ x | fe",
         data,
+        certification="full",
         tau=1.5,
         vcov="robust",
         retain=("a", "b"),

@@ -63,7 +63,9 @@ controls or a stored flag cannot support a claim.
 from __future__ import annotations
 
 import importlib
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import numpy as np
@@ -78,7 +80,7 @@ from powermean.solve.support_problem import (
     indices,
     require_same,
 )
-from powermean.solve.support_projection import ProjectionControls
+from powermean.solve.support_projection import ProjectionControls, _RectifierDesign
 from powermean.solve.support_rectifier import (
     RectifierControls,
     RectifierOutcome,
@@ -441,7 +443,8 @@ def require_current(result: SupportResult, problem: SupportProblem) -> None:
 
 
 def analyze_support(
-    problem: SupportProblem, controls: SupportControls, *, allow_overlap: bool = False
+    problem: SupportProblem, controls: SupportControls, *, allow_overlap: bool = False,
+    _reuse_rectifier_design: bool = False,
 ) -> SupportResult:
     """One fresh support analysis of the current sample under explicit controls.
 
@@ -492,12 +495,22 @@ def analyze_support(
         graph = _two_block_fe_witness(problem, controls.ir)
         if graph is not None:
             return SupportResult(*found, fe, None, None, (graph,), None, "", "fe_graph")
-    ir: RectifierOutcome = iterative_rectifier(problem, controls.ir, initial)
+    rectify: Callable[..., RectifierOutcome] = iterative_rectifier
+    if (
+        _reuse_rectifier_design and iterative_rectifier is _iterative_rectifier
+        and type(problem) is SupportProblem and type(controls) is SupportControls
+        and type(problem.variance) is PowerVariance and problem.variance.tau == 1.
+        and problem.omega == 1. and problem.n_blocks == 2 and problem.n_slopes
+        and controls.ir.projection.acceleration
+    ):
+        design = _RectifierDesign(problem, controls.ir.projection, controls.ir.tolerance)
+        rectify = partial(_iterative_rectifier, _design=design)
+    ir = rectify(problem, controls.ir, initial)
     if not (ir.completion or initial or ir.witnesses):
         # Inconclusive.  A slope that the effects, or the effects and earlier slopes,
         # absorb can be the cause: its absorption noise counts as rank.  One second
         # attempt with such slopes set aside; it stands only if it concludes.
-        again = iterative_rectifier(problem, controls.ir, initial, set_aside=True)
+        again = rectify(problem, controls.ir, initial, set_aside=True)
         if again.completion or again.witnesses:
             ir = again
         elif (
@@ -543,7 +556,8 @@ def analyze_support(
 
 
 def analyze_sample_support(
-    problem: SupportProblem, controls: SupportControls
+    problem: SupportProblem, controls: SupportControls, *, _reuse_rectifier_design: bool = False
 ) -> SupportResult:
     """Analyze support during sample composition with the authorized certificate."""
-    return analyze_support(problem, controls, allow_overlap=True)
+    reuse = {"_reuse_rectifier_design": True} if _reuse_rectifier_design else {}
+    return analyze_support(problem, controls, allow_overlap=True, **reuse)

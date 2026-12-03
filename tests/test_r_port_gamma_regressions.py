@@ -14,7 +14,8 @@ import powermean as pm
 @pytest.mark.filterwarnings(
     "ignore:clustering with no dimension:powermean.errors.CoverageWarning"
 )
-def test_cancelled_gamma_certifies_the_centered_equation():
+@pytest.mark.parametrize("mode", ["full", "convergence"])
+def test_cancelled_gamma_certifies_the_centered_equation(mode):
     delta = 2.0**-28
     shift = 0.25
     x = [0.5 + delta, 0.5 - delta, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
@@ -32,13 +33,15 @@ def test_cancelled_gamma_certifies_the_centered_equation():
         "y ~ 0 + x | firm + period",
         data,
         tau=2,
+        certification=mode,
         cancel="firm",
         offset="offset",
         cluster="rows",
         ssc="none",
         on_failure="return",
     )
-    assert fit.provenance.certified, fit.provenance.status
+    assert fit.success, fit.provenance.status
+    assert fit.provenance.certified == (mode == "full")
     assert fit.sample.positions.tolist() == list(range(len(data)))
     slope = float(fit.coef()["x"])
     with localcontext() as context:
@@ -78,12 +81,27 @@ def fit_joint_gamma(epsilon, prepared, **extra):
 @pytest.mark.parametrize("prepared", [False, True], ids=["formula", "prepared"])
 @pytest.mark.parametrize("exponent", [31, 37, 38, 39, 40])
 @pytest.mark.filterwarnings("ignore:Low fitted means:powermean.errors.NumericalWarning")
+@pytest.mark.parametrize("full", [False, True], ids=["default", "full"])
 def test_joint_gamma_certifies_the_finite_root_near_the_support_boundary(
-    exponent, prepared
+    exponent, prepared, full
 ):
     epsilon = 2.0**-exponent
-    fit = fit_joint_gamma(epsilon, prepared)
-    assert fit.provenance.status == "verified"
+    policy = {"certification": "full"} if full else {}
+    fit = fit_joint_gamma(epsilon, prepared, **policy)
+    if not full:
+        assert not fit.success
+        assert fit.provenance.status == "equation_check_failed"
+        assert fit.certificate is None
+        assert fit.sample.positions.tolist() == list(range(24))
+        check = fit.provenance.convergence
+        assert check["native_converged"]
+        step, = [x for x in check["equations"] if x["name"] == "one more Newton step"]
+        assert step["residual"] > step["bound"] or "unavailable" in step["reason"]
+        with pytest.raises(pm.ConvergenceError):
+            fit.se()
+        return
+    assert fit.success, fit.provenance.status
+    assert fit.provenance.status == ("verified" if full else "converged")
     assert fit.sample.positions.tolist() == list(range(24))
     # Exact row scores at the finite root balance the cell and slope equations.
     e = Fraction(epsilon)
@@ -93,12 +111,15 @@ def test_joint_gamma_certifies_the_finite_root_near_the_support_boundary(
     assert fit.coef()["x"] == pytest.approx(
         log(epsilon) - log(3.0 - epsilon), rel=0, abs=1e-12
     )
-    certificate = fit.certificate
-    defaults = pm.solver_defaults()
-    assert certificate.strict == ()
-    for name in ("tol", "tol_secondary", "rcond_min", "coef_tol"):
-        assert getattr(certificate.controls, name) == getattr(defaults, name)
-    assert certificate.measures.rcond > certificate.controls.rcond_min
+    if full:
+        certificate = fit.certificate
+        defaults = pm.solver_defaults()
+        assert certificate.strict == ()
+        for name in ("tol", "tol_secondary", "rcond_min", "coef_tol"):
+            assert getattr(certificate.controls, name) == getattr(defaults, name)
+        assert certificate.measures.rcond > certificate.controls.rcond_min
+    else:
+        assert fit.certificate is None
 
     # All cells have the same profile, so removing the weighted cell mean
     # gives the efficient slope influence for either working curvature.
@@ -144,8 +165,9 @@ def test_joint_gamma_at_the_boundary_has_genuine_recession(prepared):
     assert not ran
     assert not default.provenance.certified
     assert default.provenance.status != "no_finite_root"
-    assert default.provenance.to_dict()["existence"]["analysis"] == "not_requested"
-    fit = fit_joint_gamma(0.0, prepared, sample_analysis="exact")
+    assert default.provenance.status == "equation_check_failed"
+    assert default.provenance.to_dict()["existence"]["analysis"] == "not_run_after_failed_equation_replay"
+    fit = fit_joint_gamma(0.0, prepared, sample_analysis="exact", certification="full")
     assert fit.provenance.status == "no_finite_root"
     assert not fit.provenance.certified
     assert fit.certificate is None

@@ -144,6 +144,9 @@ class RootKernel[StateT: RootState]:
     certified_stop: bool = False
     criterion: Callable[[StateT], float] | None = None
     runaway: Callable[[StateT], str] | None = None
+    # Only convergence-mode assessed stages require an actual native score stop.
+    # Existing light intermediate stages retain their established floor rule.
+    require_native_stop: bool = False
 
 
 class RootCertifier[CertifiedT](Protocol):
@@ -194,6 +197,28 @@ class RootRun[StateT: RootState, CertifiedT]:
         Callable[[CancelledFamily, FloatArray, NativeReason], tuple[CertifiedT, Status]]
         | None
     ) = None
+    runaway_certificate: Callable[[CancelledFamily, FloatArray], CertifiedT] | None = (
+        None
+    )
+    native_admission: bool = False
+    replay: (
+        Callable[[CancelledFamily, FloatArray, NativeReason], tuple[CertifiedT, Status]]
+        | None
+    ) = None
+    # An optional current-point stop after the native line search stalls. A
+    # declined offer leaves the original native failure and path intact.
+    stall: Callable[[CancelledFamily, FloatArray], CertifiedT | None] | None = None
+
+    def __post_init__(self) -> None:
+        """A convergence stage names its fresh replay, separate from its solver."""
+        if self.native_admission:
+            if self.replay is None:
+                raise ValueError("native stage admission requires a fresh replay")
+            object.__setattr__(
+                self,
+                "kernel",
+                replace(self.kernel, certified_stop=False, require_native_stop=True),
+            )
 
 
 @dataclass(frozen=True, eq=False)
@@ -443,6 +468,10 @@ class _Stop[StateT: RootState]:
         if best is None and not floor and not converged(kernel, score, self._variance):
             return None
         if self._assess is None:
+            if kernel.require_native_stop and not converged(
+                kernel, score, self._variance
+            ):
+                return None
             return _End(theta, merit, "root tol met")
         assessed = self._assess(theta)
         if _strict(assessed, kernel.options.tol):
@@ -510,6 +539,10 @@ def run_root_attempt[StateT: RootState](
             return _stop_record(
                 opening, end.theta, "native_stop", counts, merit_pair, msg=end.msg
             )
+        if floor and kernel.require_native_stop:
+            reason = "line_search_failure"
+            msg = "roundoff floor reached before the native root tolerance"
+            break
         if step_idx == max_iter:
             break
         try:
@@ -566,6 +599,8 @@ def _should_retry[StateT: RootState, CertifiedT](
 ) -> tuple[bool, bool]:
     """Whether a stage attempt warrants its single retry; whether the start was read."""
     kernel, certifier = run.kernel, run.certifier
+    if run.native_admission:
+        return False, False
     can_retry = (
         kernel.options.retry == 1
         and not certifier.accepted(first_cert)
@@ -630,7 +665,36 @@ def run_root_stage[StateT: RootState, CertifiedT](
     stage_max_iter = min(kernel.root_options.root_max_iter, rem_global)
     first, latest = _attempt(run, stage_variance, start_theta, stage_max_iter)
     run.iter_budget.used += first.iterations
-    first_cert = latest.certify(first.point)
+    if run.native_admission:
+        assert run.replay is not None
+        checked = (
+            run.stall(stage_variance, first.point)
+            if run.stall is not None and first.native == "line_search_failure"
+            else None
+        )
+        if checked is None:
+            replayed, status = run.replay(stage_variance, first.point, first.native)
+        else:
+            first = replace(
+                first, native="native_stop", newton_stall=True,
+                message=f"{first.message}; original-index Newton stop at the stalled point",
+            )
+            replayed, status = checked, "converged"
+        return StageOutcome(
+            stage_variance,
+            (first,),
+            0,
+            replayed,
+            status,
+            first.iterations,
+            first.evaluations,
+        )
+    runaway_certificate = run.runaway_certificate
+    first_cert = (
+        runaway_certificate(stage_variance, first.point)
+        if runaway_certificate is not None and _attempt_ran_away(first)
+        else latest.certify(first.point)
+    )
     retry, assessed_start = _should_retry(
         run,
         stage_variance,
@@ -682,7 +746,11 @@ def _attempt[StateT: RootState, CertifiedT](
     latest = _Latest(run.certifier, variance)
     if run.attempt is not None:
         return run.attempt(variance, point, max_iter), latest
-    assess = latest.assess if run.kernel.certified_stop else None
+    assess = (
+        latest.assess
+        if run.kernel.certified_stop and not run.native_admission
+        else None
+    )
     record = run_root_attempt(
         run.kernel, variance, point, max_iter=max_iter, assess=assess
     )
@@ -690,6 +758,18 @@ def _attempt[StateT: RootState, CertifiedT](
 
 
 # ------------------------------------------------------------------ continuation
+
+
+def _stage_accepted[StateT: RootState, CertifiedT](
+    run: RootRun[StateT, CertifiedT], stage: StageOutcome[CertifiedT]
+) -> bool:
+    """A fresh replay alone cannot admit a failed native convergence stage."""
+    if run.native_admission and (
+        not stage.attempts
+        or stage.attempts[stage.retained].native != "native_stop"
+    ):
+        return False
+    return run.certifier.accepted(stage.certified)
 
 
 def run_continuation[StateT: RootState, CertifiedT](
@@ -712,7 +792,8 @@ def run_continuation[StateT: RootState, CertifiedT](
     """
     kernel, certifier = run.kernel, run.certifier
     if (
-        certifier.accepted(direct.certified)
+        _stage_accepted(run, direct)
+        or (run.native_admission and direct.status == "equation_check_failed")
         or kernel.root_options.continuation != "fallback"
         or not run.continuation_origin_ready
         or (
@@ -754,7 +835,7 @@ def run_continuation[StateT: RootState, CertifiedT](
             # raw-score stopping alone can stall a path near weak curvature.
             refining = replace(
                 run,
-                kernel=replace(kernel, certified_stop=True),
+                kernel=replace(kernel, certified_stop=not run.native_admission),
                 attempt=None,
                 stage=None,
             )
@@ -768,7 +849,9 @@ def run_continuation[StateT: RootState, CertifiedT](
         stages.append(stage)
         if step_var == target_variance:
             final_stage = stage
-        if certifier.accepted(stage.certified):
+            if run.native_admission and stage.status == "equation_check_failed":
+                break
+        if _stage_accepted(run, stage):
             curr_theta = certifier.point(stage.certified)
             path.accepted(step_var)
         elif not path.rejected(step_var):
@@ -790,13 +873,16 @@ RUNAWAY_PREFIX = "runaway stop"
 PATH_HALVINGS = 4
 
 
+def _attempt_ran_away(attempt: RootAttemptRecord) -> bool:
+    """Whether this attempt ended on the runaway stop."""
+    return attempt.native == "numerical_breakdown" and attempt.message.startswith(
+        RUNAWAY_PREFIX
+    )
+
+
 def _ran_away[CertifiedT](stage: StageOutcome[CertifiedT]) -> bool:
     """Whether an attempt of the stage ended on the runaway stop."""
-    return any(
-        attempt.native == "numerical_breakdown"
-        and attempt.message.startswith(RUNAWAY_PREFIX)
-        for attempt in stage.attempts
-    )
+    return any(_attempt_ran_away(attempt) for attempt in stage.attempts)
 
 
 def run_path[StateT: RootState, CertifiedT](
@@ -867,7 +953,13 @@ def run_path[StateT: RootState, CertifiedT](
         else:
             stage = run_root_stage(stage_run, step_var, curr_theta)
         stages.append(stage)
-        if certifier.accepted(stage.certified):
+        if (
+            stage_run.native_admission
+            and step_var == target_variance
+            and stage.status == "equation_check_failed"
+        ):
+            return tuple(stages), stage, "path"
+        if _stage_accepted(stage_run, stage):
             if step_var == target_variance:
                 return tuple(stages), stage, "path"
             curr_theta = certifier.point(stage.certified)
@@ -901,7 +993,7 @@ def _light_stage[StateT: RootState, CertifiedT](
     certificate is for the final result.
     """
     assert run.light is not None
-    kernel = replace(run.kernel, certified_stop=False)
+    kernel = replace(run.kernel, certified_stop=False, require_native_stop=False)
     remaining = max(0, run.iter_budget.limit - run.iter_budget.used)
     max_iter = min(kernel.root_options.root_max_iter, remaining)
     record = run_root_attempt(kernel, variance, start, max_iter=max_iter)
@@ -930,6 +1022,7 @@ class PathStage:
     variance: CancelledFamily
     accepted: bool
     ran_away: bool
+    equation_check_failed: bool = False
 
 
 def replay_path(
@@ -982,6 +1075,16 @@ def replay_path(
         if ended or stage.variance != path.next_variance():
             return None
         openings.append(last)
+        if stage.equation_check_failed:
+            return (
+                tuple(openings)
+                if closing
+                and end == "path"
+                and stage.variance == target
+                and not stage.accepted
+                and not stage.ran_away
+                else None
+            )
         if stage.accepted:
             if stage.variance == target:
                 return tuple(openings) if closing and end == "path" else None

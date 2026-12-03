@@ -230,7 +230,9 @@ def test_a_fit_with_the_large_block_last_takes_no_eager_fill(tau: float) -> None
                 cluster="pair",
                 **_PYTHON,
             )
-        assert fit.provenance.certified
+        assert fit.success, fit.provenance.status
+        assert fit.provenance.status == "converged"
+        assert fit.certificate is None
         assert found["eager"] == [0]
         assert found["work"]
         work[order] = found["work"]
@@ -321,7 +323,11 @@ def _fits(
             try:
                 fit = pm.fit(_reordered(formula, order), frame, **options)
             except (ExistenceError, ConvergenceError) as error:
-                found.append({"meta": (type(error).__name__,)})
+                found.append({
+                    "meta": (type(error).__name__,),
+                    "status": error.status,
+                    "last_state": error.last_state,
+                })
                 continue
         found.append(_record(fit, frame, caught))
     return found
@@ -420,6 +426,8 @@ def test_one_and_two_way_fits_do_not_depend_on_the_order(
 @pytest.mark.parametrize("tau", [1.0, 2.1])
 def test_cancelled_and_mixed_fits_do_not_depend_on_the_order(tau: float) -> None:
     data = threeway_data("wz2", countries=10, years=4)
+    # Postfit calibration has its own stopping rule. Request accuracy below
+    # this test's 1e-12 point comparison across different sweep orders.
     records = _fits(
         data.formula,
         data.frame,
@@ -428,6 +436,7 @@ def test_cancelled_and_mixed_fits_do_not_depend_on_the_order(tau: float) -> None
         tau=tau,
         cancel="pair",
         cluster="pair",
+        solver_options={"absorbed_options": {"profile_tol": 2e-13}},
     )
     assert "coef" in records[0]
     _agree(records, _ROOT)
@@ -451,13 +460,17 @@ def _roots_design() -> pd.DataFrame:
 
 @pytest.mark.parametrize("tau", [2.5, 0.5, 1.5])
 @pytest.mark.parametrize("cancel", [None, "g"])
+@pytest.mark.parametrize("certification", ["full", "convergence"])
 def test_the_selected_root_does_not_depend_on_the_order(
-    tau: float, cancel: str | None
+    tau: float, cancel: str | None, certification: str
 ) -> None:
     # Every order selects the same root (to a few ulps).  The joint covariance of
     # these extreme rows (y of 1e-8 beside 100) is ill-conditioned: 1e-10 apart
     # across the orders at tau 2.5, on the review base as here.
-    options: dict[str, Any] = {"omega": 1.0, "tau": tau, "cluster": "g", "ssc": "none"}
+    options: dict[str, Any] = {
+        "omega": 1.0, "tau": tau, "cluster": "g", "ssc": "none",
+        "certification": certification,
+    }
     if cancel is not None:
         options["cancel"] = cancel
     records = _fits("y ~ x | g + h + k", _roots_design(), _ALL, **options)
@@ -507,6 +520,7 @@ def _witness_fit(frame: pd.DataFrame, formula: str, backend: str) -> Result:
         return pm.fit(
             formula,
             frame,
+            certification="full",
             omega=1.0,
             tau=2.1,
             bread="expected",

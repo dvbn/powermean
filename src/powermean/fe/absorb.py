@@ -481,6 +481,7 @@ def absorb(
     state: AbsorptionState | None = None,
     requirement: Requirement | None = None,
     _allow_direct: bool = True,
+    _presolve_rows: bool = False,
 ) -> AbsorptionResult:
     """Absorb the blocks of ``prepared`` from every column of ``values``.
 
@@ -511,6 +512,8 @@ def absorb(
 
     _allow_direct : bool, optional
         Whether this private call can try the two-block factor after its CG probe.
+    _presolve_rows : bool, optional
+        Whether the presolve caller may offer the ordered native row operations.
 
     Returns
     -------
@@ -538,7 +541,7 @@ def absorb(
         else _bound(state, prepared, names)
     )
     inputs = (
-        _input_reductions(prepared)
+        _input_reductions(prepared, presolve_rows=_presolve_rows)
         if required is None and _input_reductions is _INPUT_REDUCTIONS
         else None
     )

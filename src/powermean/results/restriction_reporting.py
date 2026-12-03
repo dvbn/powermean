@@ -7,14 +7,18 @@ only coefficient-sized tuples; arrays, metadata and tables are fresh copies.
 from __future__ import annotations
 
 import math
-from fractions import Fraction
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Literal
 
 import numpy as np
 import pandas as pd
 
-from powermean.effects.targets import CovarianceProjection, ReportingContext, rounded_coordinate
+from powermean.effects.targets import (
+    CovarianceProjection,
+    ReportingContext,
+    rounded_coordinate,
+)
 from powermean.inference.coefficient_combinations import (
     RestrictionEstimate,
     ScalarEstimate,
@@ -25,6 +29,7 @@ from powermean.inference.coefficient_combinations import (
 from powermean.inference.coefficient_expressions import affine, equality, nonlinear
 from powermean.model.variance import FloatArray
 from powermean.results.effect_reporting import context_metadata
+from powermean.results.table_frame import cite_frame
 
 RANK_RULE = (
     "numpy.linalg.matrix_rank default: largest singular value times the largest "
@@ -112,7 +117,7 @@ class CombinationResult:
         """Fresh one-row table with detached metadata."""
         table = pd.DataFrame([self.to_dict()])
         table.attrs.update(self.metadata)
-        return table
+        return cite_frame(table)
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,7 +196,7 @@ class RestrictionResult:
         """Fresh one-row table with detached metadata."""
         table = pd.DataFrame([self.to_dict()])
         table.attrs.update(self.metadata)
-        return table
+        return cite_frame(table)
 
 
 def linear_result(

@@ -211,6 +211,15 @@ def block_preflight(
     )
 
 
+@dataclass(frozen=True)
+class _BreadRows:
+    """Available influence rows or observed matrix for the selected HC bread."""
+
+    observed: FloatArray | None = None
+    hessian: SparseMatrix | CompactMatrix | None = None
+    requested: FloatArray | None = None
+
+
 def block_composition(
     design: FloatArray,
     basis: CertificateBasis,
@@ -233,6 +242,51 @@ def block_composition(
     holds them; otherwise the caller can pass its checked ``observed_hessian``.
     This is an internal helper: the caller binds the inputs to one point.
     """
+    return _block_hc(
+        design,
+        basis,
+        rows,
+        fisher,
+        preflight,
+        bread=bread,
+        available=_BreadRows(observed_influence, observed_hessian),
+    )
+
+
+def block_with_rows(
+    design: FloatArray,
+    basis: CertificateBasis,
+    rows: FreshRows,
+    fisher: FloatArray,
+    preflight: BlockPreflight,
+    *,
+    bread: Bread,
+    influence: FloatArray,
+) -> HCCovariance:
+    """Apply the HC leverage and covariance to rows already formed for this bread."""
+    if influence.shape != design.shape:
+        raise ValueError("the requested influence rows must match the joint design")
+    return _block_hc(
+        design,
+        basis,
+        rows,
+        fisher,
+        preflight,
+        bread=bread,
+        available=_BreadRows(requested=influence),
+    )
+
+
+def _block_hc(
+    design: FloatArray,
+    basis: CertificateBasis,
+    rows: FreshRows,
+    fisher: FloatArray,
+    preflight: BlockPreflight,
+    *,
+    bread: Bread,
+    available: _BreadRows,
+) -> HCCovariance:
     if type(rows) is not FreshRows or type(basis) is not CertificateBasis:
         raise TypeError("rows must be FreshRows and basis a CertificateBasis")
     matrix = _finite_array(design, "design")
@@ -274,25 +328,9 @@ def block_composition(
         if not undefined:
             weighted = multipliers(found, leverage, pre.count)
             values = weighted.values
-    if bread == "observed" and observed_influence is not None:
-        influence = observed_influence
-    else:
-        curvature = (
-            rows.curvature
-            if bread == "observed"
-            else checked_product(a, fisher, "Gram weight")
-        )
-        if observed_influence is not None and _same_bits(curvature, rows.curvature):
-            influence = observed_influence
-        else:
-            information = observed_hessian if bread == "observed" else None
-            influence = same_point_influence(
-                matrix,
-                basis,
-                rows.b,
-                information or compact_hessian(matrix, curvature, basis),
-                bread=bread,
-            ).influence
+    influence = _influence(
+        matrix, basis, rows, fisher, bread=bread, available=available
+    )
     estimate = adjusted_estimate(
         influence[active], a[active], values, frequency=frequency
     )
@@ -311,6 +349,38 @@ def block_composition(
         unstable=unstable,
         undefined=undefined,
     )
+
+
+def _influence(
+    matrix: FloatArray,
+    basis: CertificateBasis,
+    rows: FreshRows,
+    fisher: FloatArray,
+    *,
+    bread: Bread,
+    available: _BreadRows,
+) -> FloatArray:
+    if available.requested is not None:
+        return available.requested
+    if bread == "observed" and available.observed is not None:
+        return available.observed
+    curvature = (
+        rows.curvature
+        if bread == "observed"
+        else checked_product(rows.weights, fisher, "Gram weight")
+    )
+    if available.observed is not None and _same_bits(curvature, rows.curvature):
+        influence = available.observed
+    else:
+        information = available.hessian if bread == "observed" else None
+        influence = same_point_influence(
+            matrix,
+            basis,
+            rows.b,
+            information or compact_hessian(matrix, curvature, basis),
+            bread=bread,
+        ).influence
+    return influence
 
 
 __all__ = [

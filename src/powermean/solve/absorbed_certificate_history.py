@@ -88,7 +88,11 @@ from powermean.solve.linear_absorbed_point import LinearPoint
 from powermean.solve.linear_absorbed_state import AbsorbedLinearCandidate, LinearWork
 from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.newton_absorbed import IndexAttempt, IndexCandidate, IndexFinal
-from powermean.solve.newton_profiled import ProfiledAttempt, ProfiledCandidate
+from powermean.solve.newton_profiled import (
+    ProfiledAttempt,
+    ProfiledCandidate,
+    _marginal_opening_family,
+)
 from powermean.solve.newton_trace import Timing
 from powermean.solve.options import SolverOptions, root_initializer_options
 from powermean.solve.profiled_indications import Alarm
@@ -97,6 +101,7 @@ from powermean.solve.profiled_loss import (
     AbsorptionCall,
     FinalWork,
     FinalWorkPurpose,
+    MarginalOpeningWork,
     ProfileCall,
     SolveWork,
 )
@@ -110,7 +115,7 @@ from powermean.solve.root_kernel import (
 )
 from powermean.systems.profiled import PointProfile, ProfiledProblem
 
-Route = Literal["profiled", "reduced", "index", "linear", "root"]
+Route = Literal["profiled", "reduced", "index", "linear", "root", "iols"]
 Family = PowerVariance | NB2Variance
 FinalRecord = FinalWork | IndexFinal | AbsorptionResult
 NATIVE = (
@@ -214,8 +219,46 @@ def _profile_counted(call: ProfileCall) -> bool:
     return all(_count(a) and _count(c) and c <= a for a, c in pairs)
 
 
+def _marginal_work(candidate: ProfiledCandidate) -> None:
+    """Check the optional analytic visit in the admitted solve history."""
+    work = candidate.work.marginal_opening
+    if work is None:
+        return
+    require(type(work) is MarginalOpeningWork)
+    grouping = candidate.sample.grouping
+    require(
+        _marginal_opening_family(candidate.variance, candidate.final_work_purpose)
+        and candidate.execution == "reduced_nonlinear"
+        and candidate.start is not None
+        and candidate.start.source == "automatic"
+        and grouping is not None
+    )
+    assert grouping is not None
+    blocks = grouping.blocks
+    largest = max(range(len(blocks)), key=lambda i: blocks[i].n_levels)
+    require(type(work.block) is int and work.block == largest)
+    if work.stage == "accepted":
+        require(work.refusal is None)
+    else:
+        require(work.stage in ("base", "block", "coordinates", "conditional", "loss"))
+        require(type(work.refusal) is str and bool(work.refusal))
+    if work.stage in ("loss", "accepted"):
+        require(
+            any(
+                call.attempt == call.iteration == 0
+                and call.role == "initial"
+                and call.scope == "conditional"
+                and call.block != largest
+                and call.status == "converged"
+                for call in candidate.work.profiles
+            )
+        )
+
+
 def _controls(candidate: ProfiledCandidate | IndexCandidate) -> None:
     """Every logged call ran under the candidate's controls, within its domains."""
+    if isinstance(candidate, ProfiledCandidate):
+        _marginal_work(candidate)
     options, work, attempts = candidate.absorbed, candidate.work, candidate.attempts
     budget, flag = options.absorb_max_sweeps, options.absorb_acceleration
     rhs: tuple[RHSCall, ...] = work.rhs if isinstance(work, IndexWork) else ()
@@ -264,9 +307,13 @@ def _common(
     sample, absorbed = candidate.sample, candidate.absorbed
     if type(candidate) is ProfiledCandidate:
         require(candidate.execution in ("profiled", "reduced_nonlinear"))
-        require(candidate.final_work_purpose in ("result", "root_initializer"))
+        require(
+            candidate.final_work_purpose
+            in ("result", "root_initializer", "variance_pilot")
+        )
         if candidate.final_work_purpose == "root_initializer":
             require(candidate.options.retry == 0)
+        if candidate.final_work_purpose != "result":
             require(candidate.assessments == 0 and candidate.initial_assessment is None)
     require(type(sample) is FESample and type(candidate.options) is SolverOptions)
     require(type(absorbed) is AbsorbedOptions and absorbed.absorbed == organization)
@@ -316,7 +363,7 @@ def profiled_history(
     if type(candidate) is not ProfiledCandidate:
         raise TypeError("candidate must be a ProfiledCandidate")
     if (
-        purpose not in ("result", "root_initializer")
+        purpose not in ("result", "root_initializer", "variance_pilot")
         or candidate.final_work_purpose != purpose
     ):
         raise ValueError("candidate final-work purpose does not match this history")
@@ -343,7 +390,7 @@ def profiled_history(
             final.absorbed,
             final.alarm,
         )
-        if final.purpose == "root_initializer":
+        if final.purpose != "result":
             names = ("point", "equations", "alarm")
             values = (final.point, final.equations, final.alarm)
         present, unreached = _parts(names, values)
@@ -471,15 +518,28 @@ def _root_initializer(candidate: AbsorbedRootCandidate) -> None:
         return
     below = candidate.variance.tau < 1.0
     kind, tau = ("ppml_tau1", 1.0) if below else ("gamma_tau2", 2.0)
-    require(candidate.start is None and initializer.kind == kind)
-    require(initializer.variance == PowerVariance(tau))
+    pilot = initializer.kind == "variance_pilot"
+    require(candidate.start is None)
+    if pilot:
+        require(type(initializer.variance) is PowerVariance)
+        require(not outside_convex(initializer.variance))
+        if initializer.variance != PowerVariance(tau):
+            require(len(candidate.stages) <= 1 and candidate.path_end in ("", "direct"))
+    else:
+        require(initializer.kind == kind and initializer.variance == PowerVariance(tau))
     convex = initializer.candidate
     require(type(convex) is IndexCandidate or type(convex) is ProfiledCandidate)
     assert convex is not None
     require(convex.sample is candidate.sample)
     require(convex.variance == initializer.variance)
     require(convex.absorbed == candidate.absorbed)
-    require(convex.options == root_initializer_options(candidate.options))
+    controls = (
+        candidate.options if pilot else root_initializer_options(candidate.options)
+    )
+    require(convex.options == controls)
+    if type(convex) is ProfiledCandidate:
+        purpose = "variance_pilot" if pilot else "root_initializer"
+        require(convex.final_work_purpose == purpose)
     require(convex.assessments == 0 and convex.initial_assessment is None)
     history = initializer.history
     require(type(history) is CandidateHistory)
@@ -551,12 +611,19 @@ def _root_path(candidate: AbsorbedRootCandidate) -> None:
     recorded = tuple(
         PathStage(
             stage.variance,
-            stage.summary.level is not None or stage.status == LIGHT_ACCEPTED,
+            stage.summary.level is not None
+            or stage.status == LIGHT_ACCEPTED
+            or (
+                stage.summary.convergence is not None
+                and stage.summary.convergence.accepted
+            ),
             any(
                 a.native == "numerical_breakdown"
                 and a.message.startswith(RUNAWAY_PREFIX)
                 for a in stage.attempts
             ),
+            stage.summary.convergence is not None
+            and stage.status == "equation_check_failed",
         )
         for stage in stages
     )
@@ -595,6 +662,13 @@ def _root_attempts(candidate: AbsorbedRootCandidate, stage: AbsorbedRootStage) -
     assert start is not None
     for attempt in stage.attempts:
         require(type(attempt) is RootAttemptRecord and attempt.native in NATIVE)
+        if attempt.newton_stall:
+            require(candidate.certification == "convergence" and stage.variance == candidate.variance)
+            require(attempt.native == "native_stop" and stage.summary.convergence is not None)
+            assert stage.summary.convergence is not None
+            require(stage.summary.convergence.accepted and any(
+                check.name == "one more Newton step" for check in stage.summary.convergence.equations
+            ))
         counts = (attempt.iterations, attempt.evaluations, attempt.backtracks)
         require(all(_count(count) for count in counts))
         require(attempt.iterations <= candidate.root_options.root_max_iter)
@@ -608,6 +682,15 @@ def _root_attempts(candidate: AbsorbedRootCandidate, stage: AbsorbedRootStage) -
     require(stage.iterations == sum(a.iterations for a in stage.attempts))
     require(stage.evaluations == sum(a.evaluations for a in stage.attempts))
     summary = stage.summary
+    if summary.convergence is not None:
+        require(candidate.certification == "convergence")
+        require(summary.level is None)
+        require(len(stage.attempts) == 1)
+        native = stage.attempts[stage.retained].native
+        require(summary.convergence.native_reason == native)
+        require(summary.convergence.native_converged == (native == "native_stop"))
+        require(stage.status == summary.convergence.status)
+        return
     if LIGHT_KEY in summary.errors:
         # A stage before the target with the light check only (R43): no certificate.
         require(candidate.path_end != "" and summary.level is None)
@@ -648,7 +731,16 @@ def _root_continuation(candidate: AbsorbedRootCandidate) -> None:
         )
     )
     require(tuple(stage.variance for stage in stages[1:]) == schedule)
-    require(all(stage.summary.level is not None for stage in stages[1:-1]))
+    require(
+        all(
+            stage.summary.level is not None
+            or (
+                stage.summary.convergence is not None
+                and stage.summary.convergence.accepted
+            )
+            for stage in stages[1:-1]
+        )
+    )
     direct = stages[0]
     require(
         candidate.initializer.iterations + direct.iterations
@@ -710,7 +802,17 @@ def root_history(candidate: object) -> CandidateHistory:
     _root_initializer(candidate)
     _root_stages(candidate)
     point, certificate = candidate.point, candidate.certificate
-    require((point is None) == (certificate is None))
+    if candidate.certification == "convergence":
+        require(certificate is None)
+        convergence = candidate.convergence
+        require((point is None) == (convergence is None))
+        if convergence is not None:
+            require(convergence.point.record is point)
+            require(convergence.point.sample is sample)
+            require(convergence.point.variance == variance)
+    else:
+        require(candidate.certification == "full" and candidate.convergence is None)
+        require((point is None) == (certificate is None))
     require(point is None or type(point) is RootPoint)
     require(candidate.reason in ROOT_REASONS)
     _root_work(candidate)

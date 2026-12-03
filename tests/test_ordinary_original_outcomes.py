@@ -71,7 +71,9 @@ def test_weighted_original_dispersion_uses_the_corrected_newton_point(slopes, om
     covariance, hc0, residual = _reference(data, names, *args, omega=omega, family=family)
     var = {"tau": 2.} if family == 2 else {"variance": pm.NB2(.7)}
     formula = "y ~ " + " + ".join(names)
-    options = dict(omega=omega, positive_only=True, weights="w", weight_type="frequency",
+    # This regression checks the historical compensated-point refinement, which
+    # is requested explicitly under the native-convergence default.
+    options = dict(omega=omega, certification="full", positive_only=True, weights="w", weight_type="frequency",
                    ssc="none", **var)
     with warnings.catch_warnings():
         if ulps == 0:
@@ -80,7 +82,7 @@ def test_weighted_original_dispersion_uses_the_corrected_newton_point(slopes, om
         fit = pm.fit(formula, data, cluster="g", **options)
         alternate = fit.vcov("HC0", ssc="none")
         compact = pm.fit(formula, data, cluster="g", keep_influence=False, **options)
-    assert fit.certificate.level == "strict"
+    assert fit.success
     np.testing.assert_array_equal(fit.sample.positions, np.arange(1, len(data) - 1))
     np.testing.assert_array_equal(fit.predict(), fit.predict(data.iloc[1:-1]))
     np.testing.assert_array_equal(compact.vcov(), fit.vcov())
@@ -92,6 +94,45 @@ def test_weighted_original_dispersion_uses_the_corrected_newton_point(slopes, om
     np.testing.assert_allclose(fit.predict(type="residual"), residual, rtol=1e-7, atol=0.)
 
 
+@pytest.mark.parametrize(("slopes", "omega", "ulps", "family"), [
+    (4, .5, 64, 2), (6, -.5, 512, "NB2"), (4, .5, 0, 2), (6, -.5, 0, "NB2"),
+])
+def test_native_original_outcome_inference_uses_its_actual_endpoint(slopes, omega, ulps, family):
+    data, names, *_ = _data(slopes, ulps)
+    variance = {"tau": 2.} if family == 2 else {"variance": pm.NB2(.7)}
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        fit = pm.fit(
+            "y ~ " + " + ".join(names), data, omega=omega, positive_only=True,
+            weights="w", weight_type="frequency", cluster="g", ssc="none",
+            on_failure="return", **variance,
+        )
+    np.testing.assert_array_equal(fit.sample.positions, np.arange(1, len(data)-1))
+    assert fit.certificate is None
+    if family == "NB2":
+        assert not fit.success and fit.provenance.status == "equation_check_failed"
+        step, = [x for x in fit.provenance.convergence["equations"] if x["name"] == "one more Newton step"]
+        assert step["residual"] == pytest.approx(.5279258259275, rel=1e-10)
+        with pytest.raises(pm.ConvergenceError):
+            fit.vcov()
+        return
+    assert fit.success and fit.provenance.status == "converged"
+    retained = fit._retained
+    rows = retained.evaluation
+    x, weight = rows.design, rows.weights
+    # Independent dense normal equations at this unchanged native endpoint.
+    # The historical polished-point oracle above remains a separate full test.
+    hessian = x.T @ ((weight*rows.curvature)[:, None]*x)
+    scores = (weight*rows.residual)[:, None]*x
+    influence = np.linalg.solve(hessian, scores.T).T
+    groups = data.iloc[fit.sample.positions].g.to_numpy()
+    totals = np.stack([influence[groups == g].sum(axis=0) for g in np.unique(groups)])
+    cluster = retained.sample.order_scale.covariance(totals.T@totals)
+    hc0 = retained.sample.order_scale.covariance(influence.T@(influence/weight[:, None]))
+    np.testing.assert_allclose(fit.vcov(), cluster, rtol=1e-7, atol=0)
+    np.testing.assert_allclose(fit.vcov("HC0", ssc="none"), hc0, rtol=1e-7, atol=0)
+
+
 @pytest.mark.parametrize("omega", [-1., -.5, .5, 1.])
 def test_interior_power_resolves_close_outcomes_within_one_attempt(omega):
     low = float.fromhex("0x1.c05c0a7166b4ap+432")
@@ -101,7 +142,7 @@ def test_interior_power_resolves_close_outcomes_within_one_attempt(omega):
     expected = abs(rel/(2+rel)/omega)/2
     fit = pm.fit("y ~ 1", y, omega=omega, tau=1.5, vcov="HC0",
                  ssc="none", solver_options={"retry": 0})
-    assert fit.certificate.level == "strict"
+    assert fit.success
     assert fit.se().iloc[0] == pytest.approx(expected, abs=0., rel=1e-10)
     assert fit.provenance.to_dict()["trace"]["retries"] == 0
 
@@ -111,7 +152,7 @@ def test_ordinary_retry_keeps_the_assessment_of_its_compensated_point():
     fit = pm.fit(
         "y ~ " + " + ".join(names), data, omega=.5, tau=2.,
         positive_only=True, weights="w", weight_type="frequency",
-        cluster="g", ssc="none", solver_options={"tol_secondary": 1e-12},
+        cluster="g", ssc="none", certification="full", solver_options={"tol_secondary": 1e-12},
     )
     trace = fit.provenance.to_dict()["trace"]
     assert trace["retained"] == 1 and trace["attempts"][1]["coordinates"] == "compensated"
@@ -125,7 +166,7 @@ def test_nb2_original_outcome_retry_shares_the_existing_budgets(limits):
     fit = pm.fit(
         "y ~ " + " + ".join(names), data, omega=-.5, variance=pm.NB2(.7),
         positive_only=True, weights="w", weight_type="frequency", cluster="g", ssc="none",
-        solver_options=limits, on_failure="return",
+        certification="full", solver_options=limits, on_failure="return",
     )
     assert not fit.provenance.certified
     trace = fit.provenance.to_dict()["trace"]
@@ -148,7 +189,7 @@ def test_nb2_can_average_a_deviance_above_the_unweighted_row_range():
         "y ~ 0 + x + b", frame, omega=1., variance=pm.NB2(.7), start=[big, 0.],
         vcov="HC0", ssc="none", offset="o", solver_options={"retry": 0},
     )
-    assert fit.certificate.level == "strict"
+    assert fit.success
     assert fit.provenance.to_dict()["trace"]["retries"] == 0
     np.testing.assert_array_equal(fit.sample.positions, np.arange(5))
     np.testing.assert_allclose(fit.coef(), [big, np.log(1.5)], rtol=1e-12, atol=0.)
@@ -163,7 +204,7 @@ def test_gamma_response_residual_does_not_exponentiate_the_rounded_index():
         "y ~ 1", frame, omega=omega, tau=2., offset="o",
         start=[float.fromhex("0x1.95587d8d1abc2p-1")], vcov="HC0", ssc="none",
     )
-    assert fit.certificate.level == "strict" and fit.se().iloc[0] > 0.
+    assert fit.success and fit.se().iloc[0] > 0.
     assert np.all(np.isfinite(fit.predict()))
     # For the balanced offsets, the fitted z-scale means are
     # y**omega * cosh(omega * 2**-58) * exp(omega * offset).
@@ -207,13 +248,13 @@ def test_gamma_precision_is_local_to_independent_row_components(omega, adjacent,
         warnings.simplefilter("always")
         fit = pm.fit(
             formula, data, omega=omega, tau=2., start=start,
-            vcov="HC0", ssc="none", keep_influence=False,
+            vcov="HC0", ssc="none", keep_influence=False, certification="full",
         )
         clustered = pm.fit(
             formula, data, omega=omega, tau=2., start=start,
-            cluster="g", ssc="none",
+            cluster="g", ssc="none", certification="full",
         )
-    assert fit.certificate.level == clustered.certificate.level == "strict"
+    assert fit.success and clustered.success
     assert {note.category for note in notes} == {CovarianceWarning}
     np.testing.assert_array_equal(fit.sample.positions, np.arange(len(data)))
     np.testing.assert_array_equal(fit.predict(), fit.predict(data))
@@ -247,7 +288,7 @@ def test_evaluation_limit_cannot_verify_a_rounded_group_score():
             "y ~ 0 + const + A", data, omega=.5, tau=2.,
             start=[other, np.log(low)-other],
             vcov="HC0", ssc="none", on_failure="return",
-            solver_options={"max_evaluations": 1, "retry": 0},
+            certification="full", solver_options={"max_evaluations": 1, "retry": 0},
         )
     assert fit.provenance.status == "iteration_limit"
     assert fit.certificate.strict == ("score",)
@@ -282,7 +323,7 @@ def test_equal_columns_in_a_row_component_do_not_define_its_chart(reverse, adjac
             start=[(near+other)/(2*m), (near-other)/(2*m), other/2, -other/2],
             vcov="HC0", ssc="none",
         )
-    assert fit.certificate.level == "strict"
+    assert fit.success
     np.testing.assert_array_equal(fit.sample.positions, np.arange(len(data)))
     np.testing.assert_array_equal(fit.predict(), fit.predict(data))
     assert fit.lincom("c + d").numeric.inference.std_error == pytest.approx(
@@ -320,7 +361,7 @@ def test_independent_newton_component_keeps_small_column_curvature():
             "y ~ 0 + a + b", data, omega=.5, tau=2., vcov="HC0", ssc="none",
             start=[2*np.log((1+np.sqrt(2.))/2), np.nextafter(np.log(low), -np.inf)],
         )
-    assert fit.certificate.level == "strict"
+    assert fit.success
     assert fit.se().loc["b"] == pytest.approx(expected, rel=1e-10, abs=0.)
     np.testing.assert_array_equal(fit.predict(), fit.predict(data))
 

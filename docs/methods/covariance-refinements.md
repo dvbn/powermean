@@ -53,7 +53,7 @@ Observations                1,056          1,056                  1,056
 -----------------------------------------------------------------------------------
 Entries are 100 (exp(b) - 1) for each reported coefficient coordinate; not a standalone regressor change.
 95% confidence intervals in brackets, transformed from the coefficient interval.
-Corrected coefficients are reported with first-order inference at the certified uncorrected root.
+Corrected coefficients are reported with first-order inference at the uncorrected root.
 ```
 
 The ordinary and covariance-only columns report the same agreement effect.

@@ -39,10 +39,11 @@ from powermean.results.retained_hc_records import HCInferenceRequest
 from powermean.results.retained_inference import InferenceRequest
 from powermean.solve.cancelled_operator import AttemptBounds
 from powermean.solve.cancelled_records import RootExecutionBounds, RootOptions
+from powermean.solve.convergence import Certification
 from powermean.solve.m1_options import AbsorbedOptions
 
 if TYPE_CHECKING:
-    from powermean.interface.cancelled_fit import ShortGroupHandoff
+    from powermean.interface.cancelled_fit import CellHandoff, ShortGroupHandoff
 
 # No conditioning band beyond the collinearity threshold: reghdfe, ppmlhdfe, fixest and
 # pyfixest drop collinear columns and never refuse a fit for the conditioning of its
@@ -197,6 +198,8 @@ class CancelledFitPolicy:
     merit_metric_given: bool = False
     report_secondary: bool = True
     short_group: ShortGroupHandoff | None = None
+    certification: Certification = "full"
+    cell: CellHandoff | None = None
 
 
 def _invalid_blocks(value: object, valid: str) -> SpecificationError:
@@ -242,12 +245,11 @@ def _normalize_blocks(blocks: object) -> tuple[NamedFEBlock, ...]:
 
 
 def _resolve_cancel_index(
-    normalized: tuple[NamedFEBlock, ...],
+    names: tuple[str, ...],
     level_counts: tuple[int, ...],
     cancel: object,
 ) -> tuple[int, Literal["named", "most_levels"]]:
     """Resolve the index of the cancelled block from a name or ``cancel=True``."""
-    names = tuple(block.name for block in normalized)
     if cancel is True:
         max_levels = max(level_counts)
         winners = [idx for idx, count in enumerate(level_counts) if count == max_levels]
@@ -263,8 +265,8 @@ def _resolve_cancel_index(
             )
         return winners[0], "most_levels"
     if isinstance(cancel, str):
-        for idx, block in enumerate(normalized):
-            if block.name == cancel:
+        for idx, name in enumerate(names):
+            if name == cancel:
                 return idx, "named"
         raise SpecificationError(
             "specification.invalid_value",
@@ -299,7 +301,7 @@ def select_cancelled_block(
         raise ValueError("all FE arrays must have the same number of rows")
     level_counts = tuple(encoded.n_levels for encoded in blocks_encoded)
     cancelled_index, selection_mode = _resolve_cancel_index(
-        normalized, level_counts, cancel
+        tuple(block.name for block in normalized), level_counts, cancel
     )
     cancelled_block = normalized[cancelled_index]
     retained_blocks = tuple(

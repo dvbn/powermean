@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from powermean.fe._cancel_storage import finite_product
+from powermean.fe._cancel_storage import FloatStorage, finite_product
 from powermean.fe.admission_records import WorkLog
 from powermean.model.variance import (
     CancelledFamily,
@@ -30,6 +30,7 @@ from powermean.solve.cancelled_records import (
     RootAttemptRecord,
     RootOptions,
 )
+from powermean.solve.convergence import Certification
 from powermean.solve.mixed_absorbed import MixedNewton
 from powermean.solve.options import SolverOptions
 from powermean.solve.root_kernel import (
@@ -61,6 +62,9 @@ class _RootContext:
     work: WorkLog
     history: list[CancelledCertificate]
     mixed: MixedNewton | None = None
+    certification: Certification = "full"
+    precision_target: CancelledFamily | None = None
+    precision_points: list[FloatStorage] | None = None
 
 
 def _newton_direction(
@@ -90,10 +94,17 @@ def root_kernel(ctx: _RootContext) -> RootKernel[IdentifiedState]:
     unit = cancelled_score_unit(ctx.capture.z, ctx.capture.obs_weights)
     score_tolerance = ctx.options.gradient_tol * unit
 
+    latest_target: IdentifiedState | None = None
+
     def equations(theta: FloatArray, variance: CancelledFamily) -> IdentifiedState:
-        return ctx.capture.equations(theta, variance=variance)
+        nonlocal latest_target
+        state = ctx.capture.equations(theta, variance=variance)
+        latest_target = state if ctx.precision_target == variance else None
+        return state
 
     def direction(state: IdentifiedState) -> FloatArray:
+        if state is latest_target and ctx.precision_points is not None:
+            ctx.precision_points.append(state._theta)
         return _newton_direction(ctx, state, score_tolerance)
 
     # The kernel's native criterion compares max |S| with gradient_tol, and the
@@ -107,6 +118,7 @@ def root_kernel(ctx: _RootContext) -> RootKernel[IdentifiedState]:
         ctx.root_options,
         ctx.budget,
         ctx.work,
+        require_native_stop=ctx.certification == "convergence",
     )
 
 

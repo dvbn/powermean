@@ -35,16 +35,21 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 
 from powermean.fe.absorb import absorb
-from powermean.fe.absorb_numeric import fresh_check, prepare_weights
+from powermean.fe.absorb_numeric import PreparedWeights, fresh_check, prepare_weights
 from powermean.fe.certificate_basis import (
     CertificateBasis,
     embed,
     lift,
 )
 from powermean.fe.groups import Grouping
+from powermean.fe.reductions import group_sum
 from powermean.model.rows import _immutable
 from powermean.model.variance import FloatArray, _finite_result
-from powermean.solve.absorbed_certificate_block import Block, block_factorized
+from powermean.solve.absorbed_certificate_block import (
+    Block,
+    BlockFactor,
+    block_factorized,
+)
 from powermean.solve.absorbed_certificate_factor import Calls, FactorRecord, SuperLU
 from powermean.solve.absorbed_certificate_geometry import equilibration, scaled_ordinary
 from powermean.solve.absorbed_certificate_sparse import slope_map
@@ -241,30 +246,43 @@ def _expected_slope_rows(
         )
         if not absorbed.converged:
             return None
-        within = absorbed.residual
-        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-            weighted = weights[:, None] * within
-            gram = within.T @ weighted
-            original = design.T @ weighted
-        del weighted
-        if not (np.isfinite(gram).all() and np.isfinite(original).all()):
-            return None
-        identity = np.eye(gram.shape[0])
-        inverse = np.linalg.solve(gram, identity)
-        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-            gap = original @ inverse.T - identity
-            actions = within @ inverse.T
-        if (
-            not np.isfinite(gap).all()
-            or np.max(np.abs(gap)) > inner.tolerance
-            or fresh_check(actions, prepared).maximum > inner.tolerance
-        ):
-            return None
-        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-            actions *= scores[:, None]
-        return _immutable(_finite_result(actions, "within influence"))
+        return checked_within_rows(design, prepared, absorbed.residual, scores, inner)
     except (ValueError, FloatingPointError, MemoryError, np.linalg.LinAlgError):
         return None
+
+
+def checked_within_rows(
+    design: FloatArray,
+    prepared: PreparedWeights,
+    within: FloatArray,
+    scores: FloatArray,
+    inner: InnerControls,
+    *,
+    gram: FloatArray | None = None,
+) -> FloatArray | None:
+    """Check the small solve against the original slope and all level equations."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        weighted = prepared.weights[:, None] * within
+        if gram is None:
+            gram = within.T @ weighted
+        original = design.T @ weighted
+    del weighted
+    if not (np.isfinite(gram).all() and np.isfinite(original).all()):
+        return None
+    identity = np.eye(design.shape[1])
+    inverse = np.linalg.solve(gram, identity)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        gap = original @ inverse.T - identity
+        actions = within @ inverse.T
+    if (
+        not np.isfinite(gap).all()
+        or np.max(np.abs(gap)) > inner.tolerance
+        or fresh_check(actions, prepared).maximum > inner.tolerance
+    ):
+        return None
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        actions *= scores[:, None]
+    return _immutable(_finite_result(actions, "within influence"))
 
 
 def same_point_influence(
@@ -303,3 +321,67 @@ __all__ = [
     "same_point_influence",
     "slope_map_of",
 ]
+
+
+def checked_factor_rows(
+    design: FloatArray,
+    basis: CertificateBasis,
+    scores: FloatArray,
+    curvature: FloatArray,
+    hessian: SparseMatrix | CompactMatrix,
+    *,
+    bread: Bread,
+    inner: InnerControls,
+    _shared: tuple[FloatArray, FactorRecord, SuperLU] | None = None,
+) -> tuple[FloatArray, tuple[SlopeMap, SuperLU] | None]:
+    """Check the fallback transpose action in the original slope and FE equations."""
+    k = design.shape[1]
+    if _shared is None:
+        factor_map, factor = _slope_map_and_factor(
+            hessian, k, bread=bread, block=kept_block(basis, k)
+        )
+    else:
+        scale, record, factor = _shared
+        columns = slope_map(factor, scale, k, Calls())
+        factor_map = SlopeMap(bread, scale, record, _immutable(columns))
+    columns = factor_map.columns
+    with np.errstate(over="raise", invalid="raise", under="ignore"):
+        action = design @ columns[:k] + lift(basis, embed(basis, columns[k:]))
+        weighted = curvature[:, None] * action
+        identity = np.eye(k)
+        slope_error = np.abs(design.T @ weighted - identity)
+        # Componentwise backward error of B' C B W = I_s. Form |B| |W|
+        # before cancelling the slope and FE pieces in B W. For a level
+        # supported on one row, a nonzero rounded cancellation residual has
+        # relative error one if incorrectly measured against |C B W|.
+        absolute_design = np.abs(design)
+        row_scale = absolute_design @ np.abs(columns[:k])
+        row_scale += lift(basis, embed(basis, np.abs(columns[k:])))
+        row_scale *= np.abs(curvature)[:, None]
+        slope_bound = inner.tolerance * (identity + absolute_design.T @ row_scale)
+        if not np.all(slope_error <= slope_bound):
+            raise FloatingPointError(
+                f"the {bread} bread factor misses the original slope equations"
+            )
+        for block, positions in zip(
+            basis.grouping.blocks, basis.positions, strict=True
+        ):
+            kept = positions >= 0
+            sums = group_sum(weighted, block.codes, block.n_levels)[kept]
+            magnitude = group_sum(row_scale, block.codes, block.n_levels)[kept]
+            if not np.isfinite(magnitude).all() or not np.all(
+                np.abs(sums) <= inner.tolerance * magnitude
+            ):
+                raise FloatingPointError(
+                    f"the {bread} bread factor misses an original effect equation"
+                )
+        influence = _immutable(
+            _finite_result(scores[:, None] * action, "influence row")
+        )
+    # A distinct reporting RHS would start on the originally requested backend.
+    share = (
+        None
+        if isinstance(factor, BlockFactor) and factor.fallback_detail is not None
+        else (factor_map, factor)
+    )
+    return influence, share

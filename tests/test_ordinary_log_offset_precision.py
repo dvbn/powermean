@@ -51,7 +51,7 @@ def test_weighted_log_offset_covariance_at_the_recorded_outcomes(level, slopes):
     fit = pm.fit("y ~ 0 + " + " + ".join(names), data, omega=0, positive_only=True,
                  offset="o", weights="w", weight_type="frequency", vcov={"cluster":"g"},
                  ssc="none")
-    assert fit.certificate.level == "strict"
+    assert fit.success
     np.testing.assert_array_equal(fit.sample.positions, active)
     np.testing.assert_allclose(fit.coef(), beta, rtol=1e-12, atol=0)
     for found, expected in [(fit.vcov(),totals.T@totals),(fit.vcov("HC0"),actions.T@actions)]:
@@ -77,7 +77,7 @@ def test_common_outcome_different_offsets_preserve_hc0():
     data = pd.DataFrame({"y": float.fromhex("0x1.1ed3fe64fc541p+2"),
                          "o": [first, first, second, second]})
     fit = pm.fit("y ~ 1", data, omega=0, offset="o", vcov="HC0", ssc="none")
-    assert fit.certificate.level == "strict"
+    assert fit.success
     np.testing.assert_allclose(fit.se().iloc[0], (second-first)/4, rtol=1e-12, atol=0)
     np.testing.assert_array_equal(fit.sample.positions, np.arange(4))
 
@@ -101,7 +101,10 @@ def test_compensated_prediction_rounds_once_at_float_limits():
 
 @pytest.mark.parametrize("positive_only", [False, True])
 @pytest.mark.parametrize("keep_influence", [False, True])
-def test_split_intercept_residual_and_reported_contrasts(positive_only, keep_influence):
+@pytest.mark.parametrize("full", [False, True], ids=["default", "full"])
+def test_split_intercept_residual_and_reported_contrasts(
+    positive_only, keep_influence, full
+):
     from scipy.stats import norm
 
     a, b = map(float.fromhex, ("0x1.e85f5e7040cfep-5", "0x1.e85f5e7040d06p-5"))
@@ -114,16 +117,22 @@ def test_split_intercept_residual_and_reported_contrasts(positive_only, keep_inf
         error = (b - a) / 4
         half = Decimal.from_float(float(norm.ppf(0.975)) * error)
         interval = (float(mean - half), float(mean + half))
+    policy = {"certification": "full"} if full else {}
     fit = pm.fit("y ~ 1", data, omega=0, vcov="HC0", offset="o", ssc="none",
-                 positive_only=positive_only, keep_influence=keep_influence)
-    assert fit.certificate.level == "strict"
+                 positive_only=positive_only, keep_influence=keep_influence, **policy)
+    assert fit.success
     np.testing.assert_array_equal(fit.sample.positions, np.arange(4))
     trace = fit.provenance.to_dict()["linear"]
     assert trace["coordinates"] == "scaled displacement from the anchor"
-    # The initial rounded solve may see a zero or a one-ulp error depending
-    # on the native log and least-squares arithmetic.
-    initial_se, = trace["initial_reported_standard_errors"]
-    assert 0 <= initial_se <= ulp(float(mean))
+    if full:
+        # The initial rounded solve may see a zero or a one-ulp error depending
+        # on the native log and least-squares arithmetic.
+        initial_se, = trace["initial_reported_standard_errors"]
+        assert 0 <= initial_se <= ulp(float(mean))
+    else:
+        assert fit.provenance.status == "converged"
+        assert fit.certificate is None
+        assert "initial_reported_standard_errors" not in trace
     assert trace["reported_remainder"][0] == pytest.approx(float(difference), rel=1e-13, abs=0)
     assert fit.coef().iloc[0] == float(mean)
     assert fit.se().iloc[0] == pytest.approx(error, rel=1e-13, abs=0)
@@ -149,7 +158,7 @@ def test_wald_checks_the_actual_offset_discrepancy_in_a_zero_variance_direction(
     data = pd.DataFrame(dict(x=3*group, b=1-group, y=[1, 1, 1, 1, 1, 2, 1, 2], o=-scale*group))
     with pytest.warns(CovarianceWarning, match="singular_covariance"):
         fit = pm.fit("y ~ 0 + x + b", data, omega=0., offset="o", vcov="HC0", ssc="none")
-    assert fit.provenance.certified
+    assert fit.success
     np.testing.assert_array_equal(fit.sample.positions, np.arange(len(data)))
     rounded = float(Fraction(scale) / 3)
     target = fit.wald([[1., 0.], [0., 1.]], [rounded, 0.])
@@ -188,7 +197,7 @@ def test_exact_third_with_a_scaled_column(positive_only):
     with pytest.warns(CovarianceWarning, match="zero_covariance"):
         fit = pm.fit("y ~ 0+x", data, omega=0, offset="o", vcov="HC0", ssc="none",
                      positive_only=positive_only)
-    assert fit.certificate.level == "strict"
+    assert fit.success
     assert fit.coef().iloc[0] == 1/3
     assert fit.se().iloc[0] == 0.
     assert fit.lincom("3*x - 1").estimate == 0.
@@ -216,7 +225,7 @@ def test_multislope_exact_and_one_ulp_hc0(positive_only):
     options = dict(omega=0, offset="o", vcov="HC0", ssc="none", positive_only=positive_only)
     with pytest.warns(CovarianceWarning, match="zero_covariance"):
         exact = pm.fit("y~a+b+c+d", data, **options)
-    assert exact.certificate.level == "strict"
+    assert exact.success
     np.testing.assert_array_equal(exact.vcov(), np.zeros((5, 5)))
     np.testing.assert_array_equal(exact.predict(), y)
     np.testing.assert_array_equal(exact.sample.positions, np.arange(len(data)))
@@ -230,7 +239,7 @@ def test_multislope_exact_and_one_ulp_hc0(positive_only):
     residual = z - x @ (h @ z)
     scores = h * residual
     cov = scores @ scores.T
-    assert fit.certificate.level == "strict"
+    assert fit.success
     np.testing.assert_array_equal(fit.sample.positions, np.arange(len(data)))
     np.testing.assert_allclose(fit.predict(type="residual"), residual, rtol=2e-13, atol=1e-33)
     assert np.max(abs(fit.vcov().to_numpy() - cov)) < 1e-13 * np.max(abs(cov))
@@ -246,7 +255,7 @@ def test_exact_geometric_responses_and_exponential_domain(base):
     data = pd.DataFrame({"x": x, "y": base**x})
     with pytest.warns(CovarianceWarning, match="zero_covariance"):
         fit = pm.fit("y~0+x", data, omega=0, positive_only=True, vcov="HC0", ssc="none")
-    assert fit.certificate.level == "strict"
+    assert fit.success
     assert fit.se().iloc[0] == 0.
     np.testing.assert_array_equal(fit.predict(), data.y)
     with pytest.raises(SpecificationError):
@@ -309,7 +318,7 @@ def test_large_affine_offset_preserves_the_original_reported_slope():
         slope = sum(a*b for a,b in zip(dx,log_y,strict=True)) / 4
         index = [center + v*slope for v in dx]
         se = sum((v*(a-b))**2 for v,a,b in zip(dx,log_y,index,strict=True)).sqrt() / 12
-    assert fit.certificate.level == "strict"
+    assert fit.success
     assert fit.lincom(f"3*x-{2**800}").estimate == pytest.approx(float(slope), rel=1e-13, abs=0)
     assert fit.se().loc["x"] == pytest.approx(float(se), rel=1e-13, abs=0)
     assert fit.wald([[0.,3.]],[2.**800]).statistic == pytest.approx(64.)
@@ -334,7 +343,7 @@ def test_a_common_log_level_preserves_an_offset_below_its_coefficient_spacing():
     gap = 2.**-120
     data = pd.DataFrame({"y":2., "o":[0.,0.,gap,gap]})
     fit = pm.fit("y~1", data, omega=0, offset="o", vcov="HC0", ssc="none")
-    assert fit.certificate.level == "strict"
+    assert fit.success
     assert fit.se().iloc[0] == gap / 4
     assert fit.nlcom("exp(Intercept)-2").estimate == -gap
 
@@ -353,7 +362,7 @@ def test_stored_exposure_keeps_a_one_step_outcome_difference():
         error = [v-center for v in target]
         se = sum(v*v for v in error).sqrt()/8
         expected = [float(Decimal(float(e))*center.exp()) for e in exposure]
-    assert fit.certificate.level == "strict"
+    assert fit.success
     assert fit.se().iloc[0] == pytest.approx(float(se), rel=1e-13, abs=0)
     np.testing.assert_allclose(fit.predict(type="residual"),np.array(error,dtype=float),rtol=1e-13,atol=0.)
     np.testing.assert_array_equal(fit.predict(),expected)
@@ -368,7 +377,7 @@ def test_log_exposure_ratio_outside_double_range_preserves_fitted_units(sign):
     data = pd.DataFrame({"y":np.ldexp(scale,700*sign),"e":np.ldexp(scale,-700*sign)})
     with pytest.warns(CovarianceWarning,match="zero_covariance"):
         fit = pm.fit("y~1",data,omega=0,exposure="e",vcov="HC0",ssc="none")
-    assert fit.certificate.level == "strict"
+    assert fit.success
     assert fit.se().iloc[0] == 0.
     np.testing.assert_array_equal(fit.predict(),data.y)
     np.testing.assert_array_equal(fit.predict(data),data.y)
@@ -401,7 +410,7 @@ def test_recorded_log_fit_recovers_the_full_weighted_cluster_sandwich(spread):
     groups = np.repeat((rows % 7)[active], copies)
     totals = np.array([actions[groups == g].sum(axis=0) for g in np.unique(groups)])
     expected = totals.T @ totals
-    assert fit.certificate.level == "strict"
+    assert fit.success
     np.testing.assert_array_equal(fit.sample.positions, active)
     # The regular-spread case uses the ordinary arithmetic. The near-zero
     # cases preserve the recorded-outcome residual during refinement.

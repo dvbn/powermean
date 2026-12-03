@@ -22,7 +22,7 @@ from powermean._native.iols import _kernel_cpp
 
 def main():
     package = distribution("powermean")
-    assert package.version == "0.2.0"
+    assert package.version == "0.3.0"
     installed = Path(package.locate_file("powermean")).resolve()
     for module in (pm, _kernel_cpp, _echelon_cpp):
         assert Path(module.__file__).resolve().is_relative_to(installed)
@@ -30,14 +30,16 @@ def main():
     data = pd.DataFrame({"y": [1., 3., 2., 6.], "x": [0., 0., 1., 1.]})
     for tau in (1, 1.5, 2):
         fit = pm.fit("y ~ x", data, omega=1, tau=tau)
-        assert fit.provenance.certified and fit.sample.count == 4
+        assert fit.success and fit.sample.count == 4
+        assert fit.certificate is None
         np.testing.assert_allclose(fit.coef().loc["x"], np.log(2), rtol=1e-7)
         np.testing.assert_allclose(fit.predict(), [2., 2., 4., 4.], rtol=1e-7)
 
     gravity = runpy.run_path("examples/first_fit.py")
     trade = gravity["gravity_data"]()
     fit = pm.fit(gravity["FORMULA"], trade, omega=1, tau=1, cluster="pair")
-    assert fit.provenance.certified and fit.sample.count == 1056 and fit.sample.zeros == 63
+    assert fit.success and fit.sample.count == 1056 and fit.sample.zeros == 63
+    assert fit.certificate is None
     np.testing.assert_allclose(
         [fit.coef().loc["agreement"], fit.se().loc["agreement"]],
         [0.431454536113, 0.0563498608], rtol=1e-7,

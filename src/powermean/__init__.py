@@ -22,7 +22,16 @@ import importlib
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from powermean.api import NB2, fit, gpml, logols, ppml, prepare, solver_defaults
+    from powermean.api import (
+        GPPML,
+        NB2,
+        fit,
+        gpml,
+        logols,
+        ppml,
+        prepare,
+        solver_defaults,
+    )
     from powermean.data.inference_conventions import ssc
     from powermean.describe.balance import balance_table
     from powermean.describe.balance_regression import balance_regression
@@ -43,6 +52,7 @@ if TYPE_CHECKING:
     from powermean.solve.options import SolverOptions
 
 __all__ = [
+    "GPPML",
     "NB2",
     "ConvergenceError",
     "CovarianceWarning",
@@ -70,6 +80,7 @@ __all__ = [
 
 # The module that defines each public name, resolved lazily.
 _SOURCES: dict[str, str] = {
+    "GPPML": "powermean.api",
     "NB2": "powermean.api",
     "fit": "powermean.api",
     "gpml": "powermean.api",

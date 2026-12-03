@@ -69,12 +69,41 @@ order or equation.
 
 `pm.NB2(kappa=1.0)` returns a working variance `m + kappa*m**2`.
 Pass `variance=pm.NB2(kappa=0.5)` in place of `tau`. The fit holds the
-finite, nonnegative `kappa` fixed. Read `.kappa` or call `.to_dict()`
-to inspect the choice. Given `q = log(m)`, the variance object also
+finite, nonnegative `kappa` fixed. At `kappa=0`, the fit uses the Poisson
+working variance and convergence units and reports the requested NB2
+variance. Read `.kappa` or call `.to_dict()` to inspect the choice.
+Given `q = log(m)`, the variance object also
 provides `log_value(q)` for the log working variance, `elasticity(q)` for
 the derivative of log variance with respect to log mean, and
 `elasticity_derivative(q)` for its derivative with respect to `q`.
 [Working variances](../methods/model.md#set-weights-in-the-estimating-equation)
+
+### `pm.GPPML()`
+
+`pm.GPPML(family="power", pilot_tau=1.0, adjust_variance=False)` is a variance
+request for `pm.fit(..., variance=...)` or `prepared.fit(variance=...)`. The family
+is `"power"` or `"nb2"`. Supply a finite pilot power within `[1, 2]`.
+Use Newton at a nonzero mean order and omit a separate `tau`. Joint,
+cancelled and mixed fixed-effect fits use unit multipliers. No-FE
+G-PPML accepts frequency weights.
+
+Use `fit.provenance.gppml` for the pilot status, fitted variance parameters,
+and stage iteration and timing fields when available. `fit.estimator`
+identifies the working variance of the reported mean fit. At the NB2
+Gamma endpoint, the stage record reports `variance_quadratic_boundary`,
+`scale=0`, a positive `quadratic_scale` and `kappa=None`.
+Use `fit.provenance.status` and `fit.success` to check the reported fit.
+An effects-only fixed-effect fit can return a usable pilot with
+`variance_status="variance_unidentified"`, `variance_steps=0` and no
+estimated variance parameters. For other refused variance stages,
+`on_failure="return"` exposes the variance diagnostics.
+
+The default covariance measures slope sampling uncertainty while holding
+the fitted working variance function fixed. Set `adjust_variance=True` to
+include the contribution from variance estimation and the same-sample
+cross terms for eligible joint power and interior-NB2 fits. The power covariance
+uses a smooth approximation for the pilot derivative.
+[Variance estimation](../methods/model.md#estimate-the-working-variance-with-g-ppml)
 
 ### `pm.ssc()`
 
@@ -157,7 +186,9 @@ using retained information.
 result view whose standard errors, intervals, tables, effects and
 tests use the requested covariance at the same fitted point. With
 fixed effects, supply only `spec` to either method. Put any supported
-`ssc` or `bread` override inside the request mapping.
+`ssc` or `bread` override inside the request mapping. A cell-corrected
+fit can use `"cell_raw"` with either method to read its matched raw C.5
+covariance.
 [FE covariance options](options.md#fixed-effect-options) · [Worked change of covariance](../examples/reuse-a-fit.md#inspect-a-fit-and-change-its-covariance)
 
 #### `influence()`
@@ -242,12 +273,20 @@ of `q` per restriction row.
 #### `predict()`
 
 `fit.predict(data=None, *, type="power_mean")` returns a Series of fitted
-conditional power means. Use `type="fixed_effects"` to extract the block
+conditional power means. On nonlinear fixed-effect fits,
+`type="expected_outcome"` uses the original response when recovering the
+combined fixed-effect index at the reported slopes. Non-FE fits and
+log-OLS reuse their fitted mean formula for this view. For a fit without
+fixed effects, the returned mean is arithmetic at `omega=1` and is the
+fitted power mean at other orders. Log-OLS exponentiates its linear
+fitted index to give the geometric mean. The returned Series is named
+`expected_outcome` with either spelling. `type="raw_outcome"` is an alias.
+Use `type="fixed_effects"` to extract the block
 Series returned by `fixef()`, or `type="residual"` for response residuals
 on the fit's estimating scale. Both use the original fit sample.
 For fixed-effect counterfactuals, pass replacement covariates in the
-retained row order and keep the index. Slopes, offsets and fixed effects
-come from the fit. Fits without fixed effects also accept compatible new
+retained row order and keep the index. The counterfactual holds the
+selected target's fixed-effect index and the original offsets fixed. Fits without fixed effects also accept compatible new
 rows.
 [Prediction](results.md#prediction-and-retention) · [Worked prediction](../examples/reuse-a-fit.md#inspect-predictions-and-influence-contributions)
 
@@ -279,13 +318,19 @@ working variance. Use `fit.estimator.to_dict()` for the resolved settings.
 #### `certificate`
 
 `fit.certificate` gives the numerical assessment when the route produces
-one. [Diagnostic records](results.md#read-the-estimator-and-diagnostics)
+one under `certification="full"`. The default uses native convergence and fresh
+original-equation checks, recorded in `fit.provenance.convergence`, and leaves
+the full certificate absent. Use `fit.success` for result admission under either
+policy. [Certification option](options.md#convergence-and-certification) ·
+[Diagnostic records](results.md#read-the-estimator-and-diagnostics)
 
 #### `provenance`
 
 `fit.provenance` gives the computation record, including the status,
 root-theory coverage label, options, trace and covariance where
-applicable. Use `fit.provenance.to_dict()` for export.
+applicable. Use `fit.provenance.to_dict()` for export. For adaptive variance
+fits, `fit.provenance.gppml` holds the pilot and variance-stage diagnostics
+and timing fields. `fit.provenance.status` describes the returned fit.
 [Worked diagnostics](../examples/reuse-a-fit.md#read-diagnostics-and-covariance)
 
 ## Build or export a table
@@ -319,10 +364,11 @@ Use `continuous=True` to regress the dose itself on the covariates.
 
 ### `pm.outcome_table()`
 
-`pm.outcome_table(data, outcomes, treatment, **options)` reports outcome
-means, zero shares and unadjusted proportional comparisons by arm and
-mean order. Use the fitted result's `effect()` or `contrast()` for an
-adjusted conditional change.
+`pm.outcome_table(data, outcomes, treatment, **options)` shows transformed
+outcome means by arm and mean order, with a proportional contrast and
+interval in each of the all-observation and positive-only panels. The
+headings give arm counts and zero shares. Use the fitted result's
+`effect()` or `contrast()` for an adjusted conditional change.
 [Outcome table by promotion](../examples/compare-samples.md#summarize-outcomes-by-promotion-within-one-sample)
 
 ### `pm.etable()`

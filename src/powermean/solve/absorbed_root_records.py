@@ -50,6 +50,9 @@ from powermean.fe.reductions import immutable_array
 from powermean.solve.absorbed_direction import Normalization
 
 if TYPE_CHECKING:
+    from powermean.fe.absorb import AbsorptionState
+    from powermean.solve.absorbed_convergence_records import FEConvergencePoint
+    from powermean.solve.convergence import Certification, ConvergenceCheck
     from powermean.data.sample_fe_state import FESample
     from powermean.fe._cancel_storage import FloatStorage
     from powermean.fe.admission_records import AdmissionWork
@@ -75,9 +78,9 @@ if TYPE_CHECKING:
     from powermean.solve.options import SolverOptions
     from powermean.solve.sparse_matrix import SparseMatrix
 
-RootInitializerKind = Literal["ppml_tau1", "gamma_tau2", "user_start"]
+RootInitializerKind = Literal["ppml_tau1", "gamma_tau2", "user_start", "variance_pilot"]
 # The operation of every root stage, whatever organization the fit requested.
-OPERATION = "sparse full-joint root Newton"
+OPERATION = "joint fixed-effects root Newton"
 ScoreMetric = Literal["current_symmetric_hessian", "fixed_merit", "none"]
 
 
@@ -159,7 +162,7 @@ def _transferred_fortran(values: FloatArray) -> FloatArray:
 
     For a buffer the private merit producer has just formed and hands over
     (``BlockMerit.transfer``): taking it avoids a second r x r factor beside the
-    first while the merit attaches. Any other array
+    first while the merit attaches (41#issuecomment-7224506957). Any other array
     is copied as an externally supplied one.
     """
     if (
@@ -317,11 +320,13 @@ class RootStageSummary:
     scaled_score: float
     index_correction: float
     rcond: float
-    positive_definite: bool
-    conditioned: bool
+    positive_definite: bool | None
+    conditioned: bool | None
     score_metric: ScoreMetric
     effects: float
     errors: Mapping[str, str]
+    convergence: ConvergenceCheck | None = None
+    not_performed: tuple[FEGate, ...] = ()
 
     def __post_init__(self) -> None:
         """Freeze the stage's diagnostic map before it enters either history."""
@@ -356,9 +361,9 @@ class AbsorbedRootInitializer:
 
     Attributes
     ----------
-    kind : {"ppml_tau1", "gamma_tau2", "user_start"}
+    kind : {"ppml_tau1", "gamma_tau2", "user_start", "variance_pilot"}
         The nearest convex fit below ``tau = 1`` or above ``tau = 2``, or the caller's
-        start.
+        start, or the converged same-sample pilot of a variance estimate.
     variance : PowerVariance or None
         The convex working variance of the initializer fit; ``None`` for a caller's
         start.
@@ -404,12 +409,14 @@ class AbsorbedRootInitializer:
     @property
     def iterations(self) -> int:
         """The convex solve's accepted Newton steps, charged to ``max_iter``."""
-        return 0 if self.candidate is None else self.candidate.iterations
+        if self.kind == "variance_pilot" or self.candidate is None:
+            return 0
+        return self.candidate.iterations
 
     @property
     def evaluations(self) -> int:
         """The convex solve's pointwise evaluations, charged to ``max_evaluations``."""
-        if self.candidate is None:
+        if self.kind == "variance_pilot" or self.candidate is None:
             return 0
         return sum(
             0 if a.iteration is None else a.iteration.evaluations.total
@@ -496,6 +503,9 @@ class AbsorbedRootCandidate:
     timing: Timing
     route: str = ""
     path_end: str = ""
+    certification: Certification = "full"
+    convergence: FEConvergencePoint | None = None
+    _expected_slope_seed: tuple[AbsorptionState, FloatArray] | None = None
 
     @property
     def organization(self) -> str:

@@ -12,16 +12,16 @@ from scipy.sparse.linalg import LinearOperator, cg
 from powermean.fe.cancel import CancelStructure, segment_sum
 from powermean.model.order import IndexArray
 from powermean.model.variance import FloatArray
-from powermean.solve.cancelled_gamma import INVERSE_ERRORS, GammaInverse
+from powermean.solve.cancelled_gamma import INVERSE_ERRORS, GammaInverse, matching_inverse
 from powermean.solve.cancelled_gamma_certificate import (
+    CheckedActions,
     OperatorCertificateFactor,
     _absolute_columns,
     _IndicatorColumns,
     checked_certificate_actions,
+    positive_actions,
 )
-from powermean.solve.cancelled_gamma_certificate import (
-    offer as positive_offer,
-)
+from powermean.solve.cancelled_gamma_certificate import offer as positive_offer
 from powermean.solve.cancelled_ppml_tree import retained_lower
 from powermean.solve.quantities import euclidean_norm
 from powermean.systems.identified import IdentifiedState
@@ -450,6 +450,22 @@ def offer(
     """Offer checked actions on positive or signed current curvature."""
     if (state.full_state.k > 0.0).all():
         return positive_offer(state, cutoff, max_sweeps, True)
+    return signed_actions(state, cutoff, max_sweeps, checked_certificate_actions)
+
+
+def signed_actions[T](
+    state: IdentifiedState,
+    cutoff: float,
+    max_sweeps: int,
+    actions: CheckedActions[T],
+    *,
+    _inverse: GammaInverse | None = None,
+) -> T | None:
+    """Apply the existing signed conditioning proof before the requested solves."""
+    if (state.full_state.k > 0.0).all():
+        return positive_actions(
+            state, cutoff, max_sweeps, True, "group_mean", actions=actions, _inverse=_inverse
+        )
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
             growth = 32.0 * state.design.structure.n_rows * _EPS
@@ -463,12 +479,12 @@ def offer(
                 state.full_state.pi
                 * groups.group_total[state.design.structure.sorted_codes]
             )
-            inverse = GammaInverse(state.design, omega, max_sweeps, weight=omega)
+            inverse = matching_inverse(
+                _inverse, state.design, omega, max_sweeps, weight=omega
+            ) or GammaInverse(state.design, omega, max_sweeps, weight=omega)
             lower = _signed_lower(state, groups, pad, inverse)
             if np.isfinite(lower) and lower > cutoff:
-                return checked_certificate_actions(
-                    state, inverse, lower, nonuniform=True
-                )
+                return actions(state, inverse, lower, nonuniform=True)
     except INVERSE_ERRORS:
         pass
     return None

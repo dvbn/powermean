@@ -228,7 +228,7 @@ from powermean.results.owned import _optional, owned_array
 from powermean.results.retained import CovarianceRecord, RetainedFit
 from powermean.results.saturated import saturated_certificate
 from powermean.solve.absorbed_certificate_scale import CovarianceRequest
-from powermean.systems.joint import JointEvaluation, SamplingUnits
+from powermean.systems.joint import JointEvaluation, JointReplay, SamplingUnits
 
 IntegerArray = NDArray[np.integer[Any]]
 MeatKind = Literal["robust", "cluster"]
@@ -547,6 +547,7 @@ class RetainedInference:
     frame: FrameRecord | None = None
     work: AdmissionWork | None = None
     wz: PairCovariance | None = None
+    cell: Literal["raw", "scaled"] | None = None
 
     def __post_init__(self) -> None:
         """Own the arrays."""
@@ -736,6 +737,14 @@ def _influence_rows(
     envelope: RetainedAbsorbedEnvelope, bread: Bread, *, legacy_constant: bool
 ) -> tuple[FloatArray, ConstantBuilder | None]:
     """The slope rows and, for legacy CGM, a same-point constant builder."""
+    if envelope.convergence is not None:
+        rows, constant = envelope.convergence.influence_rows(
+            envelope, bread, legacy_constant=legacy_constant
+        )
+        if constant is None:
+            return rows, None
+        prepared = constant
+        return rows, lambda _: prepared
     if bread == "observed" or _linear_absorbed(envelope):
         # The linear equation has one curvature: both breads are the same matrix.
         found = envelope.observed_influence
@@ -839,13 +848,20 @@ def _checked_nofe(
         raise TypeError("retained must be a RetainedFit")
     if type(request) is not InferenceRequest:
         raise TypeError("request must be an InferenceRequest")
-    if not retained.certified or retained.theta is None or retained.certificate is None:
+    if not retained.admitted or retained.theta is None:
         raise ValueError("no selected point was certified for this candidate")
-    evaluation = retained.certificate.evaluation
+    evaluation = retained.evaluation
     if evaluation is None:
-        raise ValueError("the certificate retains no evaluation for this candidate")
+        if not retained.keep_influence:
+            raise SpecificationError("specification.influence_discarded", {"request": request.label})
+        raise ValueError("the fitted point retains no evaluation for this candidate")
     n_slopes = retained.sample.data.nparams
-    if n_slopes < 1 or evaluation.bread.shape != (n_slopes, n_slopes):
+    size_matches = (
+        evaluation.gamma.shape == (n_slopes,)
+        if isinstance(evaluation, JointReplay)
+        else evaluation.bread.shape == (n_slopes, n_slopes)
+    )
+    if n_slopes < 1 or not size_matches:
         raise ValueError("the model has no parameters (K = 0)")
     return retained, request
 
@@ -963,14 +979,19 @@ def _nofe_influence_rows(
     bread: Bread,
 ) -> tuple[FloatArray, ScoreMap | None]:
     """The active influence rows of a certified no-FE fit under ``bread``."""
-    influence = retained.influence
-    certificate = retained.certificate
-    if influence is None or certificate is None or certificate.evaluation is None:
-        raise ValueError("observed influence rows were not formed for this candidate")
-    evaluation = certificate.evaluation
-    if not np.array_equal(influence.jacobian, -evaluation.bread):
-        raise ValueError("the retained influence jacobian is not -evaluation.bread")
-    if bread == "observed" or type(evaluation) is not JointEvaluation:
+    evaluation = retained.evaluation
+    stored_expected = (
+        isinstance(evaluation, JointReplay)
+        and retained.inference.bread == "expected"
+    )
+    influence = retained.observed_influence if stored_expected and bread == "observed" else retained.influence
+    if influence is None or evaluation is None:
+        raise ValueError("influence rows were not formed for this candidate")
+    expected = stored_expected and bread == "expected"
+    jacobian = -evaluation.information if expected else -evaluation.bread
+    if not np.array_equal(influence.jacobian, jacobian):
+        raise ValueError("the retained influence jacobian differs from its evaluated bread")
+    if expected or bread == "observed" or not isinstance(evaluation, (JointEvaluation, JointReplay)):
         source = (
             (influence.contributions, influence.influence_map)
             if influence._direct_rows is None
@@ -1005,6 +1026,7 @@ def _checked(
         RetainedAbsorbedEnvelope._certificate_data(envelope) is None
         and envelope.certificate is None
         and not _linear_absorbed(envelope)
+        and not (envelope.convergence is not None and envelope.convergence.accepted)
     ):
         raise ValueError("no selected point was certified for this candidate")
     if envelope.empty:
@@ -1075,7 +1097,13 @@ def _counts(
             absorbed = fixest_count(blocks, clusters, every)
     else:
         compact = RetainedAbsorbedEnvelope._certificate_data(envelope)
-        if (
+        if envelope.convergence is not None:
+            n_slopes = envelope.sample.n_slopes
+            n_effects = envelope.receipt.n_effects
+            if n_effects is None:
+                raise ValueError("the retained point has no fixed-effect dimension")
+            dimension = n_slopes + n_effects
+        elif (
             compact is not None
             and type(compact.basis) is _OperationalBasisSnapshot
             and type(compact.geometry) is _GeometryData
@@ -1105,6 +1133,14 @@ def _counts(
     )
     applied = apply_convention(resolved, counts, kind=request.kind)
     return applied, absorbed, units, codes
+
+
+def retained_convention(
+    envelope: RetainedAbsorbedEnvelope, request: InferenceRequest,
+) -> tuple[AppliedConvention, AbsorbedCount | None]:
+    """Read request-specific counts and convention without computing inference."""
+    applied, absorbed, _, _ = _counts(envelope, request)
+    return applied, absorbed
 
 
 # The treatments that adjust an indefinite signed multiway estimate: D4's native rule
@@ -1467,8 +1503,7 @@ def retained_nofe_inference(
     """Answer ``request`` from the retained state of a certified no-FE fit."""
     retained, request = _checked_nofe(retained, request)
     assert retained.theta is not None
-    assert retained.certificate is not None
-    evaluation = retained.certificate.evaluation
+    evaluation = retained.evaluation
     assert evaluation is not None
     inherited: ConventionValues | ResolvedConvention | None = request.inherited
     default = cast("CovarianceRecord | None", retained.default)
@@ -1867,6 +1902,8 @@ def absorbed_saturated(envelope: RetainedAbsorbedEnvelope) -> bool:
     The compact certificate payload where the envelope holds one, so that no rich
     certificate graph is formed for the question (:mod:`powermean.results.saturated`).
     """
+    if envelope.convergence is not None:
+        return envelope.convergence.accepted and envelope.convergence.saturated
     compact = RetainedAbsorbedEnvelope._certificate_data(envelope)
     return saturated_certificate(
         compact if compact is not None else envelope.certificate

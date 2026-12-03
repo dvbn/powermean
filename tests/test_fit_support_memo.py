@@ -1,6 +1,6 @@
 """A fit's exact positive-support checks are kept for the fit (PERFA item 2).
 
-on one basis, masks selecting rows (0, 1, 2) and
+Codex 19#issuecomment-7226807506: on one basis, masks selecting rows (0, 1, 2) and
 (0, 1, 3) both have three positive rows but support ranks 3 and 2; the memo key is
 the exact aligned mask, never a count.
 
@@ -135,7 +135,14 @@ def test_a_zero_heavy_gamma_fit_checks_each_support_once(
 ) -> None:
     # PERF item 4: twelve checks of one (basis, mask) key in a zero-heavy Gamma fit.
     data = threeway_data("wz2", countries=12, years=4, zeros=0.3)
-    reference = pm.fit(data.formula, data.frame, omega=1.0, tau=2.0, cluster="pair")
+    reference = pm.fit(
+        data.formula,
+        data.frame,
+        certification="full",
+        omega=1.0,
+        tau=2.0,
+        cluster="pair",
+    )
     seen: list[tuple[int, bytes]] = []
     original_public = cb.positive_support
 
@@ -151,7 +158,14 @@ def test_a_zero_heavy_gamma_fit_checks_each_support_once(
     ):
         monkeypatch.setattr(f"{module}.positive_support", spy_public)
     calls = _counted(monkeypatch)
-    fit = pm.fit(data.formula, data.frame, omega=1.0, tau=2.0, cluster="pair")
+    fit = pm.fit(
+        data.formula,
+        data.frame,
+        certification="full",
+        omega=1.0,
+        tau=2.0,
+        cluster="pair",
+    )
     assert fit.provenance.certified
     assert len(seen) > len(set(seen))
     assert len(calls) == len(set(seen))
@@ -257,3 +271,18 @@ def test_the_masks_kept_per_basis_are_bounded(monkeypatch: pytest.MonkeyPatch) -
         assert len(calls) == len(masks) + 1
     assert found == plain
     assert again == plain[-cb.SUPPORT_MASKS :]
+
+
+def test_zero_heavy_gamma_requested_inference_matches_full():
+    data = threeway_data("wz2", countries=12, years=4, zeros=0.3)
+    options = {"omega": 1.0, "tau": 2.0, "cluster": "pair"}
+    native = pm.fit(data.formula, data.frame, **options)
+    full = pm.fit(data.formula, data.frame, certification="full", **options)
+    assert native.success
+    assert native.certificate is None
+    assert full.provenance.certified
+    np.testing.assert_array_equal(native.sample.positions, full.sample.positions)
+    for name in ("coef", "vcov", "se"):
+        np.testing.assert_allclose(
+            getattr(native, name)(), getattr(full, name)(), atol=1e-7, rtol=0
+        )

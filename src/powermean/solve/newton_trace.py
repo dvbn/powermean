@@ -29,7 +29,7 @@ loss and its gradient at them, never the coefficients of a refused trial.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from powermean.model.variance import FloatArray
@@ -39,6 +39,7 @@ from powermean.solve.point_loss import Call
 from powermean.solve.starts import Start
 
 if TYPE_CHECKING:
+    from powermean.systems.joint import JointSystem
     from powermean.model.represented_point import RepresentedPoint
 
 NativeReason = Literal[
@@ -154,6 +155,7 @@ class NewtonAttempt:
     warnings: tuple[str, ...]
     timing: Timing
     assessment: Assessment | None = None
+    native_half_decrement: float | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -184,6 +186,8 @@ class NewtonCandidate:
     assessment_timing: Timing
     timing: Timing
     native_opening: bool = False
+    # Present only between the native solve and its checked owned-row handoff.
+    _native_system: JointSystem | None = field(default=None, repr=False, compare=False)
 
     @property
     def state(self) -> AcceptedState:

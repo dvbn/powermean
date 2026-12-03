@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, Protocol
 
 import numpy as np
 
@@ -15,6 +15,7 @@ from powermean.solve.cancelled_gamma import (
     _ORIGINAL_TOLERANCE,
     INVERSE_ERRORS,
     GammaInverse,
+    matching_inverse,
 )
 from powermean.solve.factorization import Factor
 from powermean.solve.quantities import euclidean_norm
@@ -226,6 +227,22 @@ class OperatorCertificateFactor(Factor):
         return self.adjoint
 
 
+class CheckedActions[T](Protocol):
+    """Produce only the requested actions of a current, conditioned operator."""
+
+    def __call__(
+        self,
+        state: IdentifiedState,
+        inverse: GammaInverse,
+        lower: float,
+        *,
+        nonuniform: bool,
+        symmetric_trial: bool = False,
+    ) -> T | None:
+        """Return the checked actions, or decline this inverse."""
+        ...
+
+
 def offer(
     state: IdentifiedState,
     rcond_min: float,
@@ -234,19 +251,47 @@ def offer(
     trial: CertificateTrial = "group_mean",
 ) -> OperatorCertificateFactor | None:
     """Offer a certificate for positive curvature at the current point."""
+    return positive_actions(
+        state,
+        rcond_min,
+        max_sweeps,
+        nonuniform,
+        trial,
+        actions=checked_certificate_actions,
+    )
+
+
+def positive_actions[T](
+    state: IdentifiedState,
+    rcond_min: float,
+    max_sweeps: int,
+    nonuniform: bool,
+    trial: CertificateTrial,
+    *,
+    actions: CheckedActions[T],
+    _inverse: GammaInverse | None = None,
+) -> T | None:
+    """Offer checked current-point actions under the established positive proof."""
     curvature = state.full_state.k
     if (curvature <= 0.0).any():
         return None
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
             return _checked_actions(
-                state, curvature, rcond_min, max_sweeps, nonuniform, trial=trial
+                state,
+                curvature,
+                rcond_min,
+                max_sweeps,
+                nonuniform,
+                trial=trial,
+                actions=actions,
+                inverse=_inverse,
             )
     except INVERSE_ERRORS:
         return None
 
 
-def _checked_actions(
+def _checked_actions[T](
     state: IdentifiedState,
     curvature: FloatArray,
     rcond_min: float,
@@ -254,7 +299,9 @@ def _checked_actions(
     nonuniform: bool,
     *,
     trial: CertificateTrial,
-) -> OperatorCertificateFactor | None:
+    actions: CheckedActions[T],
+    inverse: GammaInverse | None = None,
+) -> T | None:
     lower = _condition_lower(state, nonuniform)
     weighted = None
     if (
@@ -278,10 +325,12 @@ def _checked_actions(
         # its Schur complement supplies the symmetric trial action.
         try:
             if weighted is None:
-                weighted = GammaInverse(
+                weighted = matching_inverse(
+                    inverse, state.design, curvature, max_sweeps, weight=curvature
+                ) or GammaInverse(
                     state.design, curvature, max_sweeps, weight=curvature
                 )
-            found = checked_certificate_actions(
+            found = actions(
                 state,
                 weighted,
                 lower,
@@ -292,8 +341,10 @@ def _checked_actions(
                 return found
         except INVERSE_ERRORS:
             pass
-    inverse = GammaInverse(state.design, curvature, max_sweeps)
-    return checked_certificate_actions(state, inverse, lower, nonuniform=nonuniform)
+    inverse = matching_inverse(inverse, state.design, curvature, max_sweeps) or GammaInverse(
+        state.design, curvature, max_sweeps
+    )
+    return actions(state, inverse, lower, nonuniform=nonuniform)
 
 
 def checked_certificate_actions(
@@ -337,6 +388,37 @@ def checked_certificate_actions(
             ):
                 return None
         norm = euclidean_norm(np.sqrt(curvature) * inverse.index(correction))
+    slopes = checked_transpose_slopes(
+        state, inverse, lower, nonuniform=nonuniform, symmetric_trial=symmetric_trial
+    )
+    if slopes is None:
+        return None
+    return OperatorCertificateFactor(
+        (_EMPTY.reshape(0, 0), np.empty(0, dtype=np.int32)),
+        _EMPTY,
+        lower,
+        score,
+        correction,
+        slopes,
+        norm,
+    )
+
+
+def checked_transpose_slopes(
+    state: IdentifiedState,
+    inverse: GammaInverse,
+    lower: float,
+    *,
+    nonuniform: bool,
+    symmetric_trial: bool = False,
+) -> FloatArray | None:
+    """Solve the original transpose equation for each reported slope covector."""
+    if not np.isfinite(lower) or lower <= 0:
+        return None
+    action: Literal["general", "gram", "symmetric"] = (
+        "symmetric" if symmetric_trial else "general" if nonuniform else "gram"
+    )
+    trial_action = state.jac_symmetric_vec if symmetric_trial else None
     d, k = state.design.n_identified, state.design.n_slopes_identified
     slopes = np.empty((d, k))
     rhs = np.zeros(d)
@@ -349,15 +431,7 @@ def checked_certificate_actions(
         if found is None:
             return None
         slopes[:, j] = found
-    return OperatorCertificateFactor(
-        (_EMPTY.reshape(0, 0), np.empty(0, dtype=np.int32)),
-        _EMPTY,
-        lower,
-        score,
-        correction,
-        slopes,
-        norm,
-    )
+    return slopes
 
 
 def _symmetric_score_norm(

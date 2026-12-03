@@ -113,6 +113,7 @@ from powermean.fe.profile_arithmetic import (
 )
 from powermean.fe.profile_nb2_scalar import (
     Bracket,
+    _recent_curvature,
     analytic_bracket,
     endpoint_check,
     index_without,
@@ -128,6 +129,8 @@ from powermean.fe.profile_nb2_scalar import (
 from powermean.model.variance import FloatArray, NB2Variance, PowerVariance
 
 NB2_VARIANCE = "variance must be an NB2Variance"
+_CURRENT_LEVEL_EQUATIONS = level_equations
+_CURRENT_LEVEL_CURVATURES = level_curvatures
 
 
 # ---------------------------------------------------------------------- records
@@ -361,11 +364,17 @@ def _visit(
     """
     encoded = problem.grouping.blocks[block]
     alpha = coefficients[block]
-    sums, errors = level_equations(problem, index, block)
+    equations = level_equations
+    sums, errors = equations(problem, index, block)
     scalar.add("current", encoded.n_levels)
     unfinished = np.abs(errors) > tolerance
     if not unfinished.any():
         return coefficients, index, stored
+    observed = (
+        _recent_curvature(problem, index)
+        if equations is _CURRENT_LEVEL_EQUATIONS
+        else None
+    )
     lower, upper, context = _brackets(
         problem,
         coefficients,
@@ -375,7 +384,11 @@ def _visit(
         tolerance=tolerance,
         scalar=scalar,
     )
-    curvatures = level_curvatures(problem, index, block)
+    curvature = level_curvatures
+    if observed is not None and curvature is _CURRENT_LEVEL_CURVATURES:
+        curvatures = curvature(problem, index, block, _observed=observed)
+    else:
+        curvatures = curvature(problem, index, block)
     lower, upper = tightened(lower, upper, alpha, sums, unfinished)
     update = safeguarded_update(
         alpha, sums, curvatures, lower=lower, upper=upper, mask=unfinished

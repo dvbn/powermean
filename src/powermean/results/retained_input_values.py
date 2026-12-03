@@ -208,6 +208,7 @@ def _owned_raw_inputs(inputs: RawInputs) -> RawInputs:
         offset=None if inputs.offset is None else owned_array(inputs.offset),
         exposure=None if inputs.exposure is None else owned_array(inputs.exposure),
         metadata=meta,
+        _allow_empty=not inputs.nparams,
     )
 
 

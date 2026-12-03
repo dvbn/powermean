@@ -105,11 +105,11 @@ def test_unbalanced_panel_uses_the_row_weighted_median() -> None:
 
 def test_summary_notes_the_cluster_default() -> None:
     fit = _fit(SHORT, cancel="unit")
-    assert "Note: SEs cluster on `unit` (BBP Prop. 7)" in fit.summary()
+    assert "Std. errors: Clustered (unit, 150 clusters)" in fit.summary()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         robust = fit.with_vcov("robust")
-    assert "SEs cluster on" not in robust.summary()
+    assert "Std. errors: Robust" in robust.summary()
 
 
 @pytest.mark.parametrize("spec", ["robust", "HC0"])

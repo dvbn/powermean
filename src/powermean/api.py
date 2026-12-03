@@ -1,19 +1,16 @@
 """The public functions of the package.
 
 ``fit``, ``ppml``, ``gpml``, ``logols``, ``prepare`` and ``solver_defaults``, with
-the public types ``NB2`` and ``SolverOptions``.  The estimator of a call is fixed
-before anything is computed: the mean order ``omega`` and
-the working variance (``tau`` in ``[1, 2]``, or ``variance=pm.NB2(kappa)``; without
-fixed effects, at a nonzero ``omega`` and with the Newton solver, also any finite
-``tau`` outside ``[1, 2]``), on the sample that the preparation constructs
-once from the formula's first part, the weights, the offset or exposure, the subset
-and the outcome domain.  The joint system is solved by the convex Newton solver from
-the package's start, outside ``[1, 2]`` by root Newton from the certified nearest
-convex fit of the same sample (PPML below 1, Gamma above 2) or the caller's start,
-whose certified root is a selected local root and not claimed unique, or at ``omega
-= 0`` by the least-squares solve of the log response, and the point is certified
-afresh against the original equation before it is reported; only a certified point
-carries inference.  The keywords of
+the public types ``NB2``, ``GPPML`` and ``SolverOptions``. Choose the mean order
+``omega`` and supply a working variance with ``tau`` or ``variance=pm.NB2(kappa)``.
+Use ``variance=pm.GPPML()`` to estimate the working variance after a pilot mean
+fit. Preparation constructs the design from the formula, weights, offset or
+exposure, subset and outcome domain. The joint system uses convex Newton from
+the package's start, or outside ``[1, 2]`` root Newton from the nearest convex fit
+of the same sample (PPML below 1, Gamma above 2) or the caller's start, or at
+``omega = 0`` by the least-squares solve of the log response. The exterior solve
+selects a local root. Inference requires a fit to pass its requested convergence
+or certification checks. The keywords of
 each call are declared by a closed typed collector
 (:mod:`powermean.interface.options`) and validated at the entry point: an unknown
 keyword, a value outside its domain, two arguments that contradict each other and
@@ -40,16 +37,17 @@ Choose `"index"` explicitly in `solver_options` to use that organization. Joint
 fits accept an optional `sample_request` record; cancelled fits accept an optional
 `controls` record (CancelledFitControls). Preparation stays order neutral.
 A joint fit with `tau` outside `[1, 2]` at a nonzero `omega` is a selected local
-root: rank checks only on its sample (no existence analysis, a `CoverageWarning`
-where the root is not characterized), the certified nearest convex fit of the same
-sample by the requested organization (PPML below 1, Gamma above 2) or the caller's
-start, then sparse full-joint root Newton; the existing nested `root_options`
-record of `solver_options` holds its root-Newton options.
+root. The sample receives rank checks and the fit issues a `CoverageWarning`
+where the root is not characterized. Unless the caller supplies a start, the
+initializer uses the converged nearest convex fit on the same sample and in the
+requested organization (PPML below 1, Gamma above 2). Root Newton uses absorbed
+directions by default and can fall back to a factored joint solve. The nested
+`root_options` record holds the controls.
 Joint fits admit expanded requested inference, including HC and multiway controls.
-Cancelled fit-time inference uses observed bread: robust (observation-level, as
-in a joint fit), named HC, and one-way or multiway clustering, under ``ssc``;
-without a request it clusters on the cancelled block, the form BBP's
-Proposition 7 establishes.
+Cancelled fit-time inference uses observed bread for observation-level robust
+covariance, named HC and one-way or multiway clustering. Ordinary cancelled
+fits default to clustering on the cancelled block under BBP's Proposition 7.
+Eligible cell-corrected fits use the matched raw C.5 covariance by default.
 Unsupported requests refuse before solving.  No default of a fit without fixed
 effects is changed.
 """
@@ -58,7 +56,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Mapping
-from typing import Unpack, cast, overload
+from typing import TYPE_CHECKING, Unpack, cast, overload
 
 import pandas as pd
 
@@ -70,12 +68,16 @@ from powermean.interface.jochmans import fit_difference_gmm
 from powermean.interface.options import (
     DEFAULT_SOLVER,
     FIT_KEYWORDS,
+    GPPML,
     PREPARE_KEYWORDS,
     PREPARED_FIT_KEYWORDS,
     DifferenceGMMOptions,
     FitOptions,
     PreparedFitOptions,
     PrepareOptions,
+    Specification,
+    _conflicting,
+    _unimplemented,
     collect,
     fixed_values,
     preparation_of,
@@ -85,11 +87,15 @@ from powermean.interface.options import (
     specification_of,
 )
 from powermean.interface.preparation import PreparedProblem, prepare_problem
-from powermean.model.variance import NB2Variance
+from powermean.model.variance import NB2Variance, PowerVariance
 from powermean.results.jochmans import JochmansResult
 from powermean.results.result import Result
+from powermean.solve.cancelled_records import ROOT_DOMAINS
 from powermean.solve.iols.options import IolsOptions
 from powermean.solve.options import SolverOptions
+
+if TYPE_CHECKING:
+    from powermean.inference.gppml_covariance import JointGPPMLCovarianceRequest
 
 NB2 = NB2Variance
 # The frames between the dispatch and the caller of a public function, at which the
@@ -189,7 +195,7 @@ class Prepared:
             An order at or below zero on an outcome with zeros, without
             ``positive_only`` at the preparation.
         ConvergenceError
-            No certified solution, with ``on_failure="raise"``.
+            The fit failed its requested admission checks with ``on_failure="raise"``.
         """
         return _fit_problem(
             self._problem, options, "keyword of Prepared.fit", _CALLER_DEPTH
@@ -236,6 +242,9 @@ def _fit_problem(
         clustered=requests_cluster(options, problem.inference),
         robust=requests_robust(options, problem.inference),
     )
+    variance = collected.get("variance")
+    if type(variance) is GPPML:
+        return _fit_gppml(problem, collected, variance, stacklevel)
     specification = specification_of(
         collected,
         problem.inference,
@@ -244,6 +253,125 @@ def _fit_problem(
         prepared_bias=problem.bias_correction,
     )
     return fit_prepared(problem, specification, stacklevel=stacklevel)
+
+
+def _fit_gppml(
+    problem: PreparedProblem,
+    options: Mapping[str, object],
+    variance: GPPML,
+    stacklevel: int,
+    *,
+    _covariance: JointGPPMLCovarianceRequest | None = None,
+) -> Result:
+    """Use the same preparation and resolve each fixed mean fit's typed options."""
+    if options.get("tau") is not None:
+        raise _conflicting("tau", "variance=GPPML")
+    from powermean.solve.gppml_variance import GPPMLPlan
+
+    has_fe = problem.has_fixed_effects
+    columns = problem.frame.columns
+    if not has_fe and columns.weights is not None and columns.weight_kind != "frequency":
+        raise _unimplemented(f"GPPML with {columns.weight_kind} weights")
+    fixed = {
+        key: value for key, value in options.items() if key not in ("tau", "variance")
+    }
+
+    def resolve(
+        target: PowerVariance | NB2Variance, *, pilot: bool = False
+    ) -> Specification:
+        fitting = (
+            {**fixed, "tau": target.tau}
+            if isinstance(target, PowerVariance)
+            else {**fixed, "variance": target}
+        )
+        controls = fitting.get("solver_options")
+        if pilot and isinstance(controls, Mapping):
+            root_keys = ("root_options",) if has_fe else ROOT_DOMAINS
+            fitting["solver_options"] = {
+                key: value for key, value in controls.items() if key not in root_keys
+            }
+        return specification_of(
+            fitting,
+            problem.inference,
+            has_fixed_effects=has_fe,
+            prepared_fe=problem.fe_defaults if has_fe else None,
+            prepared_bias=problem.bias_correction,
+        )
+
+    pilot = resolve(PowerVariance(variance.pilot_tau), pilot=True)
+    if (
+        pilot.estimator.mean.omega == 0.0
+        or pilot.solver == "iols"
+    ):
+        raise _unimplemented("GPPML requires a Newton fit at nonzero omega")
+    if _covariance is not None and _covariance.result is not None:
+        raise ValueError("each private G-PPML covariance request belongs to one fit")
+    if _covariance is None and variance.adjust_variance and has_fe:
+        from powermean.inference.gppml_covariance import (  # noqa: PLC0415
+            JointGPPMLCovarianceRequest,
+        )
+
+        _covariance = JointGPPMLCovarianceRequest()
+    result = fit_prepared(
+        problem, pilot, stacklevel=stacklevel + 1,
+        _gppml_plan=GPPMLPlan(variance.family, resolve, _covariance),
+    )
+    record = dict(result.provenance.gppml or {"family": variance.family})
+    if _covariance is None:
+        record.update(
+            variance_covariance="fixed_shape",
+            variance_covariance_reason=(
+                "adjust_variance=False" if not variance.adjust_variance
+                else "adjustment requires a supported joint fixed-effects fit"
+            ),
+        )
+    else:
+        from powermean.inference.gppml_covariance import (  # noqa: PLC0415
+            GPPMLCovariance,
+            GPPMLCovarianceUnavailable,
+        )
+
+        if _covariance.result is None:
+            _covariance.result = GPPMLCovarianceUnavailable(
+                "the fit did not supply compatible joint pilot and final covariance"
+            )
+        adjustment = _covariance.result
+        if isinstance(adjustment, GPPMLCovariance):
+            record.update(
+                variance_covariance="estimated_shape",
+                variance_covariance_available=True,
+            )
+            if variance.family == "power":
+                record["variance_covariance_pilot_derivative"] = (
+                    "separated_cast"
+                    if _covariance.power_separated_codes else "smooth_power"
+                )
+        else:
+            record.update(
+                variance_covariance="fixed_shape", variance_covariance_available=False,
+                variance_covariance_reason=adjustment.reason,
+            )
+        if adjustment.seconds is not None:
+            record.update(
+                variance_covariance_pilot_actions=adjustment.pilot_actions,
+                variance_covariance_reused_pilot_projection=(
+                    adjustment.pilot_reused_projection
+                ),
+                variance_covariance_seconds=adjustment.seconds,
+            )
+        work = adjustment.pilot_work
+        if work is not None:
+            record["variance_covariance_pilot_work"] = {
+                "slope_sweeps": work.slopes.sweeps,
+                "slope_visits": work.slopes.visits,
+                "native_setups": work.native.setups,
+                "native_calls": len(work.native.calls),
+                "grouped_rhs_solves": work.dual.solves,
+                "grouped_rhs_matvecs": work.dual.matvecs,
+                "grouped_rhs_sweeps": work.dual.sweeps,
+            }
+    result._record_gppml(record)
+    return result
 
 
 def prepare(
@@ -336,6 +464,9 @@ def _fit(
         solver="iols" if fitting.get("solver") == "iols" else "newton",
         _single_fit=True,
     )
+    variance = fitting.get("variance")
+    if type(variance) is GPPML:
+        return _fit_gppml(problem, {**fitting, **fixed}, variance, stacklevel)
     specification = specification_of(
         {**fitting, **fixed},
         problem.inference,
@@ -369,9 +500,21 @@ def fit(formula: str, data: pd.DataFrame, **options: object) -> Result | Jochman
         (``data=df``).
     **options : FitOptions
         The keywords of :class:`~powermean.interface.options.FitOptions`: ``omega``
-        (1 by default; 0 is log OLS), ``tau`` (in ``[1, 2]``; any finite value for a
-        no-FE Newton fit at a nonzero ``omega``) or ``variance=pm.NB2(
-        kappa)``, ``positive_only``, ``weights`` and ``weight_type``, ``offset`` or
+        (1 by default; 0 is log OLS), ``tau`` (any finite value with Newton at
+        nonzero order within the formulation's domain), ``variance=pm.NB2(kappa)``,
+        or ``variance=pm.GPPML()`` to estimate the power before the final fit.
+        ``pm.GPPML(family="nb2")`` estimates scale and dispersion on the
+        pilot and fits the final mean at the estimated dispersion.
+        ``pm.GPPML(pilot_tau=...)`` selects a pilot power in ``[1, 2]`` and
+        defaults to 1 (PPML at order one). G-PPML uses Newton at nonzero order
+        and accepts frequency weights on fits without fixed effects. By default,
+        the covariance measures slope sampling uncertainty while holding the
+        fitted working variance function fixed. Set ``adjust_variance=True``
+        in :class:`~powermean.interface.options.GPPML` to propagate variance
+        estimation uncertainty and its same-sample cross terms for eligible
+        joint power and interior-NB2 fits. ``result.provenance.gppml`` records
+        the stages and the covariance treatment.
+        Other options include ``positive_only``, ``weights`` and ``weight_type``, ``offset`` or
         ``exposure``, ``subset``, ``vcov`` or ``cluster`` (without fixed effects,
         ``"robust"``, the default, with the keyword ``ssc``, several dimensions as
         ``{"cluster": "a + b"}`` with ``"multiway"`` and ``"psd"`` and the keyword
@@ -414,8 +557,8 @@ def fit(formula: str, data: pd.DataFrame, **options: object) -> Result | Jochman
         A two-way difference fit has insufficient identifying contrasts,
         outcome products or resolved Jacobian rank.
     ConvergenceError
-        No certified solution, with ``on_failure="raise"``: the last state and the
-        certificate, where one was formed, are attached.
+        The fit failed its requested admission checks with ``on_failure="raise"``.
+        The exception includes the last state and any certificate that was formed.
     """
     if "estimator" in options:
         return fit_difference_gmm(

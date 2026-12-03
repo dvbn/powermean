@@ -8,8 +8,9 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "powermean"
-version = "0.2.0"
+version = "0.3.0"
 description = "Power-mean regression: logs, zeros, fixed effects and proportional effects"
+readme = "README.md"
 authors = [{ name = "David Benatia" }]
 license = "BSD-3-Clause"  # the package only, by the author's statement (decision D2)
 # See the native notice for the checked build's exact upstream source references.
@@ -55,34 +56,6 @@ dependencies = [
     # CoefficientLayout the start reads; minor releases may change its API.
     "within-py>=0.4,<0.5",
 ]
-
-[project.readme]
-content-type = "text/markdown"
-text = '''
-
-# Powermean
-
-<img src="https://raw.githubusercontent.com/dvbn/powermean/9ca4917ebf7666fed58f842112ab28de8a37fd65/docs/assets/powermean-logo.png" align="right" width="120" alt="Powermean logo" />
-
-Powermean estimates how a change in a regressor changes a conditional mean in
-percentage terms. Fit outcomes in levels, including zeros, with Poisson or
-Gamma pseudo-maximum likelihood. Use the same formula interface for other
-power means, log-linear regression, and models with several fixed effects.
-[Benatia, Bellégo and Pape (2026)](https://arxiv.org/abs/2203.11820v4)
-
-Install with Python 3.12 or later.
-
-```bash
-python -m pip install "powermean>=0.2.0"
-```
-
-Start with the [worked regression](https://github.com/dvbn/powermean/blob/main/docs/methods/model.md#fit-one-conditional-mean-three-ways).
-The [user guide](https://github.com/dvbn/powermean/blob/main/docs/README.md)
-covers fixed effects, gravity, difference-in-differences and inference.
-It shows how to [predict fitted means, recover effects, and compare covariate values](https://github.com/dvbn/powermean/blob/main/docs/reference/results.md#prediction-and-retention).
-
-[Python functions](https://github.com/dvbn/powermean/blob/main/docs/reference/api.md) · [Powermean for R](https://github.com/dvbn/powermean-R)
-'''
 
 [project.urls]
 Homepage = "https://github.com/dvbn/powermean"

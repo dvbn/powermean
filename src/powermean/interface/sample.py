@@ -83,7 +83,7 @@ analyzed or recorded.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import ModuleType
 from typing import Any, Literal, NamedTuple, cast
 
@@ -96,6 +96,7 @@ from powermean.data.collinearity import (
     REFUSED,
     CollinearityProblem,
     DiagnosticControls,
+    _RankProjection,
     analyze_collinearity,
 )
 from powermean.data.retained import OrderRows, OrderSample
@@ -111,11 +112,14 @@ from powermean.data.sample_fe import (
 from powermean.data.sample_fe_source import _owned_source_original
 from powermean.data.sample_fe_state import (
     _final_owned_sample,
+    _same_design,
     same_bits,
     same_data,
     same_missing,
+    same_transform,
 )
 from powermean.fe.certificate_basis import CertificateBasis, _prepare_fit_basis
+from powermean.formula.frame import literal_intercept_column
 from powermean.interface.sample_records import (
     BINDING,
     UNBOUND,
@@ -124,6 +128,7 @@ from powermean.interface.sample_records import (
     Current,
     Evidence,
     Family,
+    OwnedStart,
     RecessionInvocation,
     Recorded,
     RecordedTrace,
@@ -145,7 +150,7 @@ from powermean.interface.sample_records import (
     support_problem,
     witnessed,
 )
-from powermean.model.order import IndexArray
+from powermean.model.order import IndexArray, transform_problem
 from powermean.model.variance import PowerVariance
 from powermean.solve.profiled_trigger import TraceView
 from powermean.solve.support import BASELINE as SUPPORT_BASELINE
@@ -160,6 +165,7 @@ from powermean.solve.support_gamma import (
 )
 from powermean.solve.support_gamma_overlap import GammaOverlap
 from powermean.solve.support_light import (
+    FLAGGED_ATTEMPTS,
     UNCONFIRMED,
     LightScreen,
     flagged_controls,
@@ -292,6 +298,16 @@ def _steps(  # noqa: C901, PLR0912, PLR0915
                 owned_order.problem,
                 None if first.fixed is None else first.fixed.grouping,
             )
+        elif isinstance(first, OwnedStart) and np.array_equal(
+            ledger.positions, first.rows.positions
+        ):
+            data = first.data
+            now = Current(
+                ledger,
+                data,
+                transform_problem(data.y, request.omega, offset=data.offset),
+                None if first.fixed is None else first.fixed.grouping,
+            )
         else:
             now = current(prepared, request.omega, ledger, source)
         if unconfirmed:
@@ -299,7 +315,7 @@ def _steps(  # noqa: C901, PLR0912, PLR0915
             rounds.append(Round(closure, None))
             return "", ledger, rounds, now
         if light is not None and request.omega != 0 and not flagged:
-            rows = _detected(now, light)
+            rows = _detected(now, light, prepared)
             flagged = rows is None
             if flagged:
                 marked = indices(now.ledger.positions[light[-1].removed])
@@ -351,8 +367,9 @@ def _unconfirmed(
     """
     positions = now.ledger.positions
     mask = np.isin(positions, marked)
-    light.append(LightScreen(mask, notes=(UNCONFIRMED,)))
-    return indices(positions[mask])
+    removed = indices(positions[mask])
+    light.append(LightScreen(mask, notes=(UNCONFIRMED,), unconfirmed_positions=removed))
+    return removed
 
 
 def unconfirmed_rows(outcome: SampleOutcome | None) -> int:
@@ -361,14 +378,16 @@ def unconfirmed_rows(outcome: SampleOutcome | None) -> int:
     return sum(int(s.removed.sum()) for s in screens or () if UNCONFIRMED in s.notes)
 
 
-def _detected(now: Current, light: list[LightScreen]) -> IndexArray | None:
+def _detected(
+    now: Current, light: list[LightScreen], prepared: PreparedFrame
+) -> IndexArray | None:
     """The light screens as detectors on the current rows (R69, R80).
 
     ``None`` when simplex or ReLU flag a row: the exact analysis decides.  Otherwise
     the original positions of the rows of the two-block graph check (exact for the
     direction it builds; empty when it removes none or without a zero outcome).
     """
-    screen = _light_screen(now)
+    screen = _light_screen(now, prepared)
     if screen is None:
         return indices(np.zeros(0, dtype=np.intp))
     light.append(screen)
@@ -422,13 +441,20 @@ def _ppml_separation(now: Current, request: SampleRequest) -> IndexArray | None:
     return removed
 
 
-def _light_screen(now: Current) -> LightScreen | None:
+def _light_screen(now: Current, prepared: PreparedFrame) -> LightScreen | None:
     """Stata's light screens on the current rows, ``None`` without a zero outcome."""
     z = now.problem.response
     if not np.any(z == 0):
         return None
     groups = () if now.grouping is None else tuple(b.codes for b in now.grouping.blocks)
-    return light_separation(z, now.data.design, groups)
+    x = now.data.design
+    if groups:
+        design = prepared._frame.design
+        if now.data.column_names == design.columns:
+            intercept = literal_intercept_column(design)
+            if intercept is not None and np.all(x[:, intercept] == 1.0):
+                return light_separation(z, x, groups, simplex_intercept=intercept)
+    return light_separation(z, x, groups)
 
 
 def _finished_sample(
@@ -441,7 +467,7 @@ def _finished_sample(
     """The existing step 9, once; a pre-LP sample is not published on refusal."""
     analysis, ledger = collinearity.analysis, now.ledger
     assert analysis.reasons is not None
-    if owned_order is None:
+    if owned_order is None and not isinstance(first, OwnedStart):
         return final_sample(
             first.rows,
             ledger,
@@ -463,7 +489,11 @@ def _finished_sample(
             now.grouping,
         ),
         reasons=analysis.reasons,
-        prepared_design=(owned_order.design if now.data is owned_order.data else None),
+        prepared_design=(
+            owned_order.design
+            if owned_order is not None and now.data is owned_order.data
+            else None
+        ),
     )
 
 
@@ -537,12 +567,13 @@ class DeferredAnalysis:
     active: Any
     sample: FESample
     basis_native: ModuleType | None
+    _basis: CertificateBasis | None = field(default=None, kw_only=True)
 
     def problem(self) -> GammaProblem:
-        """The M1.8 problem of the walk without deferral, its FE basis built afresh."""
+        """The M1.8 problem, using the held basis of a compatible admitted sample."""
         sample = self.sample
-        basis = None
-        if sample.grouping is not None:
+        basis = self._basis
+        if basis is None and sample.grouping is not None:
             native = self.basis_native
             basis = (
                 _prepare_fit_basis(sample, _native=native, _retain_connectivity=True)
@@ -767,11 +798,21 @@ def _walk(  # noqa: PLR0913, PLR0915
         return _Trace(status, *known, recession, collinearity, None, None, light)
     if collinearity is None:
         _entered(recorder, "collinearity")
-        collinearity = evidence.collinearity(
-            collinearity_problem(now),
-            request.collinearity,
-            request.mode,
-        )
+        problem = collinearity_problem(now)
+        if (
+            type(evidence) is _Fresh
+            and evidence.rank_projection is not None
+            and light == ()
+            and now.data.weights is None
+            and now.grouping is not None
+            and len(now.grouping.blocks) in (3, 4)
+        ):
+            # The completed default light walk recorded no zero-outcome screen.
+            collinearity = evidence.collinearity(
+                problem, request.collinearity, request.mode, _offer_rank=True
+            )
+        else:
+            collinearity = evidence.collinearity(problem, request.collinearity, request.mode)
     analysis = collinearity.analysis
     status = (
         "collinearity_refused"
@@ -801,18 +842,29 @@ class _Fresh:
         *,
         warm: bool = False,
         known: GammaResult | None = None,
+        rank_projection: _RankProjection | None = None,
+        reuse_flagged_support_design: bool = False,
     ) -> None:
         self.recorder = recorder
         self.warm = warm
         # R39: the result of a deferred analysis of this very problem and these
         # controls (DeferredAnalysis), admitted below as any fresh result is.
         self.known = known
+        self.rank_projection = rank_projection
+        self.reuse_flagged_support_design = reuse_flagged_support_design
 
     def support(
         self, problem: SupportProblem, controls: SupportControls
     ) -> SupportInvocation:
         """One fresh M1.7 analysis of ``problem``, admitted before any use."""
-        result = analyze_support(problem, controls)
+        if (
+            self.reuse_flagged_support_design
+            and analyze_support is _ORIGINAL_SUPPORT
+            and controls.ir.max_attempts <= FLAGGED_ATTEMPTS
+        ):
+            result = analyze_support(problem, controls, _reuse_rectifier_design=True)
+        else:
+            result = analyze_support(problem, controls)
         recorder = self.recorder
         if recorder is not None:
             recorder.raw("support", problem, controls, result)
@@ -853,8 +905,15 @@ class _Fresh:
         problem: CollinearityProblem,
         controls: DiagnosticControls | None,
         mode: str,
+        *,
+        _offer_rank: bool = False,
     ) -> CollinearityInvocation:
         """One fresh M1.9 analysis of ``problem``, bound to its own inputs."""
+        if _offer_rank:
+            analysis = analyze_collinearity(
+                problem, controls, mode=mode, near=True, _project=self.rank_projection
+            )
+            return CollinearityInvocation._from_owned(problem, controls, mode, analysis)
         analysis = analyze_collinearity(
             problem, controls, mode=mode, near=True, warm=self.warm
         )
@@ -1163,10 +1222,13 @@ def _prepare_owned_sample(
     request: SampleRequest,
     *,
     order_parts: tuple[OrderSample, OrderRows] | None = None,
+    retain_start_data: bool = False,
     basis_native: ModuleType | None = None,
     defer_existence: bool = False,
     known: GammaResult | None = None,
     light_screens: bool = False,
+    rank_projection: _RankProjection | None = None,
+    reuse_flagged_support_design: bool = False,
 ) -> SampleOutcome:
     """One fresh walk on a NORMAL operation's already owned canonical boundary.
 
@@ -1178,20 +1240,81 @@ def _prepare_owned_sample(
     a deferred analysis of the same sample (:class:`DeferredAnalysis`), reused by the
     walk only on the identical problem and controls.
     """
-    first = _numeric_start(prepared, request, order_parts=order_parts)
+    first = _numeric_start(
+        prepared, request, order_parts=order_parts, retain_start_data=retain_start_data
+    )
     # The collinearity analysis starts cold on every route: from within's start its
     # decisions moved at their thresholds on near-collinear and nested designs.
     found = _walk(
         prepared,
         request,
         None,
-        _Fresh(known=known),
+        _Fresh(
+            known=known,
+            rank_projection=rank_projection,
+            reuse_flagged_support_design=light_screens and reuse_flagged_support_design,
+        ),
         start_state=first,
         owned_order=None if order_parts is None else order_parts[0],
         basis_native=basis_native,
         defer_existence=defer_existence,
         light_screens=light_screens,
     )
+    return _owned_outcome(prepared, request, found)
+
+
+def _reuse_owned_power_sample(
+    previous: SampleOutcome, request: SampleRequest
+) -> SampleOutcome | None:
+    """Reuse this operation's completed walk where the target admits its steps.
+
+    A power change alone leaves closure, graph removals and identification
+    unchanged. A flagged exact separation, a recession analysis and changed
+    row controls require the destination's own admission. An exact support
+    analysis that removed nothing leaves the rank-only target's closure intact.
+    """
+    original = previous.request
+    screens = light_screens(previous)
+    if (
+        not _owned_sample_walk_original()
+        or previous.status != "complete"
+        or previous.origin is not None
+        or original.recession is not None
+        or request.recession is not None
+        or type(original.variance) is not PowerVariance
+        or type(request.variance) is not PowerVariance
+        or replace(original, variance=request.variance, support=request.support)
+        != request
+    ):
+        return None
+    rounds = previous.rounds
+    if screens is None:
+        if request.support is not None or len(rounds) != 1:
+            return None
+        carried = rounds[0]
+        invocation = carried.support
+        if invocation is not None and invocation.removed.size:
+            return None
+        rounds = (Round(carried.closure, None),)
+    elif previous.support or any(screen.simplex or screen.relu for screen in screens):
+        return None
+    found = _Trace(
+        previous.status,
+        previous.ledger,
+        rounds,
+        None,
+        previous.collinearity,
+        previous.sample,
+        None,
+        screens,
+    )
+    return _owned_outcome(previous.prepared, request, found)
+
+
+def _owned_outcome(
+    prepared: PreparedFrame, request: SampleRequest, found: _Trace
+) -> SampleOutcome:
+    """Bind the exact records of an owned walk to their declared request."""
     outcome = object.__new__(SampleOutcome)
     for name, value in (
         ("request", request),
@@ -1210,6 +1333,47 @@ def _prepare_owned_sample(
     ):
         object.__setattr__(outcome, name, value)
     return outcome
+
+
+def _rebind_owned_power_target(
+    pilot: SampleOutcome, target: SampleOutcome
+) -> SampleOutcome | None:
+    """Keep the destination walk's evidence on its identical owned pilot sample."""
+    old, new = pilot.sample, target.sample
+    if (
+        not _owned_sample_walk_original()
+        or pilot.prepared is not target.prepared
+        or target.status != "complete"
+        or target.origin is not None
+        or _cone(target.request.omega, target.request.variance)
+        not in ("rank", "recession")
+        or old is None
+        or new is None
+        or not _same_sample(old, new)
+        or not same_transform(old.problem, new.problem)
+        or not _same_design(old.design, new.design)
+    ):
+        return None
+    deferred = deferred_analysis(target)
+    if deferred is not None:
+        now = replace(
+            deferred.now,
+            data=old.data,
+            problem=old.problem,
+            grouping=old.grouping,
+        )
+        deferred = replace(deferred, now=now, sample=old)
+    trace = _Trace(
+        target.status,
+        target.ledger,
+        target.rounds,
+        target.recession,
+        target.collinearity,
+        old,
+        deferred,
+        light_screens(target),
+    )
+    return _owned_outcome(target.prepared, target.request, trace)
 
 
 def deferred_analysis(outcome: SampleOutcome) -> DeferredAnalysis | None:

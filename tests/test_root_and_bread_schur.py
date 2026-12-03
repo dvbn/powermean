@@ -95,7 +95,8 @@ def _force_unpartitioned(monkeypatch):
 def _external_admission(monkeypatch):
     """Admit every fit's live audit at the boundary too, where the replay runs.
 
-    The package's own fits skip the ``bind_root`` self-replay. The tests that pin the replay admit the live audit through
+    The package's own fits skip the ``bind_root`` self-replay (owner's ruling of
+    27 November). The tests that pin the replay admit the live audit through
     ``admit_absorbed_graph``, as a caller-supplied graph is admitted, before the
     fit consumes it; the receipts of those admissions are returned.
     """
@@ -160,7 +161,7 @@ def test_exterior_root_newton_uses_compact_schur_and_matches_sparse(
         cluster="pair",
         ssc="none",
     )
-    assert reduced_fit.provenance.certified
+    assert reduced_fit.success
     # Both the solve's merit and its ordinary root steps used BlockFactor.
     assert ("merit", True) in block_kinds
     assert ("ordinary", True) in block_kinds
@@ -175,7 +176,7 @@ def test_exterior_root_newton_uses_compact_schur_and_matches_sparse(
         cluster="pair",
         ssc="none",
     )
-    assert sparse_fit.provenance.certified
+    assert sparse_fit.success
     np.testing.assert_allclose(reduced_fit.coef(), sparse_fit.coef(), rtol=1e-10)
     np.testing.assert_allclose(reduced_fit.se(), sparse_fit.se(), rtol=1e-10)
     np.testing.assert_allclose(reduced_fit.predict(), sparse_fit.predict(), rtol=1e-10)
@@ -216,7 +217,7 @@ def test_block_merit_whitening_is_exact_linear_quadratic_form(monkeypatch, mode)
         cluster="pair",
         ssc="none",
     )
-    assert fit.provenance.certified
+    assert fit.success
     merit = captured[0]
     assert isinstance(merit.matrix, CompactMatrix)
     if mode == "dense_block":
@@ -364,6 +365,7 @@ def test_expected_bread_off_ppml_uses_compact_block_schur_and_matches_sparse(
     compact_fit = pm.fit(
         "y ~ 0 + x + z | pair + ot + dt",
         data,
+        certification="full",
         tau=tau,
         bread="expected",
         ssc="none",
@@ -381,6 +383,7 @@ def test_expected_bread_off_ppml_uses_compact_block_schur_and_matches_sparse(
     sparse_fit = pm.fit(
         "y ~ 0 + x + z | pair + ot + dt",
         data,
+        certification="full",
         tau=tau,
         bread="expected",
         ssc="none",
@@ -407,12 +410,12 @@ def test_mixed_cancellation_root_and_interior_routes_stay_intact(tau):
         cluster="pair",
         ssc="none",
     )
-    assert fit.provenance.certified
+    assert fit.provenance.status == "converged"
     assert np.isfinite(fit.coef()).all()
     assert np.isfinite(fit.se()).all()
 
 
-# an exterior model whose
+# Codex review of PR #41 (discussion_r4715423554): an exterior model whose
 # only categorical block is eliminated in full (r == 0). `y ~ 0 | g` itself is
 # refused before any solve (a design needs a column, as on the base), so the
 # public FE-only models are an absorbed intercept and a slope that the effects
@@ -445,7 +448,7 @@ def test_exterior_fixed_effects_only_fit_admits_the_diagonal_merit(
 
     monkeypatch.setattr(absorbed_root, "merit_factor", spy)
     reduced = pm.fit(formula, data, tau=2.1)
-    assert reduced.provenance.certified
+    assert reduced.success
     assert captured
     merit = captured[0]
     assert merit.block_merit is not None
@@ -453,7 +456,7 @@ def test_exterior_fixed_effects_only_fit_admits_the_diagonal_merit(
 
     _force_unpartitioned(monkeypatch)
     full = pm.fit(formula, data, tau=2.1)
-    assert full.provenance.certified
+    assert full.success
     np.testing.assert_allclose(reduced.predict(), full.predict(), rtol=1e-10)
     np.testing.assert_allclose(reduced.coef(), full.coef(), rtol=1e-10)
     np.testing.assert_allclose(reduced.se(), full.se(), rtol=1e-10)
@@ -515,7 +518,7 @@ def test_root_newton_ledger_debits_the_live_merit_factor(monkeypatch):
         cluster="pair",
         ssc="none",
     )
-    assert fit.provenance.certified
+    assert fit.success
     merit = merits[0]
     assert merit.block_merit is not None
     assert merit.block_merit.dense_lower is not None
@@ -535,7 +538,7 @@ def test_the_bread_factor_debits_the_live_merit(monkeypatch):
     # Verifier VERIFY-SCHUR 2.3: the expected-bread factor of the root's
     # certificate runs while the merit's dense factor is alive. The second merit
     # factorization of root history binding runs while the first is alive too
-    # and debits it ; its record differs from
+    # and debits it (Codex 41#issuecomment-7221619845); its record differs from
     # the first only in the ledger fields (bind_root).
     monkeypatch.setattr(absorbed_constant, "_expected_slope_rows", lambda *_: None)
     merits, merit_records, bread_records = [], [], []
@@ -575,11 +578,12 @@ def test_the_bread_factor_debits_the_live_merit(monkeypatch):
     monkeypatch.setattr(absorbed_root, "merit_factor", spy_merit)
     monkeypatch.setattr(absorbed_root, "block_factorized", spy_root)
     monkeypatch.setattr(bread, "block_factorized", spy_bread)
-    # The replay runs only when admitting a result at the boundary.
+    # The replay runs at the boundary admission only (owner's ruling).
     _external_admission(monkeypatch)
     fit = pm.fit(
         "y ~ 0 + x + z | pair + ot + dt",
         _small_gravity(countries=12, dates=4),
+        certification="full",
         tau=2.1,
         omega=0.5,
         bread="expected",
@@ -600,7 +604,7 @@ def test_the_bread_factor_debits_the_live_merit(monkeypatch):
         assert call["dense_workspace_bytes"] == solved["dense_workspace_bytes"] + first
         assert binding.merit_value(merits[-1]) == binding.merit_value(merits[0])
     # The root certificate's expected-bread factor debits the live merit and,
-    # the live certificate geometry.
+    # since 41#issuecomment-7224506957, the live certificate geometry.
     siblings = [
         (r.call or {}).get("dense_workspace_sibling_bytes", 0) for r in bread_records
     ]
@@ -611,13 +615,13 @@ def test_the_bread_factor_debits_the_live_merit(monkeypatch):
 
 
 def test_the_reviewers_exact_absorbed_slope_call_matches_the_base():
-    # The exact public call:
+    # Codex review of PR #41 (discussion_r4715423554), the exact public call:
     # the absorbed slope leaves one eliminated block and no remainder (r == 0).
     data = pd.DataFrame({"y": [1.0, 2.0, 7.0, 2.0, 3.0, 8.0], "g": [0, 0, 0, 1, 1, 1]})
     data["x"] = 1.0 + data["g"]
     with pytest.warns(pm.errors.CoverageWarning, match="The regressor 'x' is omitted"):
         fit = pm.fit("y ~ 0 + x | g", data, omega=1, tau=2.1, ssc="none")
-    assert fit.provenance.certified
+    assert fit.success
     assert fit.coef().size == 0
     assert fit.vcov().shape == (0, 0)
     fitted = fit.predict()
@@ -630,7 +634,7 @@ def test_the_reviewers_exact_absorbed_slope_call_matches_the_base():
 
 @pytest.mark.filterwarnings("ignore:The joint fit:powermean.errors.CoverageWarning")
 def test_the_replayed_merit_is_released_before_the_observed_replay(monkeypatch):
-    # the merit re-formed by root history
+    # Codex 41#issuecomment-7221518119: the merit re-formed by root history
     # binding stayed alive through _observed, 154 MiB uncounted on 502k rows.
     replayed, alive_at_observed = [], []
     original_start = binding.merit_at_start
@@ -653,6 +657,7 @@ def test_the_replayed_merit_is_released_before_the_observed_replay(monkeypatch):
     fit = pm.fit(
         "y ~ 0 + x + z | pair + ot + dt",
         _small_gravity(countries=12, dates=4),
+        certification="full",
         tau=2.1,
         omega=0.5,
         bread="expected",
@@ -691,6 +696,7 @@ def _admissions(monkeypatch, *, external):
     fit = pm.fit(
         "y ~ 0 + x + z | pair + ot + dt",
         _small_gravity(countries=12, dates=4),
+        certification="full",
         tau=2.1,
         omega=0.5,
         cluster="pair",
@@ -701,8 +707,8 @@ def _admissions(monkeypatch, *, external):
 
 @pytest.mark.filterwarnings("ignore:The joint fit:powermean.errors.CoverageWarning")
 def test_the_fits_own_admission_runs_no_binding_replay(monkeypatch):
-    # The package's own fits skip the bind_root
-    # self-replay. zero internal replay steps.
+    # Owner's ruling (27 November): the package's own fits skip the bind_root
+    # self-replay. Codex 19#issuecomment-7226807506: zero internal replay steps.
     fit, internal, external, binds, audits = _admissions(monkeypatch, external=False)
     assert fit.provenance.certified
     assert not binds
@@ -720,7 +726,7 @@ def test_the_fits_own_admission_runs_no_binding_replay(monkeypatch):
 
 @pytest.mark.filterwarnings("ignore:The joint fit:powermean.errors.CoverageWarning")
 def test_the_boundary_admission_keeps_the_binding_replay(monkeypatch):
-    # admit_absorbed_graph validates the same
+    # Codex 19#issuecomment-7226807506: admit_absorbed_graph validates the same
     # audit with real replay steps, and a contradictory merit-status record is
     # refused by the preserved replay with its existing error.
     with pytest.MonkeyPatch.context() as patch:
@@ -781,6 +787,7 @@ def _merit_ledgers(monkeypatch, allowance=None):
     fit = pm.fit(
         "y ~ 0 + x + z | pair + ot + dt",
         _small_gravity(countries=12, dates=4),
+        certification="full",
         tau=2.1,
         omega=0.5,
         bread="expected",
@@ -803,7 +810,7 @@ def _results(fit):
 
 @pytest.mark.filterwarnings("ignore:The joint fit:powermean.errors.CoverageWarning")
 def test_the_binding_replay_debits_the_live_merit(monkeypatch):
-    # the second merit construction runs while
+    # Codex 41#issuecomment-7221619845: the second merit construction runs while
     # the original merit is alive. On this exterior test the solve's merit
     # ledger is 541,248 bytes and the merit owns 123,328; the debited replay
     # records 664,576 bytes with that sibling, on the same producer.
@@ -832,7 +839,7 @@ def test_the_binding_replay_debits_the_live_merit(monkeypatch):
 @pytest.mark.filterwarnings("ignore:The joint fit:powermean.errors.CoverageWarning")
 @pytest.mark.parametrize("allowance", [664_576, 664_575])
 def test_a_debit_across_the_allowance_keeps_the_solves_producer(monkeypatch, allowance):
-    # At the cap crossing, with the original
+    # Codex 41#issuecomment-7221619845, the cap crossing: with the original
     # merit debited the replay fits the dense producer at 664,576 bytes and not
     # at 664,575. Below the crossing the replay runs under the allowance of its
     # debited ledger, on the producer the solve admitted: the fit is bound and
@@ -875,6 +882,7 @@ def test_an_allowance_below_both_merits_routes_both_to_one_sparse_producer(
     reference = pm.fit(
         "y ~ 0 + x + z | pair + ot + dt",
         _small_gravity(countries=12, dates=4),
+        certification="full",
         tau=2.1,
         omega=0.5,
         bread="expected",
@@ -938,6 +946,7 @@ def _bread_and_constant_ledgers(monkeypatch, **options):
     fit = pm.fit(
         "y ~ 0 + x + z | pair + ot + dt",
         _small_gravity(countries=12, dates=4),
+        certification="full",
         **options,
     )
     return fit, found, merits
@@ -978,7 +987,7 @@ def _bread_and_constant_ledgers(monkeypatch, **options):
     ],
 )
 def test_the_bread_ledgers_debit_the_live_certificate_geometry(monkeypatch, options):
-    # the observed geometry (raw, ordinary and
+    # Codex 41#issuecomment-7224506957: the observed geometry (raw, ordinary and
     # curvature working storage) stays live while the certificate's provider
     # factors the expected slopes and the D4 constant; their ledgers omitted it.
     fit, found, _ = _bread_and_constant_ledgers(monkeypatch, **options)
@@ -999,7 +1008,7 @@ def test_the_bread_ledgers_debit_the_live_certificate_geometry(monkeypatch, opti
 def test_the_merit_attachment_takes_its_dense_factor_without_a_copy(
     monkeypatch, producer
 ):
-    # Compact kernel check: r = 2200,
+    # Codex 41#issuecomment-7224506957, compact kernel check: r = 2200,
     # A = [[2I, I], [I, 3I]], admitted at exactly 55,334,400 bytes. The merit's
     # attachment copied the 38,720,000-byte dense factor while the producer's own
     # was alive (at least 77,950,428 bytes owned at once).

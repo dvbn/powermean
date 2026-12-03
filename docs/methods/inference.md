@@ -21,8 +21,8 @@ stored rows. The gravity example uses a normal reference. Match these
 choices explicitly when comparing intervals across implementations.
 [Small-sample conventions](../reference/options.md#small-sample-conventions)
 
-In a cancelled or mixed fit the default classification is the cancelled
-groups. `vcov="robust"` there forms, as in a joint fit, the outer products of
+In an ordinary cancelled or mixed fit the default classification is the
+cancelled groups. `vcov="robust"` there forms, as in a joint fit, the outer products of
 the row contributions of the observations a joint fit keeps, with the same
 $N/(N-1)$; at `tau=1`, where the two estimators coincide, it equals the joint
 robust covariance. Proposition 7 of Benatia et al. (2026) establishes the
@@ -37,8 +37,12 @@ can then understate the variance by 5% or more.
 If several cancelled groups form one independent history, cluster at
 that history level when the requested method supports it. Cancellation
 determines the equation and clustering determines how score contributions
-are aggregated for uncertainty. The independent short-group and cell correction arguments in Benatia et al. (2026) each specify their own sampling units.
-[Benatia et al. (2026), §5.2 and Appendix C.2](../references.md)
+are aggregated for uncertainty. An explicit `bias_correction="cell"` uses
+the same sampling pairs for the correction and its default raw covariance.
+It declares independence when no sampling label is supplied. The retained
+`with_vcov("cell_raw")` view is available even after
+`keep_influence=False`.
+[Cell correction](bias-correction.md#correction-with-cell-dependence) · [Benatia et al. (2026), §5.2 and Appendix C.2](../references.md)
 
 ## Read uncertainty on the right scale
 

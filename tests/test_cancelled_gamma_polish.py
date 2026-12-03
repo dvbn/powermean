@@ -6,6 +6,7 @@ from typing import cast
 import numpy as np
 import pandas as pd
 import pytest
+from fe_route_panels import arithmetic_effect_mean
 
 import powermean as pm
 from powermean.errors import NumericalWarning
@@ -46,6 +47,7 @@ def _fit(data: pd.DataFrame, **options: float | int) -> Result:
     return pm.fit(
         "y ~ 0 + x + z + w | firm + ot + dt",
         data,
+        certification="full",  # This helper tests certificate-driven polishing.
         tau=2.0,
         cancel="firm",
         cluster="firm",
@@ -131,11 +133,12 @@ def test_cancelled_gamma_polishes_a_secondary_native_stop(
     assert second.assessment.error < first.assessment.error * 0.01
     assert attempts.retained == 1
     np.testing.assert_array_equal(fit.sample.positions, np.arange(len(gravity)))
-    assert _independent_score(gravity, np.asarray(fit.predict())) < 1e-10
+    arithmetic = arithmetic_effect_mean(fit, gravity)
+    assert _independent_score(gravity, arithmetic) < 1e-10
     coefficients, covariance, means = _independent_reference(gravity)
     np.testing.assert_allclose(fit.coef(), coefficients, rtol=0.0, atol=1e-11)
     np.testing.assert_allclose(fit.vcov(), covariance, rtol=1e-9, atol=1e-13)
-    np.testing.assert_allclose(fit.predict(), means, rtol=1e-10, atol=1e-11)
+    np.testing.assert_allclose(arithmetic, means, rtol=1e-10, atol=1e-11)
 
 
 @pytest.mark.parametrize("limit", ["retry", "max_iter", "max_evaluations"])

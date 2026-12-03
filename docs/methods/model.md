@@ -121,6 +121,60 @@ Standard errors in parentheses.
 Models with different mean orders describe different conditional power means; their coefficients do not estimate one common parameter.
 ```
 
+## Estimate the working variance with G-PPML
+
+Set `variance=pm.GPPML()` to estimate a power variance or
+`variance=pm.GPPML(family="nb2")` to estimate NB2 dispersion. For example,
+with columns `y`, `x1` and `x2`:
+
+```python
+power_fit = pm.fit("y ~ x1 + x2", data, omega=1, variance=pm.GPPML())
+nb2_fit = pm.fit(
+    "y ~ x1 + x2", data, omega=1,
+    variance=pm.GPPML(family="nb2", pilot_tau=1.5),
+)
+print(power_fit.provenance.gppml)
+```
+
+Powermean first fits the mean with pilot power `pilot_tau`, which defaults
+to 1 and can be set within `[1, 2]`. For a nonzero mean order, it uses the
+pilot mean and squared residuals of the working response $Z=Y^\omega$.
+The variance stage estimates $h$ and $\lambda$ in $h\mu^\lambda$ for
+a power variance, or $h$ and $j$ in $h\mu+j\mu^2$ for NB2. Here $\mu$
+is the pilot mean of $Z$. NB2 variance iterations can continue from a
+boundary point with positive variance. With $h>0$, the final fit uses
+$\kappa=j/h$. Zero dispersion gives the Poisson working variance. If
+the iterations converge at $h=0$ and $j>0$, the final fit uses the Gamma
+working variance and records $j$ as `quadratic_scale`, with
+`scale=0` and `kappa=None`. A common positive variance multiplier cancels
+from the mean estimating equation.
+
+The mean order stays as requested. The variance stage needs enough
+variation in the pilot mean and at least two informative moment
+coordinates. If fixed effects absorb every slope and the pilot is
+admitted, Powermean reports that pilot and marks the variance unidentified.
+Examine `fit.success` and `fit.provenance.gppml` separately to confirm which
+fit and variance are reported. [G-PPML options and limits](../reference/api.md#pmgppml) ·
+[Phase-specific validation](../validation.md#compare-a-multistage-fit)
+
+By default, standard errors and intervals reflect sampling uncertainty in
+the estimated slopes while holding the fitted working variance function fixed.
+Use `adjust_variance=True` in `pm.GPPML()` to propagate uncertainty from
+estimating that function in eligible joint power and interior-NB2 fits,
+including the cross terms from using the same sample for variance and slope
+estimation. The adjustment uses observed bread and an explicit one-way cluster
+declaration. Each independent cluster must contain any relevant short histories
+in full. If the shape contribution vanishes at first order, the fixed-shape
+covariance already suffices.
+
+For power G-PPML, the covariance uses a smooth approximation for the effect
+of the pilot on the held variance moments. The variance fit keeps its Stata
+casts and stopping rule. An eligible opted-in joint fit without a cluster
+declaration reports its matching fixed-shape covariance. The summary and
+covariance metadata disclose the omitted variance-estimation uncertainty.
+When both covariances are available, `with_vcov("fixed_shape")` and
+`with_vcov("estimated_shape")` select them from the same fit.
+
 ## Hold the formulation fixed when you compare weights
 
 Compare `tau` values on the same sample and fixed-effect specification.

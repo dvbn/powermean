@@ -39,6 +39,7 @@ from powermean.solve.cancelled_operator import AttemptBounds
 from powermean.solve.cancelled_records import (
     CancelledCertificate,
 )
+from powermean.solve.convergence import Certification
 from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.newton_absorbed import (
     _problem,
@@ -81,6 +82,7 @@ class _Tau1Context:
     history: list[CancelledCertificate] = field(default_factory=list)
     candidate: IndexCandidate | ProfiledCandidate | None = None
     last_certified: CertifiedCancelledPoint | None = None
+    certification: Certification = "full"
 
 
 def _build_effect_columns(

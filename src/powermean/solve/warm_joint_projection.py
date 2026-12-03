@@ -206,6 +206,84 @@ def _checked_warm_slopes(
     return None, work, inputs
 
 
+def _native_slope_schedule(
+    step: NativeStep,
+    values: FloatArray,
+    prepared: PreparedWeights,
+    controls: ProjectionControls | SlopeControls,
+    seed: AbsorptionState | None,
+    *,
+    work: Work,
+    inputs: InputReductions | None,
+) -> tuple[AbsorptionResult | None, int, str]:
+    """Try the tighter offer once, then keep the original schedule after a decline."""
+    solver = step.solver()
+    if solver is None:
+        return None, work.diagnostic_passes, ""
+    try:
+        if inputs is None:
+            inputs = _input_reductions(prepared)
+        projection = step.projection
+        loose = float(max(1e-5, min(1e-2, np.sqrt(controls.tolerance))))
+        tight = max(8 * _EPS, min(loose * 0.001, controls.tolerance * 0.01))
+        offers: tuple[tuple[float, bool], ...] = ((loose, False), (tight, False))
+        if projection.tight_slopes_first:
+            offers = ((tight, True), *offers)
+        for tolerance, tight_first in offers:
+            try:
+                trial = projection.slopes(
+                    solver,
+                    values,
+                    seed,
+                    tolerance=tolerance,
+                    limit=_LIMIT,
+                    calls=step.calls,
+                )
+                point = evaluate_point(
+                    values, trial.coefficients, prepared, _inputs=inputs
+                )
+                work = work.checked(point.passes)
+                if (
+                    point.check is not None
+                    and point.check.passing(controls.tolerance).all()
+                ):
+                    accepted = Outcome(point, CONVERGED, "", work)
+                    return (
+                        _result(
+                            accepted,
+                            prepared,
+                            projection.columns,
+                            controls.tolerance,
+                            controls.acceleration,
+                        ),
+                        0,
+                        "",
+                    )
+            except _NATIVE_ERRORS:
+                if not tight_first:
+                    raise
+            else:
+                if not tight_first:
+                    if point.check is None:
+                        return (
+                            None,
+                            work.diagnostic_passes,
+                            point.failure or "native slope check refused",
+                        )
+                    seed = trial
+                    continue
+            # Keep the original seed for the stock schedule and skip further offers
+            # of this kind on the fit's projection.
+            projection.tight_slopes_first = False
+    except _NATIVE_ERRORS as error:
+        return None, work.diagnostic_passes, f"native slopes declined: {error}"
+    return (
+        None,
+        work.diagnostic_passes,
+        "native slopes did not meet original group means",
+    )
+
+
 def _slope_offer(
     step: NativeStep,
     values: FloatArray,
@@ -222,50 +300,8 @@ def _slope_offer(
         )
         if warm_result is not None:
             return warm_result, 0, ""
-    solver = step.solver()
-    if solver is None:
-        return None, work.diagnostic_passes, ""
-    try:
-        if inputs is None:
-            inputs = _input_reductions(prepared)
-        tolerance = float(max(1e-5, min(1e-2, np.sqrt(controls.tolerance))))
-        for _ in range(2):
-            seed = step.projection.slopes(
-                solver,
-                values,
-                seed,
-                tolerance=tolerance,
-                limit=_LIMIT,
-                calls=step.calls,
-            )
-            point = evaluate_point(values, seed.coefficients, prepared, _inputs=inputs)
-            work = work.checked(point.passes)
-            if point.check is None:
-                return (
-                    None,
-                    work.diagnostic_passes,
-                    point.failure or "native slope check refused",
-                )
-            if point.check.passing(controls.tolerance).all():
-                accepted = Outcome(point, CONVERGED, "", work)
-                return (
-                    _result(
-                        accepted,
-                        prepared,
-                        step.projection.columns,
-                        controls.tolerance,
-                        controls.acceleration,
-                    ),
-                    0,
-                    "",
-                )
-            tolerance = max(8 * _EPS, min(tolerance * 0.001, controls.tolerance * 0.01))
-    except _NATIVE_ERRORS as error:
-        return None, work.diagnostic_passes, f"native slopes declined: {error}"
-    return (
-        None,
-        work.diagnostic_passes,
-        "native slopes did not meet original group means",
+    return _native_slope_schedule(
+        step, values, prepared, controls, seed, work=work, inputs=inputs
     )
 
 

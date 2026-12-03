@@ -3060,6 +3060,7 @@ py::array_t<std::int64_t> signed_product_limbs(
 
 // block_residual.cpp: the accurate residual of an ordinary block operator.
 void register_block_residual(py::module_& m);
+void register_absorb_rows(py::module_& m);
 void register_ordered_slope(py::module_& m);
 
 PYBIND11_MODULE(_kernel_cpp, m) {
@@ -3069,6 +3070,7 @@ PYBIND11_MODULE(_kernel_cpp, m) {
           py::arg("design").noconvert(), py::arg("weighted").noconvert());
     register_block_residual(m);
     register_ordered_slope(m);
+    register_absorb_rows(m);
     m.def("exp_guard", &exp_guard, py::arg("values"));
     m.def("group_sum", &group_sum, py::arg("values"), py::arg("groups"),
           py::arg("n_groups"));

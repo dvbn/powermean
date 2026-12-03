@@ -83,6 +83,7 @@ own inputs without running the analysis again.
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import NamedTuple, Protocol
 
 import numpy as np
 
@@ -120,7 +121,14 @@ from powermean.data.collinearity_records import (
     diagnostic_targets,
 )
 from powermean.fe.absorb import AbsorptionResult, absorb
-from powermean.fe.absorb_numeric import FreshCheck, prepare_weights
+from powermean.fe.absorb import _result as _absorption_result
+from powermean.fe.absorb_acceleration import CONVERGED, Outcome, Work, evaluate_point
+from powermean.fe.absorb_numeric import (
+    Coefficients,
+    FreshCheck,
+    PreparedWeights,
+    prepare_weights,
+)
 from powermean.fe.absorb_within import within_start
 from powermean.model.order import IndexArray
 from powermean.model.variance import FloatArray
@@ -155,6 +163,11 @@ __all__ = [
 # Owner's ruling 92: relative squared residual, including equality.  The saved
 # Stata pilot establishes the convention; no Stata source is copied here.
 PIVOT_TOL = 1e-9
+# Extra margins for keeping columns on a checked fast route. These do not
+# change the ordinary rank decision when the fast route declines.
+ACTIVE_RATIO = 1e-5
+PIVOT_MARGIN = 1e3
+PIVOT_RELATIVE = 1e-8
 
 
 def relative_pivots(within: FloatArray, tol: float = PIVOT_TOL) -> list[float]:
@@ -243,15 +256,49 @@ class _Work:
         self.within: WithinRank | None = None
 
 
+class _RankProjection(Protocol):
+    """An owned fit's optional factor, bound to the current rank inputs."""
+
+    def project(self, prepared: PreparedWeights, values: FloatArray) -> Coefficients | None: ...
+
+    def accept(self) -> None: ...
+
+
+class _ProjectionDeclined(Exception):
+    """The usual rank analysis should run from its cold start."""
+
+
+class _RankDesign(NamedTuple):
+    general: tuple[int, ...]
+    names: tuple[str, ...]
+    values: FloatArray
+    prepared: PreparedWeights
+
+
+def _clear_span(test: SpanTest) -> bool:
+    """Require full B and H rank well clear of their existing shared H cutoff."""
+    width = test.basis + test.components
+    if not width or test.rank_b != width or test.rank_h != width + 1:
+        return False
+    largest = float(test.singular_h[0])
+    if largest < np.finfo(np.float64).tiny:
+        return False
+    smallest = min(float(test.singular_b[-1]), float(test.singular_h[-1]))
+    # The same squared-relative safeguard used before trusting a reduced QR.
+    return (smallest / largest) ** 2 > test.cutoff / largest
+
+
 def _fixed_effects(
     problem: CollinearityProblem,
     controls: DiagnosticControls,
     u: FloatArray,
+    design: _RankDesign,
     work: _Work,
     reasons: list[str | None],
     *,
     near: bool,
     warm: bool = False,
+    coefficients: Coefficients | None = None,
 ) -> tuple[tuple[int, ...], FloatArray, Components | None]:
     """Absorb the general columns, screen and test each; the active ones.
 
@@ -259,29 +306,39 @@ def _fixed_effects(
     With ``warm``, the absorption starts from the coefficients of ``within``
     (:func:`~powermean.fe.absorb_within.within_start`), checked by the absorber.
     """
-    grouping = problem.grouping
-    general = tuple(c.index for c in work.columns if c.kind == GENERAL)
-    if grouping is None or not general:
-        return (), np.zeros((problem.n_rows, 0)), None
+    general, names, values, prepared = design
+    grouping = prepared.grouping
     work.targets = targets = diagnostic_targets(
         problem.n_rows, problem.n_columns, controls.tolerance
     )
-    names, values = tuple(problem.names[j] for j in general), u[:, list(general)]
-    prepared = prepare_weights(grouping, np.ones(problem.n_rows))
-    work.absorption = result = absorb(
-        values,
-        prepared,
-        names,
-        tolerance=targets.effective,
-        max_sweeps=controls.max_sweeps,
-        acceleration=controls.acceleration,
-        state=within_start(values, prepared, names) if warm else None,
-    )
-    try:
-        work.fresh = _accepted(result, values, prepared, names, targets.effective)
-    except FailedMeansError as refusal:
-        work.fresh = refusal.check
-        raise
+    if coefficients is None:
+        work.absorption = result = absorb(
+            values,
+            prepared,
+            names,
+            tolerance=targets.effective,
+            max_sweeps=controls.max_sweeps,
+            acceleration=controls.acceleration,
+            state=within_start(values, prepared, names) if warm else None,
+            _presolve_rows=True,
+        )
+        try:
+            work.fresh = _accepted(result, values, prepared, names, targets.effective)
+        except FailedMeansError as refusal:
+            work.fresh = refusal.check
+            raise
+    else:
+        # The owned factor offers coefficients, never a residual or a verdict.
+        # Build and check that point on the exact rank inputs, once.
+        point = evaluate_point(values, coefficients, prepared)
+        if point.check is None or point.check.maximum > targets.effective:
+            raise _ProjectionDeclined
+        work.fresh = point.check
+        outcome = Outcome(point, CONVERGED, "", Work(diagnostic_passes=point.passes))
+        work.absorption = result = _absorption_result(
+            outcome, prepared, names, targets.effective, controls.acceleration
+        )
+        del point, outcome
     codes = tuple(block.codes for block in grouping.blocks)
     blocks = Components(result.state.coefficients, general, codes)
     found = []
@@ -291,6 +348,11 @@ def _fixed_effects(
         r = result.residual[:, i]
         original, within = norm(u[:, j], f"column {j}"), norm(r, f"within {j}")
         screen = screened(within, original, targets.screen)
+        if coefficients is not None and (
+            within < original * max(ACTIVE_RATIO, np.sqrt(PIVOT_MARGIN * PIVOT_TOL))
+            or any(np.max(np.abs(block[:, i])) <= targets.effective for block in coefficients)
+        ):
+            raise _ProjectionDeclined
         if near and screened(within, original, PIVOT_TOL):
             work.columns[j] = replace(
                 work.columns[j],
@@ -315,6 +377,8 @@ def _fixed_effects(
             span=test,
         )
         outcome = decision(screen, test, zero=not bool(np.any(r != 0)))
+        if coefficients is not None and (outcome != ACTIVE or not _clear_span(test)):
+            raise _ProjectionDeclined
         found.append(outcome)
     for j, outcome in zip(general, found, strict=True):
         if outcome not in (ABSORBED, ACTIVE):
@@ -325,7 +389,9 @@ def _fixed_effects(
     active = tuple(
         j for j, outcome in zip(general, found, strict=True) if outcome == ACTIVE
     )
-    return active, residual[:, [general.index(j) for j in active]], blocks
+    if coefficients is None:
+        residual = residual[:, [general.index(j) for j in active]]
+    return active, residual, blocks
 
 
 def _analysis(
@@ -334,11 +400,50 @@ def _analysis(
     work: _Work,
     near: bool,
     warm: bool = False,
-) -> tuple[str | None, ...]:
+    project: _RankProjection | None = None,
+) -> tuple[tuple[str | None, ...], _Work]:
     """The reasons of every column, gathering the evidence in ``work``."""
     u, scales = reversible(problem.design, "original columns")
     for j in range(problem.n_columns):
         work.columns[j] = replace(work.columns[j], scale=float(scales[j]))
+    design = None
+    grouping = problem.grouping
+    general = tuple(c.index for c in work.columns if c.kind == GENERAL)
+    if grouping is not None and controls is not None and general:
+        design = _RankDesign(
+            general, tuple(problem.names[j] for j in general), u[:, list(general)],
+            prepare_weights(grouping, np.ones(problem.n_rows)),
+        )
+    if project is not None and near and not warm and design is not None:
+        trial = None
+        try:
+            coefficients = project.project(design.prepared, design.values)
+            if coefficients is not None:
+                trial = _Work(work.columns.copy())
+                reasons = _decisions(
+                    problem, controls, u, design, trial, near, warm, coefficients
+                )
+                project.accept()
+                return reasons, trial
+        except (
+            _ProjectionDeclined, InconclusiveError, FloatingPointError,
+            MemoryError, np.linalg.LinAlgError,
+        ):
+            del trial
+    return _decisions(problem, controls, u, design, work, near, warm), work
+
+
+def _decisions(
+    problem: CollinearityProblem,
+    controls: DiagnosticControls | None,
+    u: FloatArray,
+    design: _RankDesign | None,
+    work: _Work,
+    near: bool,
+    warm: bool,
+    coefficients: Coefficients | None = None,
+) -> tuple[str | None, ...]:
+    """Use the same within, pivot and original-span decisions for either point."""
     reasons: list[str | None] = [None] * problem.n_columns
     trivial = ABSORBED if problem.grouping is not None else COLLINEAR
     for c in work.columns:
@@ -347,9 +452,12 @@ def _analysis(
     if problem.grouping is None or controls is None:
         active = tuple(c.index for c in work.columns if c.kind != ZERO)
         within, blocks = u[:, list(active)], None
+    elif design is None:
+        active, within, blocks = (), np.zeros((problem.n_rows, 0)), None
     else:
         active, within, blocks = _fixed_effects(
-            problem, controls, u, work, reasons, near=near, warm=warm
+            problem, controls, u, design, work, reasons, near=near, warm=warm,
+            coefficients=coefficients,
         )
     if near and problem.grouping is not None:
         # The norms already recorded with the FE screen are in the same reversible
@@ -357,13 +465,27 @@ def _analysis(
         raw_norms = np.asarray(
             [work.columns[j].original_norm for j in active], dtype=np.float64
         )
-        dropped = pivot_omitted(within / raw_norms)
-        for j, omitted in zip(active, dropped, strict=True):
-            if omitted:
-                reasons[j] = COLLINEAR
-        kept = [i for i, omitted in enumerate(dropped) if not omitted]
-        active, within = tuple(active[i] for i in kept), within[:, kept]
+        standardized = within / raw_norms
+        if coefficients is None:
+            dropped = pivot_omitted(standardized)
+            for j, omitted in zip(active, dropped, strict=True):
+                if omitted:
+                    reasons[j] = COLLINEAR
+            kept = [i for i, omitted in enumerate(dropped) if not omitted]
+            active, within = tuple(active[i] for i in kept), within[:, kept]
+        else:
+            norms = np.asarray([work.columns[j].within_norm for j in active])
+            floors = np.maximum(PIVOT_MARGIN * PIVOT_TOL, PIVOT_RELATIVE * (norms / raw_norms) ** 2)
+            if np.any(np.asarray(relative_pivots(standardized)) < floors):
+                raise _ProjectionDeclined
     work.within, z = within_rank(within, active, work.ledger)
+    if coefficients is not None:
+        record = work.within
+        if record.gram_rank != len(active) or record.direct_rank != len(active) or record.cutoff is None:
+            raise _ProjectionDeclined
+        largest, smallest = map(float, (record.singular_values[0], record.singular_values[-1]))
+        if largest < np.finfo(np.float64).tiny or (smallest / largest) ** 2 <= record.cutoff / largest:
+            raise _ProjectionDeclined
     for j in work.within.omitted:
         found = relation(
             j, work.within, z, original=u, blocks=blocks, ledger=work.ledger
@@ -380,6 +502,7 @@ def analyze_collinearity(
     mode: str,
     near: bool = False,
     warm: bool = False,
+    _project: _RankProjection | None = None,
 ) -> CollinearityAnalysis:
     """The collinearity analysis of ``problem`` in ``mode``: one fresh invocation.
 
@@ -416,11 +539,13 @@ def analyze_collinearity(
         controls is None or isinstance(controls, DiagnosticControls)
     ):
         raise ValueError("DiagnosticControls are given exactly when there are blocks")
+    if not problem.n_columns:
+        return _result(problem, _Work([]), mode, (COMPLETE, "", ""), (), controls=controls)
     kinds = column_kinds(problem.design)
     named = zip(problem.names, kinds, strict=True)
     work = _Work([ColumnDiagnostics(j, n, k) for j, (n, k) in enumerate(named)])
     try:
-        reasons = _analysis(problem, controls, work, near, warm)
+        reasons, work = _analysis(problem, controls, work, near, warm, _project)
     except InconclusiveError as stop:
         failure = (INCONCLUSIVE, stop.cause, str(stop))
         return _result(problem, work, mode, failure, None, controls=controls)

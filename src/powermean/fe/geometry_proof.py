@@ -48,11 +48,11 @@ from powermean.fe.geometry_storage import _build_record
 from powermean.fe.retained import CenteredDesign
 
 
-def operator_candidate(design: CenteredDesign) -> bool:
+def operator_candidate(design: CenteredDesign, *, min_levels: int = 1024) -> bool:
     """Cost screen only; small or multiblock designs keep the existing method."""
     return (
         len(design.structure.block_sizes) == 1
-        and design.structure.block_sizes[0] >= 1024
+        and design.structure.block_sizes[0] >= min_levels
         and design.n_slopes <= 64
     )
 
@@ -173,6 +173,8 @@ def _operator_inputs(
     active: IndexArray,
     controls: tuple[float, float],
     tracker: SelectionTracker,
+    *,
+    canonical_only: bool,
 ) -> _ProofInput | None:
     work = tracker.operator_work
     if len(design.structure.block_sizes) != 1 or quotient.rank == 0:
@@ -208,12 +210,18 @@ def _operator_inputs(
     )
     if projection is None:
         return None
-    rr = max(rounding.canonical_norm_high, rounding.assembled_norm_high)
+    rr = rounding.canonical_norm_high
+    if not canonical_only:
+        rr = max(rr, rounding.assembled_norm_high)
     return _ProofInput(projection, norms, mu, real_top, op, rr, rounding)
 
 
 def _cross_error(
-    design: CenteredDesign, projection: ProjectionBounds, rounding: OneBlockGramRounding
+    design: CenteredDesign,
+    projection: ProjectionBounds,
+    rounding: OneBlockGramRounding,
+    *,
+    canonical_only: bool,
 ) -> float | None:
     if projection.slope_gram.shape[0]:
         crossed = one_block_cross_rounding(
@@ -225,7 +233,9 @@ def _cross_error(
         )
         if crossed is None:
             return None
-        xr = max(crossed.canonical_norm_high, crossed.assembled_norm_high)
+        xr = crossed.canonical_norm_high
+        if not canonical_only:
+            xr = max(xr, crossed.assembled_norm_high)
     else:
         xr = 0.0
     return xr
@@ -343,13 +353,19 @@ def prove_operator_geometry(
     active: IndexArray,
     controls: tuple[float, float],
     tracker: SelectionTracker,
+    *,
+    canonical_only: bool = False,
 ) -> tuple[OperatorProof, NullProjection | None] | None:
     """Prove all old rank/block/slope/operator decisions, or decline unchanged."""
     tracker.n_proof_attempts += 1
-    inputs = _operator_inputs(design, quotient, active, controls, tracker)
+    inputs = _operator_inputs(
+        design, quotient, active, controls, tracker, canonical_only=canonical_only
+    )
     if inputs is None:
         return None
-    xr = _cross_error(design, inputs.projection, inputs.rounding)
+    xr = _cross_error(
+        design, inputs.projection, inputs.rounding, canonical_only=canonical_only
+    )
     if xr is None:
         return None
     spectrum = _operator_spectrum(design, quotient, inputs, xr, controls)

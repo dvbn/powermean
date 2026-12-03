@@ -204,7 +204,7 @@ def _profiled_types(final: FinalWork) -> None:
     require(final.absorbed is None or type(final.absorbed) is Absorbed)
     require(final.alarm is None or type(final.alarm) is Alarm)
     require(type(final.reason) is str)
-    require(final.purpose in ("result", "root_initializer"))
+    require(final.purpose in ("result", "root_initializer", "variance_pilot"))
 
 
 def _profiled_point(

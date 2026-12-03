@@ -41,7 +41,9 @@ def test_clustered_logols_slope_at_tiny_regressor_scales(exponent, perturbation)
     )
     fit = pm.logols("y ~ 0 + x | group", data, cluster="group", ssc="none")
 
-    assert fit.provenance.certified, fit.provenance.status
+    assert fit.success, fit.provenance.status
+    assert fit.provenance.status == "converged"
+    assert fit.certificate is None
     assert fit.sample.positions.tolist() == list(range(len(data)))
     assert fit.coef()["x"] == pytest.approx(float(expected), abs=1e-12, rel=1e-7)
     assert np.isfinite(fit.se()["x"])
@@ -61,7 +63,8 @@ def test_clustered_logols_slope_at_tiny_regressor_scales(exponent, perturbation)
 @pytest.mark.filterwarnings(
     "ignore:Covariance diagnostics:powermean.inference.vcov.CovarianceWarning"
 )
-def test_cancelled_ppml_wz_certifies_a_dyadic_exact_fit(direction, retry, bias):
+@pytest.mark.parametrize("mode", ["full", "convergence"])
+def test_cancelled_ppml_wz_certifies_a_dyadic_exact_fit(direction, retry, bias, mode):
     sign = [1, 1, -1, -1]
     epsilon = direction * 2.0**-16
     data = pd.DataFrame(
@@ -74,6 +77,7 @@ def test_cancelled_ppml_wz_certifies_a_dyadic_exact_fit(direction, retry, bias):
     data["y"] = 1 + epsilon * data["x"]
     options = {
         "tau": 1,
+        "certification": mode,
         "cancel": "pair",
         "vcov": {"cluster": "pair", "adjustment": "wz"},
         "ssc": "none",
@@ -85,12 +89,16 @@ def test_cancelled_ppml_wz_certifies_a_dyadic_exact_fit(direction, retry, bias):
         options["bias_correction"] = "wz"
     fit = pm.fit("y ~ 0 + x | pair + exporter^year + importer^year", data, **options)
 
-    assert fit.provenance.certified, fit.provenance.status
+    assert fit.success, fit.provenance.status
+    assert fit.provenance.certified == (mode == "full")
     assert fit.sample.positions.tolist() == list(range(64))
     assert fit.coef()["x"] == pytest.approx(atanh(epsilon), abs=2e-14)
-    np.testing.assert_array_equal(
-        fit.certificate.measures.coefficients.corrections, [0.0]
-    )
+    if mode == "full":
+        np.testing.assert_array_equal(
+            fit.certificate.measures.coefficients.corrections, [0.0]
+        )
+    else:
+        assert fit.certificate is None
     np.testing.assert_array_equal(fit.vcov(), [[0.0]])
     if bias:
         predicted = fit.predict()
@@ -139,8 +147,9 @@ def test_cancelled_ppml_wz_certifies_a_dyadic_exact_fit(direction, retry, bias):
 @pytest.mark.filterwarnings(
     "ignore:The signed multiway covariance:powermean.errors.CovarianceWarning"
 )
+@pytest.mark.parametrize("certification", ["full", "convergence"])
 def test_joint_convex_fit_certifies_the_explicit_dummy_root(
-    case, effects, options, excluded, expected
+    case, effects, options, excluded, expected, certification
 ):
     data = pd.read_csv(
         Path(__file__).parent / "data" / f"fuzz-{case}.csv",
@@ -153,9 +162,19 @@ def test_joint_convex_fit_certifies_the_explicit_dummy_root(
         data,
         offset="offset",
         on_failure="return",
+        certification=certification,
         **options,
     )
-    assert fit.provenance.certified, fit.provenance.status
+    if certification == "convergence" and case == "00467":
+        # The native stop is an alarm; only the opt-in full policy may perform
+        # the historical certificate/recovery work at this opening.
+        assert not fit.success and fit.provenance.status == "alarm"
+        assert fit.certificate is None
+        with pytest.raises(pm.ConvergenceError):
+            fit.se()
+        return
+    assert fit.success, fit.provenance.status
+    assert fit.provenance.certified == (certification == "full")
     assert fit.sample.positions.tolist() == [
         row for row in range(len(data)) if row not in excluded
     ]
@@ -187,7 +206,9 @@ def test_dense_ppml_certifies_the_frequency_weighted_exposure_root(change):
         ssc="none",
         on_failure="return",
     )
-    assert fit.provenance.certified, fit.provenance.status
+    assert fit.success, fit.provenance.status
+    assert fit.provenance.status == "converged"
+    assert fit.certificate is None
     assert fit.sample.positions.tolist() == list(range(7))
     intercept = -log1p(change / 14)
     expected = [intercept, log(23 / 18) - intercept]

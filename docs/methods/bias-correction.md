@@ -36,9 +36,10 @@ powermean
 GPML (omega = 1, tau = 2)
 Fixed effects: firm (cancelled), year (estimated)
 Observations: 384 of 384 input rows (none dropped)
-Status: verified; certified: True
+Status: converged; certified: False
 Coverage: unique_root (BBP prop:fe-fixed-design)
-BBP-corrected reported coefficients; certificate and first-order inference at the uncorrected estimating root.
+Solver convergence rule met; original equations re-evaluated; one more Newton step checked; full certification not requested
+BBP-corrected reported coefficients; first-order inference at the uncorrected estimating root.
    uncorrected      bias  estimate
 0    -0.311998 -0.001029  -0.31097
 ------------------------------------------------------------------------------------
@@ -46,6 +47,7 @@ BBP-corrected reported coefficients; certificate and first-order inference at th
 ------------------------------------------------------------------------------------
 price_index       -0.3110      0.0428    -7.27    0.000     -0.3948     -0.2272
 ------------------------------------------------------------------------------------
+Note: SEs cluster on `firm` (BBP Prop. 7); vcov='robust' is observation-level.
 ```
 
 The reported coefficient is the uncorrected coefficient minus estimated
@@ -55,12 +57,47 @@ Benatia et al. (2026) assume independent pair histories and dense support, such 
 off-diagonal pairs. A working variance other than PPML requires its own
 cancelled equation and the corresponding conditional moment.
 
-The separate `"cell"` option uses the cell form of the correction. Its
-feasible cancelled version additionally needs growing cancellation
-groups to recover scales uniformly and the stated dependence and
-information conditions. A short-pair panel does not gain that justification
-from software acceptance. Powermean supplies these coefficient corrections on
-cancelled fits. [Benatia et al. (2026), equations (5.5)–(5.7), the three-way panel remark and Appendix C.2](../references.md)
+## Correction with cell dependence
+
+Use `bias_correction="cell"` for eligible joint, cancelled and mixed fits.
+Choose sampling labels based on which observations can share residual
+shocks, conditional on the complete design and fixed effects. The
+cancellation group identifies a nuisance scale in the estimating equation.
+The sampling labels determine the pairs used in both C.5 contractions.
+
+The first fit below declares conditional row independence. The second
+declares that rows can share shocks within a survey cluster. For two
+sampling dimensions, pass `cluster=["origin", "destination"]`. Two rows
+are paired if either label matches, and pairs in both dimensions enter
+once. A single interaction label `cluster="origin^destination"` instead
+pairs rows only when both labels match.
+
+```python
+independent = pm.fit(formula, data, bias_correction="cell")
+clustered = pm.fit(
+    formula, data, bias_correction="cell", cluster="survey_cluster"
+)
+print(clustered.sample.nobs)
+print(clustered.vcov("cell_raw").attrs["sampling_labels"])
+```
+
+The default covariance is the raw C.5 covariance used by the correction at
+the uncorrected root. A common small-sample factor can scale the reported
+covariance, and separately requested inference can supply its own view.
+`with_vcov("cell_raw")` recovers the raw view with the same corrected
+coefficients. A negative diagonal of the raw covariance yields a missing
+standard error.
+
+The paper's cell result imposes dependence, information and moment
+conditions, including bounded degree for the cell dependence graph. For
+the feasible cancelled version it also requires growth of the cancellation
+groups sufficient for uniform recovery of their scales. The number of
+sampling clusters, the number of neighbors per row, and cancellation
+group size are separate quantities. Software acceptance and a particular
+finite group size do not establish those asymptotic conditions. The bias
+adjustment estimates a leading term and can increase realized error in an
+individual sample.
+[Benatia et al. (2026), equations (5.5)–(5.7) and Appendix C.2](../references.md)
 
 ## WZ for three-way PPML gravity
 
@@ -89,40 +126,17 @@ wz_slope = pm.fit(
     bias_correction="wz",
     vcov={"cluster": "pair", "adjustment": "none"},
 )
-print(wz_slope.summary())
+print(wz_slope.tidy()[["uncorrected", "bias", "estimate", "std_error"]])
 ```
 
-```text
-powermean
-====================================================================================
-PPML (omega = 1, tau = 1)
-Fixed effects: pair (estimated), exporter^year (estimated), importer^year (estimated)
-Observations: 1056 of 1056 input rows (none dropped)
-Status: verified; certified: True
-Coverage: unique_root (BBP prop:iols-exact-sample-root)
-WZ-corrected reported coefficients; certificate and first-order inference at the uncorrected root.
-Fixed effects and predictions remain original, uncorrected estimating-root outputs.
-   uncorrected      bias  estimate
-0     0.431455 -0.003962  0.435417
-------------------------------------------------------------------------------------
-                  coef.   std. err.        z    P>|z|    [95% conf. interval]
-------------------------------------------------------------------------------------
-agreement        0.4354      0.0563     7.73    0.000      0.3250      0.5459
-------------------------------------------------------------------------------------
-Fixed-effect block counts (fitted rows, active covariance)
-  pair: levels=132, redundant=132 (exact), nested in=pair
-  exporter^year: levels=96, redundant=1 (exact), nested in=none
-  importer^year: levels=96, redundant=8 (exact), nested in=none
-Nested blocks count as fully redundant in these block counts.
-```
-
-For this draw the slope rises by about 0.004. `tidy()`, intervals and
-coefficient contrasts use the corrected point, with the requested
-covariance evaluated at the original root. After a WZ correction,
-`fixef()` and joint in-sample predictions remain at that root, as their
-metadata indicate. The correction works on unweighted built-in PPML with
-the three specified blocks, observed bread and the covered sample and
-normalization. See the [exact WZ requirements](../reference/experimental-fixed-effects.md#coefficient-corrections)
+`tidy()` gives the uncorrected slope, estimated bias and corrected slope.
+Intervals and coefficient contrasts use the corrected point with covariance
+evaluated at the original root. For prediction Powermean holds the reported
+slopes fixed and recovers the combined index where needed. `fixef()`
+continues to report the individual effects from the original root. The
+correction works on unweighted built-in PPML with the three specified blocks,
+observed bread and the covered sample and normalization. See the
+[exact WZ requirements](../reference/experimental-fixed-effects.md#coefficient-corrections)
 before using it on a different panel.
 
 [Covariance refinements](covariance-refinements.md) runs the separate WZ

@@ -5,8 +5,8 @@ outcomes runs the screens of ``ppmlhdfe``'s default ``separation(fe simplex relu
 that order, at its controls, and the screens remove the rows they flag, as Stata does:
 no dual proof, no refinement, no exact arithmetic.  The exact analyses
 (:mod:`powermean.solve.support`, :mod:`powermean.solve.support_gamma`) are opt-in.
-This implementation follows the documented separation sequence in Stata's
-``ppmlhdfe``.
+Written from the pinned sources as the R60 evidence describes them
+(``review-evidence/r60-stata-prefit``, commit ``e655cd2e``); no Stata code is copied.
 
 The level screen (levels without a positive outcome) is the sample closure of steps 5
 and 6 (:func:`powermean.data.sample_fe.close`) and is not repeated here.
@@ -124,6 +124,10 @@ class LightScreen:
     relu_iterations: int = 0
     relu_stop: str = ""
     notes: tuple[str, ...] = field(default_factory=tuple)
+    # Immutable original positions already used to update the FE walk ledger.
+    unconfirmed_positions: IntArray | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 def _codes(groups: tuple[IntArray, ...]) -> tuple[tuple[IntArray, int], ...]:
@@ -201,6 +205,7 @@ def _absorbed_partial(
             tolerance=tol,
             max_sweeps=ABSORB_SWEEPS,
             acceleration=True,
+            _presolve_rows=True,
         )
     except (ValueError, FloatingPointError):
         return None
@@ -352,6 +357,7 @@ class _Projector:
                 tolerance=ABSORB_TOL,
                 max_sweeps=ABSORB_SWEEPS,
                 acceleration=True,
+                _presolve_rows=True,
                 state=None if first else self.state,
             )
         except (ValueError, FloatingPointError):
@@ -388,7 +394,8 @@ def _projected(
 ) -> FloatArray:
     """ReLU's projection of ``u``: absorbed, LSQR on ``[X, F]`` as the fallback.
 
-    The absorbed projection (:class:`_Projector`) is the default. The
+    Owner's rulings R73, R76 and R84 ("default is absorption! Not explicit
+    solve"): the absorbed projection (:class:`_Projector`) is the default; the
     LSQR solve on the explicit matrix of slopes and effect levels serves only where
     the absorber does not converge.
     """
@@ -589,6 +596,7 @@ def light_separation(
     groups: tuple[IntArray, ...] = (),
     *,
     controls: LightControls = STATA,
+    simplex_intercept: int | None = None,
 ) -> LightScreen:
     """The simplex and ReLU screens on the rows of ``z`` (after the closure).
 
@@ -597,10 +605,12 @@ def light_separation(
     z : array of float
         The outcomes (or the transformed outcomes) of the current rows.
     x : array of float, shape (n, k)
-        The slope columns of the current rows (the intercept excluded when fixed
-        effects absorb it).
+        The design columns of the current rows.
     groups : tuple of integer arrays
         The codes of each fixed-effect block on the current rows.
+    simplex_intercept : int, optional
+        Position of a formula intercept already spanned by the fixed effects.
+        Simplex uses only the other columns. ReLU uses the supplied design.
 
     Returns
     -------
@@ -623,15 +633,23 @@ def light_separation(
         return LightScreen(
             removed, tuple(np.flatnonzero(graph).tolist()), relu_stop="no zeros"
         )
-    blocks = _codes(tuple(np.asarray(g)[~removed] for g in groups))
+    keep = ~removed
+    if graph.any():
+        blocks = _codes(tuple(np.asarray(g)[keep] for g in groups))
     simplex = np.zeros(z.size, dtype=bool)
-    simplex[np.flatnonzero(~removed)] = _simplex(
-        zero[~removed], x[~removed], blocks, controls
+    simplex_design = x
+    if simplex_intercept == 0:
+        simplex_design = x[:, 1:]
+    elif simplex_intercept is not None:
+        simplex_design = np.delete(x, simplex_intercept, axis=1)
+    simplex[np.flatnonzero(keep)] = _simplex(
+        zero[keep], simplex_design[keep], blocks, controls
     )
     removed |= simplex
     keep = ~removed
-    sub_blocks = _codes(tuple(np.asarray(g)[keep] for g in groups))
-    relu, iterations, stop = _relu(zero[keep], x[keep], sub_blocks, controls)
+    if simplex.any():
+        blocks = _codes(tuple(np.asarray(g)[keep] for g in groups))
+    relu, iterations, stop = _relu(zero[keep], x[keep], blocks, controls)
     rows = np.flatnonzero(keep)[relu]
     removed[rows] = True
     return LightScreen(

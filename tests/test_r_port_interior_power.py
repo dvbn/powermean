@@ -65,23 +65,42 @@ def _dummy_reference(data, tau):
 
 @pytest.mark.parametrize("prepared", [False, True], ids=["formula", "prepared"])
 @pytest.mark.parametrize("tau", [1.1, 1.6, 1.9])
-def test_joint_interior_power_certifies_the_full_dummy_root(tau, prepared):
+@pytest.mark.parametrize("full", [False, True], ids=["default", "full"])
+def test_joint_interior_power_certifies_the_full_dummy_root(tau, prepared, full):
     data = _panel()
     formula = "y ~ 0 + x | g + h"
     tol = 1e-12
     options = dict(tau=tau, tol=tol, vcov="robust", ssc="none", on_failure="return")
+    if full:
+        options["certification"] = "full"
     if prepared:
         fit = pm.prepare(formula, data).fit(**options)
     else:
         fit = pm.fit(formula, data, **options)
 
-    assert fit.provenance.status == "verified"
+    if not full and tau in (1.1, 1.9):
+        assert not fit.success
+        assert fit.provenance.status == "equation_check_failed"
+        assert fit.certificate is None
+        assert fit.sample.positions.tolist() == list(range(len(data)))
+        check = fit.provenance.convergence
+        assert check["native_converged"]
+        level, = [x for x in check["equations"] if x["name"] == "all original fixed-effect levels"]
+        assert level["residual"] > level["bound"] == tol
+        with pytest.raises(pm.ConvergenceError):
+            fit.se()
+        return
+    assert fit.success, fit.provenance.status
+    assert fit.provenance.status == ("verified" if full else "converged")
     assert fit.sample.positions.tolist() == list(range(len(data)))
-    certificate = fit.certificate
-    assert certificate.controls.tol == tol
-    assert certificate.strict == ()
-    assert certificate.measures.scaled_score <= tol
-    assert certificate.measures.index_correction <= tol
+    if full:
+        certificate = fit.certificate
+        assert certificate.controls.tol == tol
+        assert certificate.strict == ()
+        assert certificate.measures.scaled_score <= tol
+        assert certificate.measures.index_correction <= tol
+    else:
+        assert fit.certificate is None
     slope, mean, variance = _dummy_reference(data, tau)
     assert fit.coef()["x"] == pytest.approx(slope, rel=0, abs=tol)
     np.testing.assert_allclose(fit.predict(), mean, rtol=tol, atol=0)

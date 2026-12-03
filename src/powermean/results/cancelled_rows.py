@@ -63,6 +63,7 @@ from powermean.fe._cancel_storage import finite_product
 from powermean.fe.admission_records import WorkLog
 from powermean.inference.absorbed_rank import nested_in
 from powermean.inference.cancelled import contracted_influence
+from powermean.inference.convention import IntegerArray
 from powermean.inference.ssc import AppliedConvention
 from powermean.inference.vcov import CovarianceWarning as PortWarning
 from powermean.model.order_scale import OrderScale
@@ -193,6 +194,14 @@ def multiway_inference(
     return answered
 
 
+def note_multiway_coverage(cancel_codes: IntegerArray, request: InferenceRequest) -> None:
+    """Issue the BBP coverage note using the bound sampling classification alone."""
+    if not any(nested_in(cancel_codes, c.codes) for c in request.clusters):
+        warnings.warn(
+            CoverageWarning("coverage.outside_bbp", {"case": CROSSING}), stacklevel=4
+        )
+
+
 def _answer(
     state: IdentifiedState,
     rhs: FloatArray,
@@ -206,10 +215,7 @@ def _answer(
     """The engine's answer at one point, its notes issued as they arise."""
     structure = state.design.structure
     count = structure.n_rows
-    if not any(nested_in(structure.cancel_codes, c.codes) for c in request.clusters):
-        warnings.warn(
-            CoverageWarning("coverage.outside_bbp", {"case": CROSSING}), stacklevel=3
-        )
+    note_multiway_coverage(structure.cancel_codes, request)
     influence = contracted_influence(state, rhs, rows=True, work=work)
     reporting = _reporting(request, applied, order, count, capture)
     answered = work.run(
@@ -231,12 +237,12 @@ def _answer(
 def influence_frame(
     envelope: RetainedCancelledEnvelope, names: pd.Index[str]
 ) -> pd.DataFrame:
-    """The row influences ``A s_i`` of a certified cancelled fit, by position.
+    """The row influences ``A s_i`` of an admitted cancelled fit, by position.
 
     Parameters
     ----------
     envelope : RetainedCancelledEnvelope
-        The retained cancelled fit, certified, with its influence state kept.
+        The retained cancelled fit with its influence state kept.
     names : pandas.Index
         The names of the reported slopes, in their order.
 
@@ -245,7 +251,7 @@ def influence_frame(
     pandas.DataFrame
         One row per original row of the fit, indexed by its original position
         (``position``), one column per reported slope, on the reported scale with
-        sum normalization, at the certified uncorrected root.  The rows of a
+        sum normalization, at the admitted uncorrected root.  The rows of a
         cancelled group sum to that group's row of the group influences.
 
     Raises
@@ -253,7 +259,7 @@ def influence_frame(
     SpecificationError
         ``specification.influence_discarded`` after ``keep_influence=False``.
     ValueError
-        The fit is not certified.
+        The fit failed its admission checks or has no retained influence state.
     """
     values = envelope.influence(rows=True)
     positions = envelope.geometry.structure.positions
@@ -265,7 +271,7 @@ def influence_frame(
     frame.attrs.update(
         unit="row",
         sampling_unit=envelope.cancelled_name,
-        point="certified uncorrected root",
+        point=envelope.uncorrected_label,
     )
     return frame
 

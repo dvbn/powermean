@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 import powermean as pm
+from powermean.results.summary import _table
 
 FORMULA = "y ~ 1 + x1 + x2 + d"
 
@@ -37,7 +38,8 @@ def test_fixed_effects_fit_across_formula_entry_points():
         (pm.prepare(formula, data).fit(), ppml_ratio, ppml_baselines),
     )
     for result, ratio, baselines in results:
-        assert result.provenance.certified
+        assert result.success
+        assert result.certificate is None
         assert result.sample.count == len(data)
         assert list(result.coef().index) == ["x"]
         np.testing.assert_allclose(result.coef()["x"], np.log(ratio), rtol=1e-7)
@@ -79,6 +81,24 @@ def test_summary_is_text(counts):
     assert "x1" in text
 
 
+def test_summary_keeps_extreme_numbers_in_separate_columns():
+    table = pd.DataFrame({
+        "term": ["x"],
+        "estimate": [0.6931],
+        "uncorrected": [0.6931],
+        "std_error": [1.32e-16],
+        "statistic": [-np.finfo(np.float64).max],
+        "p_value": [0.0],
+        "conf_low": [0.6931],
+        "conf_high": [0.6931],
+    })
+    row = _table(table, 0.95, "t")[-2].split()
+    assert row == [
+        "x", "0.6931", "0.6931", "1.32e-16", "-1.80e+308", "0.000",
+        "0.6931", "0.6931",
+    ]
+
+
 def test_iols_backend_selection(counts):
     module = "powermean._native.iols._kernel_cpp"
     has_cpp = find_spec(module) is not None
@@ -86,7 +106,8 @@ def test_iols_backend_selection(counts):
     numpy_result = pm.fit(
         FORMULA, counts, solver="iols", solver_options={"iols_backend": "numpy"}
     )
-    assert numpy_result.provenance.certified
+    assert numpy_result.success
+    assert numpy_result.certificate is None
     numpy_trace = numpy_result.provenance.trace
     assert numpy_trace is not None
     assert numpy_trace["actual_backend"] == "numpy"
@@ -94,7 +115,8 @@ def test_iols_backend_selection(counts):
 
     auto_result = pm.fit(FORMULA, counts, solver="iols")
     auto_trace = auto_result.provenance.trace
-    assert auto_result.provenance.certified
+    assert auto_result.success
+    assert auto_result.certificate is None
     assert auto_trace is not None
     assert auto_trace["actual_backend"] == ("cpp" if has_cpp else "numpy")
     assert auto_trace["fallback_used"] is (not has_cpp)
@@ -107,7 +129,8 @@ def test_iols_backend_selection(counts):
         return
 
     cpp_result = pm.fit(FORMULA, counts, solver="iols", solver_options=cpp_options)
-    assert cpp_result.provenance.certified
+    assert cpp_result.success
+    assert cpp_result.certificate is None
     cpp_trace = cpp_result.provenance.trace
     assert cpp_trace is not None
     assert cpp_trace["actual_backend"] == "cpp"

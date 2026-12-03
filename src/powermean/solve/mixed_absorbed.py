@@ -53,6 +53,7 @@ from powermean.solve.cancelled_gamma import (
     inverse_available,
 )
 from powermean.solve.cancelled_records import resolve_absorbed_options
+from powermean.solve.group_mean_start import cancelled_group_mean_start
 from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.warm_joint_native import (
     _NATIVE_ERRORS,
@@ -651,7 +652,11 @@ def _solve(
             raise _DeclinedError("iteration budget")
         mixed.work.outer += 1
         forcing = min(1e-2, np.sqrt(max(dec, 0.0) / total))
-        dv, dd = mixed.start_direction(st, r0, max(GMRES_RTOL, forcing), rtol)
+        # At the merit's rounding threshold the coordinate sweep routinely
+        # fails the projected residual check. Use the full projection directly.
+        near = dec <= ROUNDING_STOP * total
+        direction = mixed.gmres if near else mixed.start_direction
+        dv, dd = direction(st, r0, max(GMRES_RTOL, forcing), rtol)
         step, accepted = 1.0, False
         for _ in range(MAX_HALVINGS):
             trial = theta + step * dv
@@ -672,7 +677,6 @@ def _solve(
         )
         if not accepted:
             # At the rounding level of the merit the route polishes the point.
-            near = dec <= ROUNDING_STOP * total
             if near or merit == 0.0 or float(np.max(np.abs(dd))) <= INDEX_STOP * scale:
                 return theta
             raise _DeclinedError("line search")
@@ -706,8 +710,8 @@ def absorbed_start(
 ) -> AbsorbedStart | None:
     """The identified start of a mixed fit, solved by absorption; None to decline.
 
-    The Gamma (tau = 2) equation is solved first from zero, as the package's root
-    route does; unless ``gamma_only``, the target equation is then solved from the
+    The Gamma (tau = 2) equation is solved first from group means; unless
+    ``gamma_only``, the target equation is then solved from the
     Gamma point; its outer steps and its equation evaluations stay within
     ``max_iter`` and ``max_evaluations`` (the caller charges them to the route it
     starts). Only fits
@@ -727,7 +731,10 @@ def absorbed_start(
         with np.errstate(over="raise", invalid="raise", divide="ignore"):
             mixed = _Mixed(capture, work, resolve_absorbed_options(None))
             mixed.max_evaluations = max_evaluations
-            full = np.zeros(mixed.design.n_columns)
+            outcome, log_weights, base, _ = mixed.start_rows
+            full = cancelled_group_mean_start(
+                capture, full=True, sorted_rows=(outcome, log_weights, base)
+            )
             full = _solve(mixed, PowerVariance(2.0), full, max_iter)
             if not gamma_only:
                 full = _solve(mixed, variance, full, max_iter)

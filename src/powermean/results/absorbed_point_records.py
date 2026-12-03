@@ -163,7 +163,7 @@ class RetainedPointSnapshot:
     key: PointKey
     sample_key: SampleKey
     partition_key: PartitionKey | None
-    kind: Literal["profiled", "reduced", "index", "linear", "root"]
+    kind: Literal["profiled", "reduced", "index", "linear", "root", "iols"]
     sample: RetainedSampleSnapshot
     variance: Family | None
     inner: InnerControls | None
@@ -204,7 +204,7 @@ class RetainedPointSnapshot:
             object.__setattr__(self, "_shifts", _tuple_arrays(self._shifts))
 
     @property
-    def route(self) -> Literal["profiled", "reduced", "index", "linear", "root"]:
+    def route(self) -> Literal["profiled", "reduced", "index", "linear", "root", "iols"]:
         """Return the absorbed route kind."""
         return self.kind
 

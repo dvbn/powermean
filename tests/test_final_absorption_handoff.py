@@ -173,7 +173,7 @@ def test_a_root_start_keeps_final_work_without_a_certificate(
         )
     assert calls["_auxiliary"] == 0
     assert calls["_absorb_slopes"] >= 1
-    assert fit.provenance.certified
+    assert fit.success
     (history,) = histories
     assert history.reason == "native_stop"
     assert history.native == "native_stop"
@@ -216,7 +216,7 @@ def test_a_replaced_certificate_absorber_runs_its_own_call() -> None:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(inner, "absorb", counted)
         # R41 removes the root-start certificate; exercise this on a direct fit.
-        fit = pm.fit(data.formula, data.frame, omega=1.0, tau=1.5, cluster="pair")
+        fit = pm.fit(data.formula, data.frame, certification="full", omega=1.0, tau=1.5, cluster="pair")
     assert fit.provenance.certified
     assert seen == ["auxiliary"]
 
@@ -234,7 +234,7 @@ def test_a_replaced_start_absorber_has_no_certificate_handoff() -> None:
         patch.setattr(profiled, "absorb", counted)
         with _absorptions() as calls:
             fit = pm.fit(data.formula, data.frame, omega=1.0, tau=2.1, cluster="pair")
-    assert fit.provenance.certified
+    assert fit.success
     assert seen
     assert calls["_absorb_slopes"] >= 1
     assert calls["_auxiliary"] == 0

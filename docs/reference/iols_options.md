@@ -2,6 +2,10 @@
 
 `powermean.solver_defaults("iols")` returns a fresh `powermean.solve.iols.options.IolsOptions` record with the default settings for `solver="iols"`.
 
+The execution and backend rules below describe the no-FE route. For the
+shared options and separate joint FE rules, see
+[joint FE IOLS controls](solver-options.md#joint-fe-iols).
+
 | Option | Type | Default | Constructor domain | Execution / resolver rule | Description |
 | --- | --- | --- | --- | --- | --- |
 | `eps` | `float` | `1e-12` | positive finite real numbers | positive finite real numbers | Stops iteration when the largest coefficient change is below the threshold; the final residual check determines whether the solution has converged. |

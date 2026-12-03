@@ -48,10 +48,12 @@ import pandas as pd
 from powermean import messages
 from powermean.errors import SpecificationError
 from powermean.results import tables
+from powermean.results.citations import method_citation
 from powermean.results.etable_models import (
     VERIFIED,
     FittedResult,
     Model,
+    covariance_psd_note,
     index_text,
     model_of,
 )
@@ -168,10 +170,14 @@ def _effect_rows(models: Sequence[Model], options: EtableOptions) -> list[Row]:
 def _covariance_and_status_rows(models: Sequence[Model]) -> list[Row]:
     """The covariance, cluster and status rows of the model block."""
     rows = [
-        _text_row("Covariance", [m.covariance for m in models]),
+        _text_row("Std. errors", [m.covariance for m in models]),
         _text_row("Convention", [m.convention for m in models]),
-        _text_row("Reference", [m.reference for m in models]),
     ]
+    if any(m.reference != "normal" for m in models):
+        rows.append(_text_row(
+            "Distribution",
+            ["normal (z)" if m.reference == "normal" else m.reference for m in models],
+        ))
     if any(m.clusters for m in models):
         rows.append(_text_row("Clusters", [m.clusters for m in models]))
     counted = [
@@ -269,10 +275,11 @@ def _model_notes(models: Sequence[Model]) -> list[str]:
     """The notes conditioned on the models' corrections, statuses and orders."""
     notes: list[str] = []
     if any(m.correction for m in models):
-        notes.append(
-            "Corrected coefficients are reported with first-order inference at "
-            "the certified uncorrected root."
-        )
+        point = ("the uncorrected fit point" if any(m.status == "converged" and m.correction for m in models)
+                 else "the certified uncorrected root")
+        notes.append(f"Corrected coefficients are reported with first-order inference at {point}.")
+    if any(m.status.startswith("not converged") for m in models):
+        notes.append("Inference is withheld for fits whose convergence or inference checks failed.")
     if any(m.status.startswith("not certified") for m in models):
         notes.append(
             "A column without a certified solution prints no coefficient: the "
@@ -309,6 +316,21 @@ def _missing_notes(models: Sequence[Model], names: Sequence[str]) -> list[str]:
     ]
 
 
+def _psd_notes(models: Sequence[Model], names: Sequence[str]) -> list[str]:
+    """Group columns by the PSD adjustment their active covariance received."""
+    affected: dict[str, list[str]] = {}
+    for model, name in zip(models, names, strict=True):
+        record = model.projection.get("covariance")
+        if isinstance(record, Mapping):
+            note = covariance_psd_note(record)
+            if note is not None:
+                affected.setdefault(note, []).append(name)
+    return [
+        f"{note.removesuffix('.')} in {', '.join(columns)}."
+        for note, columns in affected.items()
+    ]
+
+
 def _notes(
     models: Sequence[Model], options: EtableOptions, names: Sequence[str]
 ) -> tuple[str, ...]:
@@ -317,6 +339,7 @@ def _notes(
         *_scale_and_uncertainty_notes(options),
         *_model_notes(models),
         *_missing_notes(models, names),
+        *_psd_notes(models, names),
         *options.notes,
     )
 
@@ -437,6 +460,7 @@ def etable(*results: object, **options: Unpack[EtableKeywords]) -> Table:
         columns=(tables.EMPTY, *(tables.text(name) for name in names)),
         sections=tuple(section for section in sections if section),
         notes=_notes(models, resolved, names),
+        _citation=method_citation(ref for model in models for ref in model.references),
         align=tables.alignment("l", rest="c", count=len(models)),
         frame=frame,
     )

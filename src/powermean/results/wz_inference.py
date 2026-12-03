@@ -61,13 +61,20 @@ def joint_wz(
         raise unavailable("one pair cluster and adjustment='wz' required")
     if request.bread != "observed":
         raise unavailable("observed PPML bread required")
-    sample, point, certificate = (
-        envelope.sample,
-        envelope.selected_point,
-        envelope.certificate,
-    )
-    if point is None or certificate is None or certificate.geometry is None:
+    sample, point = envelope.sample, envelope.selected_point
+    if point is None:
         raise unavailable("the current retained joint point and rank are unavailable")
+    if envelope.convergence is not None:
+        # The admitted result already owns the rank for these retained rows.
+        receipt = envelope.receipt
+        if not envelope.convergence.accepted or receipt.n_effects is None:
+            raise unavailable("the current retained joint point and rank are unavailable")
+        dimension = receipt.n_slopes + receipt.n_effects
+    else:
+        certificate = envelope.certificate
+        if certificate is None or certificate.geometry is None:
+            raise unavailable("the current retained joint point and rank are unavailable")
+        dimension = certificate.geometry.dimension
     envelope.require_influence(request.label)
     bounds = joint_bounds(max_dense_bytes)
     reserve_validation((sample.count, sample.n_slopes), bounds)
@@ -100,7 +107,7 @@ def joint_wz(
     counts = convention_counts(
         sample.count,
         sample.n_slopes,
-        certificate.geometry.dimension,
+        dimension,
         counts_absorbed,
         [panel.pairs],
     )
@@ -157,7 +164,7 @@ def cancelled_wz(
     if request.clusters[0].name != envelope.cancelled_name:
         raise unavailable("only actual pair cancellation is supported")
     initial = envelope.initial_scale
-    inherited = None if initial is None else initial.applied.convention
+    inherited = envelope.initial_convention
     applied = request_convention(envelope.geometry, request, inherited=inherited)
     if (
         initial is not None

@@ -153,15 +153,21 @@ def reserve_pairs(n_obs: int, n_pairs: int, *, bounds: BiasBounds) -> None:
 
 
 def reserve_cell_bias(
-    geometry: NumericalGeometry, n_selected: int, n_pairs: int, *, bounds: BiasBounds
+    geometry: NumericalGeometry, n_selected: int, n_pairs: int, *, bounds: BiasBounds,
+    grouping: tuple[int, int] | None = None,
 ) -> CellWorkspacePlan:
     """Reserve the full cell call, including pair validation and its transients."""
     op = reserve_bias_operator(geometry, bounds=bounds)
-    reserve_pairs(op.n_obs, n_pairs, bounds=bounds)
     byte_count, visits = _correction_space(op, n_selected)
-    byte_count += 8 * (32 * n_pairs + 32 * op.n_obs)
-    visits += 128 * (
-        n_pairs * (n_pairs.bit_length() + 1) + n_pairs * (op.n_identified + 1)
-    )
+    if grouping is None:
+        reserve_pairs(op.n_obs, n_pairs, bounds=bounds)
+        byte_count += 8 * (32 * n_pairs + 32 * op.n_obs)
+        visits += 128 * (
+            n_pairs * (n_pairs.bit_length() + 1) + n_pairs * (op.n_identified + 1)
+        )
+    else:
+        grouping_bytes, visits_per_column = grouping
+        byte_count += grouping_bytes
+        visits += 128 * visits_per_column * op.n_identified
     enforce(byte_count, visits, bounds)
     return CellWorkspacePlan(op, n_selected, n_pairs, byte_count, visits)

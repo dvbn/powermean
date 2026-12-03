@@ -24,6 +24,7 @@ from powermean.inference.correction._cancelled_operator import (
 )
 from powermean.inference.correction._inputs import (
     BiasOperatorRequest,
+    PointInputs,
     capture_point,
     checked_array,
     point_variance,
@@ -37,6 +38,7 @@ from powermean.inference.correction.budget import (
     reserve_bias_operator,
 )
 from powermean.model.variance import Variance
+from powermean.systems.admitted import CapturedFit
 from powermean.systems.cancelled import cancelled_equations
 from powermean.systems.identified import IdentifiedState, identified_equations
 
@@ -309,8 +311,32 @@ def evaluate_identified_bias_state(
         obs_weights=point.weights,
         admitted=request.admitted,
     )
+    return _cell_capable_operator(id_state, point, family, plan, cell=request.cell)
+
+
+def admitted_cell_operator(
+    capture: CapturedFit,
+    state: IdentifiedState,
+    variance: Variance,
+    plan: OperatorWorkspacePlan,
+) -> IdentifiedBiasState:
+    """Add cell derivatives to the matching fit-owned equations."""
+    point = PointInputs(
+        capture.z, state.theta, capture.centered_offset, capture.obs_weights,
+    )
+    return _cell_capable_operator(state, point, variance, plan, cell=True)
+
+
+def _cell_capable_operator(
+    id_state: IdentifiedState,
+    point: PointInputs,
+    family: Variance,
+    plan: OperatorWorkspacePlan,
+    *,
+    cell: bool,
+) -> IdentifiedBiasState:
     prim, cell_data = compute_bias_row_primitives(
-        id_state.full_state, point, family, cell=request.cell
+        id_state.full_state, point, family, cell=cell,
     )
     cb = CancelledBiasState(id_state.full_state, prim, cell_data, plan)
-    return IdentifiedBiasState(geometry, id_state, cb, plan)
+    return IdentifiedBiasState(id_state.design, id_state, cb, plan)

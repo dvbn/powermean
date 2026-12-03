@@ -505,7 +505,8 @@ def test_the_p77_bound_and_allowance_are_unchanged():
     )
 
 
-# Unpivoted elimination of a signed diagonal block.
+# Codex review of PR #40 (discussion_r4715436430) and of PR #41
+# (discussion_r4715423549): unpivoted elimination of a signed diagonal block.
 
 
 def _core_system(core, eliminated, remaining, size, block):
@@ -541,7 +542,7 @@ def _assert_full_lu(record, factor):
 
 @pytest.mark.parametrize(("size", "block"), [(2, (0, 1)), (4096, (0, 2048))])
 def test_a_tiny_signed_eliminated_pivot_keeps_the_fully_pivoted_lu(size, block):
-    # core [[2^-54, 1], [1, 1]], eliminate the first coordinate,
+    # Codex witness: core [[2^-54, 1], [1, 1]], eliminate the first coordinate,
     # b = [1, 0]; padded with identity to m = r = 2048 (e = 4098, two couplings).
     eliminated, remaining = 0, block[1]
     matrix = _core_system(
@@ -577,7 +578,7 @@ def test_a_tiny_signed_eliminated_pivot_keeps_the_fully_pivoted_lu(size, block):
 
 @pytest.mark.parametrize(("size", "block"), [(2, (1, 2)), (258, (1, 130))])
 def test_a_bounded_multiplier_with_large_schur_growth_keeps_the_full_lu(size, block):
-    # equilibrated symmetric A = [[2^-29, 1], [1, -2^-25]],
+    # Codex witness on #41: equilibrated symmetric A = [[2^-29, 1], [1, -2^-25]],
     # eliminate block (1, 2), b = (-2^-27, -2); multiplier only 2^25, inverse-norm
     # rcond 0.9999999403953579 on both routes. Also padded to dimension 258.
     eliminated, remaining = 1, 0
@@ -621,7 +622,7 @@ def test_a_large_multiplier_without_schur_growth_keeps_the_reduced_route():
 
 
 def test_dense_whitening_of_an_out_of_range_rhs_keeps_the_infinite_score():
-    # SPD [[1, .75], [.75, 1]]
+    # Codex review of PR #40 (discussion_r4715436438): SPD [[1, .75], [.75, 1]]
     # plus I2, eliminate coordinate 0, finite scaled RHS [1.2e308, -1.2e308, 0, 0].
     # r^2 = 9 > nnz = 6, so the base used the full sparse curvature factor and
     # returned a factored record with score inf; the dense branch raised.
@@ -676,11 +677,11 @@ def test_refinement_chunks_bound_the_entries_and_cover_whole_rows(counts):
             assert entries + counts[stop] > dense_factor.REFINE_CHUNK
 
 
-# sibling owners of the ledger.
+# Codex review of PR #40 (discussion_r4715436433): sibling owners of the ledger.
 
 
 def test_the_certificate_ordinary_ledger_debits_live_curvature_partitions():
-    # Sizing example, ledger arithmetic only: m = r = 5500, c = 753500
+    # Codex sizing example, ledger arithmetic only: m = r = 5500, c = 753500
     # entries per coupling, e = 1518000, largest batch 137 * 128 entries.
     m = r = 5500
     c, e = 753_500, 1_518_000
@@ -844,6 +845,7 @@ def test_the_certificate_ordinary_factor_debits_its_live_curvature(monkeypatch):
         "y ~ 0 + x + z | pair + ot + dt",
         _gravity(),
         tau=2.1,
+        certification="full",
         omega=0.5,
         cluster="pair",
         ssc="none",
@@ -890,6 +892,7 @@ def test_the_certificate_curvature_factor_debits_a_reused_ordinary_factor(
         "y ~ 0 + x + z | pair + ot + dt",
         _gravity(),
         tau=1.5,
+        certification="full",
         omega=1.0,
         cluster="pair",
         ssc="none",
@@ -903,7 +906,8 @@ def test_the_certificate_curvature_factor_debits_a_reused_ordinary_factor(
         assert record.call["dense_workspace_sibling_bytes"] == live
 
 
-# Cancellation in recovering eliminated coordinates, x_e = (b_e - B x_r) / d.
+# Round 2 (Codex 40#issuecomment-7218528067 and -7219284687, verifier case):
+# cancellation in recovering eliminated coordinates, x_e = (b_e - B x_r) / d.
 
 _U = 2.0**-53
 
@@ -1122,7 +1126,7 @@ def test_a_failed_pivoted_fallback_serves_no_solution(monkeypatch, producer):
     assert detail is not None
     assert detail["fallback_failed"] is True
     # A terminal refusal: no second attempt, and every later solve is refused,
-    # an easy one too in the sequential case.
+    # an easy one too (Codex 40#issuecomment-7221503679, sequential case).
     assert factor.backend == "refused"
     assert factor.reduced is not None
     assert np.isnan(factor.solve(rhs, trans="T")).all()
@@ -1153,7 +1157,7 @@ def test_a_fallback_records_its_backend_and_bytes(monkeypatch, producer):
 
 
 def test_a_solve_concurrent_with_the_fallback_uses_one_backend(monkeypatch, producer):
-    # an easy solve paused on entry to the
+    # Codex 40#issuecomment-7221503679: an easy solve paused on entry to the
     # block route while another thread falls back must still write every
     # coordinate; its snapshot is the reduced factor, which stays intact.
     matrix, block, hard = _cancelling_witness()
@@ -1207,7 +1211,7 @@ def test_a_solve_concurrent_with_the_fallback_uses_one_backend(monkeypatch, prod
 def test_a_conditioning_refusal_after_a_fallback_records_the_backend(
     monkeypatch, producer
 ):
-    # with the refinement refused, the
+    # Codex 40#issuecomment-7222636244: with the refinement refused, the
     # inverse-norm estimator's solves move the published padded cancellation
     # factor to the pivoted LU; the conditioning refusal (rcond 0.5 against
     # rcond_min 0.99) must return the record of that backend, as the

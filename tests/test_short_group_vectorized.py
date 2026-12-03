@@ -247,7 +247,7 @@ def test_short_group_handoff_matches_fresh_evaluation_across_families(
     assert sg_factorize_calls == 0
 
     # Force fresh evaluation (no handoff) and verify exact agreement.
-    monkeypatch.setattr(fe_bias, "_matching_short_group", lambda *_a, **_k: None)
+    monkeypatch.setattr(fe_bias, "_matching_bias_point", lambda *_a, **_k: None)
     res_fresh = run_fit()
     assert sg_factorize_calls == 1
 
@@ -272,7 +272,7 @@ def test_short_group_handoff_matches_fresh_evaluation_across_families(
 
 
 # ---------------------------------------------------------------------------
-# Regrouped contractions must not
+# Codex review of PR #45, discussion_r4715485966: regrouped contractions must not
 # lose finite cancellation or representable lower-range terms.
 
 
@@ -372,7 +372,8 @@ def test_well_scaled_groups_are_proved() -> None:
 
 
 def test_unproved_group_terms_are_summed_with_the_proved_part() -> None:
-    # group 1 is unproved; its per-pair terms (products near
+    # Round 2 of discussion_r4715485966 (VERIFY-SPARSE repro45b_split.py,
+    # cong_viol_1_134.npz): group 1 is unproved; its per-pair terms (products near
     # 1.9e22 that cancel to -512) were summed pairwise and apart from the proved
     # part, giving 536870912 and -4096 where the base and the exact values are
     # 536870400 and 0.

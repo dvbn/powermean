@@ -140,11 +140,16 @@ class RegressionData:
         weights: ObservationWeights | None = None,
         row_labels: Sequence[Label] | None = None,
         column_names: Sequence[str] | None = None,
+        _allow_empty: bool = False,
     ) -> None:
         """Validate every input as S7 does, in S7's order, and store it owned."""
         outcome = frozen_array(y, ndim=1, name="y")
         matrix = frozen_array(design, ndim=2, name="design")
-        if outcome.size == 0 or matrix.shape[0] != outcome.size or matrix.shape[1] == 0:
+        if (
+            outcome.size == 0
+            or matrix.shape[0] != outcome.size
+            or (not matrix.shape[1] and not _allow_empty)
+        ):
             raise ValueError(
                 "y and design require matching nonempty rows and at least one column"
             )

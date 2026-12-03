@@ -26,6 +26,7 @@ from powermean.interface.retained_space import RetainedSpaceView
 from powermean.interface.retained_time import RetainedTimeView
 from powermean.model.order_scale import OrderScale
 from powermean.model.variance import FloatArray
+from powermean.results.absorbed_convergence import RetainedFEConvergence
 from powermean.results.absorbed_geometry import ExpectedInformationInputs
 from powermean.results.absorbed_history import RetainedHistorySnapshot
 from powermean.results.absorbed_outcome_records import RetainedOutcomeSnapshot
@@ -150,6 +151,11 @@ class RetainedAbsorbedResult:
     def selected_point(self) -> RetainedPointSnapshot | None:
         """Return the detached selected point snapshot, if any."""
         return self.envelope.selected_point
+
+    @property
+    def convergence(self) -> RetainedFEConvergence | None:
+        """Detached convergence and requested-inference disposition."""
+        return self.envelope.convergence
 
     @property
     def certificate(self) -> RetainedCertificateSnapshot | None:

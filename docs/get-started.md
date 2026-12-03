@@ -87,26 +87,6 @@ fit = pm.fit(
 print(fit.summary())
 ```
 
-```text
-powermean
-====================================================================================
-PPML (omega = 1, tau = 1)
-Fixed effects: pair (estimated), exporter^year (estimated), importer^year (estimated)
-Observations: 1056 of 1056 input rows (none dropped)
-Status: verified; certified: True
-Coverage: unique_root (BBP prop:iols-exact-sample-root)
-------------------------------------------------------------------------------------
-                  coef.   std. err.        z    P>|z|    [95% conf. interval]
-------------------------------------------------------------------------------------
-agreement        0.4315      0.0563     7.66    0.000      0.3210      0.5419
-------------------------------------------------------------------------------------
-Fixed-effect block counts (fitted rows, active covariance)
-  pair: levels=132, redundant=132 (exact), nested in=pair
-  exporter^year: levels=96, redundant=1 (exact), nested in=none
-  importer^year: levels=96, redundant=8 (exact), nested in=none
-Nested blocks count as fully redundant in these block counts.
-```
-
 The console summary shows the estimator, the three jointly estimated blocks,
 the number of usable observations and the numerical status. The agreement
 row is on the log mean scale.

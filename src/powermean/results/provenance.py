@@ -67,8 +67,9 @@ import hashlib
 import importlib.metadata
 import platform
 import sys
+import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import MappingProxyType
 
@@ -169,14 +170,24 @@ def _installed(name: str) -> str:
     return importlib.metadata.version(name)
 
 
-def _powermean_version() -> str:
-    """Installed version, or the non-version sentinel ``uninstalled`` if absent."""
+@functools.cache
+def _powermean_version() -> str | None:
+    """Use this checkout's project version or the installed distribution's version."""
+    if PACKAGE_ROOT.parent.name == "src":
+        project_file = PACKAGE_ROOT.parent.parent / "pyproject.toml"
+        try:
+            with project_file.open("rb") as source:
+                project = tomllib.load(source).get("project", {})
+        except (OSError, tomllib.TOMLDecodeError):
+            return None
+        version = project.get("version")
+        if project.get("name") == "powermean" and isinstance(version, str):
+            return version
+        return None
     try:
         return _installed("powermean")
-    except importlib.metadata.PackageNotFoundError as error:
-        if error.args == ("powermean",):
-            return "uninstalled"
-        raise
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
 def versions() -> Record:
@@ -202,6 +213,7 @@ def _attempt(attempt: NewtonAttempt, coordinates: str) -> Record:
     return _frozen(
         {
             "reason": attempt.reason,
+            **({"native_half_decrement": attempt.native_half_decrement} if attempt.native_half_decrement is not None else {}),
             "message": attempt.message,
             "iterations": attempt.iterations,
             "line_searches": attempt.line_searches,
@@ -322,7 +334,8 @@ def _root_trace(candidate: JointRootCandidate) -> Record:
             "status": stage.status,
             "iterations": stage.iterations,
             "evaluations": stage.evaluations,
-            "certificate": _summary(stage.summary),
+            "certificate": _summary(stage.summary) if stage.summary is not None else None,
+            **({"convergence": asdict(stage.convergence)} if stage.convergence is not None else {}),
         }
         for stage in candidate.stages
     )
@@ -577,6 +590,7 @@ def _formula(retained: RetainedFit) -> Record:
             "variables": tuple(design.variables),
             "formulaic": design.formulaic_version,
             "names": tuple(retained.names),
+            "outcome": retained.parts.outcome,
         }
     )
 
@@ -611,6 +625,8 @@ class Provenance:
     # Owner's ruling R39: how the existence of the estimate was decided when the
     # family's analysis was deferred to the solve (the fit was solved first).
     existence: Record | None = None
+    convergence: Record | None = None
+    gppml: Record | None = None
 
     def to_dict(self) -> dict[str, object]:
         """A plain, JSON-compatible copy of every record."""
@@ -635,13 +651,15 @@ class Provenance:
             "requested_start": _thawed(self.requested_start),
             "failure": _thawed(self.failure),
             "existence": _thawed(self.existence),
+            **({"convergence": _thawed(self.convergence)} if self.convergence is not None else {}),
+            **({"gppml": _thawed(self.gppml)} if self.gppml is not None else {}),
         }
 
 
 def provenance(retained: RetainedFit) -> Provenance:
     """The provenance of a retained fit (module docstring)."""
     candidate, certificate = retained.candidate, retained.certificate
-    label = naming.coverage(retained.estimator)
+    label = naming.coverage(retained.estimator, certification=retained.certification)
     solver: str | None = None
     implementation = IMPLEMENTATION
     if retained.estimator.route == "linear":
@@ -654,19 +672,22 @@ def provenance(retained: RetainedFit) -> Provenance:
                 if candidate.actual_backend == "cpp"
                 else IOLS_NUMPY_IMPLEMENTATION
             )
+    check = retained.convergence
     return Provenance(
+        convergence=None if check is None else _frozen({
+            **asdict(check), "accepted": check.accepted, "message": check.message,
+            **({"unusable_coefficients": retained.unusable_coefficients} if retained.unusable_coefficients else {}),
+            **({"inference_failure": retained.inference_failure} if retained.inference_failure is not None else {}),
+        }),
         versions=versions(),
         implementation=implementation,
         solver=solver,
         carried_files=carried_files(candidate),
-        options=_frozen(
-            dict(retained.computation.options)
-            if retained.sample_analysis is None
-            else {
-                **retained.computation.options,
-                "sample_analysis": retained.sample_analysis,
-            }
-        ),
+        options=_frozen({
+            **retained.computation.options,
+            **({"sample_analysis": retained.sample_analysis} if retained.sample_analysis is not None else {}),
+            "certification": retained.certification,
+        }),
         trace=None if candidate is None else trace(
             candidate, poisson=retained.estimator.variance == PowerVariance(1.),
         ),
@@ -674,7 +695,8 @@ def provenance(retained: RetainedFit) -> Provenance:
         status=retained.status,
         level=retained.level,
         certified=retained.certified,
-        degenerate=certificate is not None and certificate.degenerate,
+        degenerate=(certificate.degenerate if certificate is not None else
+                    bool(retained.default is not None and getattr(retained.default, "degenerate", False))),
         coverage=_frozen({"label": label.label, "basis": label.basis}),
         estimator=_frozen(retained.estimator.to_dict()),
         sample=_sample(retained),

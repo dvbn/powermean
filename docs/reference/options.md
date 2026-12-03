@@ -18,6 +18,7 @@ For reproducible results, record the installed version and the wheel or source a
 | `prepare(formula, data, **options)` | Capture a problem for subsequent `prepared.fit()` calls. |
 | `solver_defaults(solver="newton")` | Inspect typed defaults: `SolverOptions` for Newton, the IOLS record for `"iols"`. |
 | `NB2(kappa=1.0)` | Working variance `m + kappa * m**2` with a fixed, finite `kappa >= 0`. |
+| `GPPML(family="power", pilot_tau=1.0, adjust_variance=False)` | Estimate the power or NB2 working variance from a pilot. Opt in to the covariance adjustment for eligible joint power and interior-NB2 fits. [Variance estimation](../methods/model.md#estimate-the-working-variance-with-g-ppml) |
 | `ssc(*, robust, cluster, cluster_count, reference, psd, absorbed_count="fixest")` | Declare a custom small-sample convention. The first five keywords are required. The record supports `to_dict()` and `type(record).from_dict(...)`. See [conventions](#small-sample-conventions). |
 
 ## Sample arguments
@@ -51,20 +52,50 @@ equation is computed.
 | Argument | Default | Meaning |
 | --- | --- | --- |
 | `omega` | `1` | Any finite real mean order; nonpositive orders require positive outcomes. |
-| `tau` | `1`, or `2` for a cancelled `pm.fit` | User-specified power variance index. Any finite value with Newton at a nonzero `omega`; outside `[1, 2]` the estimate is a selected root. IOLS and `omega=0` accept `[1, 2]` only; see the [range note](#full-family-scope-and-the-current-entry-restriction). Cannot accompany `variance`. |
-| `variance` | Omitted | A variance object, including `pm.NB2(kappa)`; NB2 is refused with IOLS. |
+| `tau` | `1`, or `2` for a cancelled `pm.fit` | User-specified power variance index. Any finite value with Newton at a nonzero `omega`; outside `[1, 2]` the estimate is a selected root. The no-FE IOLS route and `omega=0` accept powers in `[1, 2]`. Joint FE IOLS at nonzero order uses the specified fixed variance within its outcome and sample domain. See the [range note](#full-family-scope-and-the-current-entry-restriction). Cannot accompany `variance`. |
+| `variance` | Omitted | A working variance such as `pm.NB2(kappa)`, or an estimated variance request such as `pm.GPPML()`. G-PPML requires Newton at nonzero order. |
 | `vcov` | `"robust"` for no-FE fits; see [FE defaults below](#fit-time-covariance-for-fixed-effects) | `"robust"`; a named HC method, `"HC0"` to `"HC5"` or `"HC4m"`, never beside a cluster; or a cluster mapping: `{"cluster": "unit"}` for one classification, `{"cluster": "a + b"}` for several dimensions, with optional `"multiway"` and `"psd"` keys. |
 | `cluster` | Omitted | Cluster shorthand; must agree with `vcov` if both appear. |
 | `ssc` | Omitted | The covariance convention, given as `"stata"`, `"none"`, `"regression"` or a `pm.ssc(...)` record. If omitted, the default `"stata"` or the prepared request's own convention applies. At fit time, pass `ssc` as a keyword alongside `vcov` or `cluster`. |
-| `sample_analysis` | `"light"` | For fits with zero outcomes, use the light separation screens with bounded follow-up when flagged, or request the exact analysis with `"exact"`. |
-| `keep_singletons` | `False` | In joint, cancelled and mixed fixed-effect fits, pass `True` to keep rows that the singleton-removal step would otherwise drop. Other sample and identification checks still apply. |
 | `bread` | `"observed"` | `"observed"` or `"expected"`. Supported for `"robust"`, named HC (`"HC0"` to `"HC5"`, `"HC4m"`) and one-way or multiway `"cluster"` on ordinary (no-FE) and joint FE fits; cancelled, mixed and WZ-adjusted FE covariances require `"observed"`. |
-| `solver` | `"newton"` | `"newton"`, or the optional no-FE `"iols"`; order zero uses a dedicated linear calculation and refuses IOLS. |
+| `solver` | `"newton"` | `"newton"` or `"iols"` on eligible no-FE and unweighted joint FE fits. Joint FE at order zero uses a dedicated linear calculation. |
 | `solver_options` | Canonical defaults | A mapping or `SolverOptions` record; inspect `pm.solver_defaults()`. With IOLS, a mapping or the record from `pm.solver_defaults("iols")`. A no-FE Newton fit with `tau` outside `[1, 2]` also reads the root-Newton keys of the [range note](#full-family-scope-and-the-current-entry-restriction). |
 | `tol` | Canonical default | Shorthand for the numerical `tol`; contradictory explicit values are refused. |
-| `start` | Automatic | One finite value per retained coefficient on the reported scale; omit entries for dropped regressors. Refused with IOLS. |
+| `start` | Automatic | One finite value per retained coefficient on the reported scale; omit entries for dropped regressors. The no-FE IOLS route refuses a supplied start. |
 | `on_failure` | `"raise"` | `"return"` permits inspection with inference withheld. |
 | `keep_influence` | `True` | Retain contributions needed for subsequent requests. |
+| `certification` | `"convergence"` | Require the solver's own convergence rule, fresh original-equation checks and the requested inference. `"full"` requests the existing full point certificate and its certificate-driven retries. See [convergence and certification](#convergence-and-certification). |
+
+### Convergence and certification
+
+The default `certification="convergence"` returns a successful fit with status
+`"converged"` after the solver's own rule and the applicable fresh original-equation
+checks pass and the requested inference is formed. `fit.success` identifies an
+admitted result. `fit.provenance.convergence` records the actual checks, their
+units and bounds. `fit.certificate` is `None`: full certification was not requested.
+A failed required check is a named failure under `on_failure`; it does not trigger
+an automatic full certificate or another root search.
+
+At every power, including log OLS, the fresh checks include the size of one
+Newton correction at the returned point. The correction is not applied. Its
+root mean square in the original estimation rows' transformed index must be
+at most the primary `tol` (default `1e-8`); frequency counts are respected.
+Jointly estimated fixed effects are included in the index. A correction that
+is too large or cannot be resolved gives a named `"equation_check_failed"`
+refusal before inference, without changing the selected point or restarting.
+
+Choose `certification="full"` to retain the previous full certificate, including
+its conditioning, correction and coefficient-to-standard-error assessments and
+certificate-driven retries. A successful full nonlinear fit has status `"verified"`
+or `"verified_secondary"`. The two policies can return different endpoints, attempts
+and iteration counts. The option does not change the requested covariance or the
+sample-analysis setting. Fixed-effect log OLS retains its linear absorption checks;
+a full nonlinear point certificate is not applicable to that route.
+
+```python
+fit = pm.ppml("y ~ x1 + x2 | firm + year", data)
+full = pm.ppml("y ~ x1 + x2 | firm + year", data, certification="full")
+```
 
 Prepared fits use only clustering information retained during preparation.
 Convenience wrappers refuse contradictory mean or variance choices.
@@ -94,19 +125,21 @@ Newton at a nonzero `omega`, an ordinary no-FE fit and a joint fit in the
 [fixed-effect options](#fixed-effect-options) accept any finite `tau`. Inside
 `[1, 2]` their convex Newton route is unchanged. Outside it, the estimate is
 a selected root of the specified equation. Unless `start` is supplied, root
-Newton starts from the certified fit of the nearest convex member on the same
+Newton starts from the fit of the nearest convex member on the same
 sample, at the requested mean order: `tau=1` for `tau < 1`, `tau=2` for
-`tau > 2` (PPML and GPML at `omega=1`). If that fit is not
-certified, no root step runs and the result is not certified. A supplied
+`tau > 2` (PPML and GPML at `omega=1`). At the default convergence policy,
+that starting fit must satisfy its native stopping and original-equation checks;
+with `certification="full"`, it must pass the historical certificate.
+If it fails the selected policy, no root step runs. A supplied
 `start` is used as given and recorded; it is not certified first, and no
-continuation path leaves from it. The certificate establishes a regular root;
-the root is not claimed to be unique or global.
+continuation path leaves from it. Full certification assesses a regular root;
+neither policy claims the selected root is unique or global.
 
 Existence of a finite root is not characterized for `tau < 1`, or for
 `tau > 2` with zero outcomes. Such a fit issues a `CoverageWarning`, drops no
-row for it and leaves the decision to the solver and the certificate.
+row for it and leaves the decision to the selected convergence or full policy.
 A wider family does not guarantee a finite root, identification or a
-certified fit for every user-specified value.
+successful fit for every user-specified value.
 
 A no-FE fit outside `[1, 2]` reads six root-Newton keys from the same
 `solver_options` mapping: `root_armijo`, `root_max_backtracks`,
@@ -119,8 +152,8 @@ see [advanced FE options](experimental-fixed-effects.md#other-numerical-records)
 The resolved root options are recorded with the fit's other numerical
 settings.
 
-IOLS still accepts only `[1, 2]`, and order zero still refuses powers outside
-that interval. Cancellation resolves any finite `tau`, or an NB2
+The no-FE IOLS route accepts power `tau` in `[1, 2]`, which is also
+the power range at order zero. Cancellation resolves any finite `tau`, or an NB2
 variance, through its own routes and starts; the nearest convex start above
 applies to the no-FE and joint FE routes only.
 
@@ -221,9 +254,12 @@ instead of the default `"profiled"`. Preparation remains order-neutral.
 [Advanced FE options](experimental-fixed-effects.md) explains the optional
 control records and their supported domains.
 
-FE fits use Newton; `solver="iols"` is refused. Through `pm.fit`, a cancelled
-call that omits both `tau` and `variance` uses power `tau=2`, not the
-ordinary default `tau=1`.
+Newton is the default. Set `solver="iols"` to use the joint IOLS route on
+unweighted additive fixed effects with a fixed power or NB2 working variance.
+It accepts offsets and exposures and uses ordinary joint covariance
+requests within their domains. See [joint FE IOLS controls](solver-options.md#joint-fe-iols).
+Through `pm.fit`, a cancelled call that omits both `tau` and `variance`
+uses power `tau=2`. The ordinary default is `tau=1`.
 
 ### Fit-time covariance for fixed effects
 
@@ -238,9 +274,8 @@ for example `cluster="pair"` for a block named `pair`.
 
 An explicit covariance request, including `vcov="robust"`, takes precedence
 on this route. Omitting covariance does not request a coefficient correction
-or the WZ covariance adjustment. WZ-corrected fits and cancelled fits use
-their own covariance rules: without a request, a cancelled or mixed fit
-clusters on the cancelled block, the form Proposition 7 of Benatia et al.
+or the WZ covariance adjustment. For ordinary cancelled and mixed fits,
+the default is to cluster on the cancelled block, the form Proposition 7 of Benatia et al.
 (2026) establishes, and its `vcov().attrs` record
 `method="cluster"` and that block. An explicit `vcov="robust"` on a cancelled
 or mixed fit is the observation-level covariance with the joint fit's
@@ -248,7 +283,11 @@ counts: `N` is the number of observations a joint fit of the same blocks
 keeps (positive singletons excluded), with the same `N/(N-1)` or `N/(N-K*)`,
 and `attrs` record `method="robust"` with no cluster. When the typical
 cancelled group has fewer than 30 rows, a robust or `"HC0"` request issues a
-`CoverageWarning` (`coverage.robust_short_groups`).
+`CoverageWarning` (`coverage.robust_short_groups`). An explicit cell
+correction uses the matched C.5 covariance by default. Use
+`fit.vcov("cell_raw")` or `fit.with_vcov("cell_raw")` to retrieve it
+when another inference view is active.
+[Cell sampling and inference](experimental-fixed-effects.md#coefficient-corrections)
 
 At fit time, joint fits accept robust, `"HC0"` to `"HC5"`, `"HC4m"` and
 one-way or multiway cluster requests with `"observed"` or `"expected"` bread
@@ -261,6 +300,9 @@ group effects through outcome totals and has no nuisance-free conditional
 expected bread away from `tau=1`. FE fits also accept `bias_correction`
 (`False`, `True`, `"short_group"`, `"cell"` or `"wz"`) within the
 [correction domains](experimental-fixed-effects.md#coefficient-corrections).
+BBP cell sampling can be declared with `cluster` or separately with
+`bias_group`. Joint short-group correction uses `bias_group`. For a prepared fit, use `bias_group` or `retain` at
+preparation to retain their column. A joint BBP request requires an identified slope.
 Fixed-effect fits use unit multipliers. Supplied observation weights are unavailable.
 Unsupported families, domains and inference requests are refused; see the
 package API documentation and [availability](../availability.md).
@@ -322,10 +364,11 @@ spatial covariance. It does not substitute another covariance or refit.
 
 ## Reserved requests
 
-Automatic working-variance selection (targeted IOLS) is unavailable.
-The `tau` and `variance` arguments choose a working variance you provide;
-neither requests automatic targeting, and `solver="iols"` computes the
-equation you specified.
+Targeted IOLS is reserved. For a fixed variance, supply `tau` or a
+working-variance object. For an estimated power or NB2 working variance,
+request [G-PPML](../methods/model.md#estimate-the-working-variance-with-g-ppml)
+explicitly. The optional `solver="iols"` uses the specified power
+quasi-score on its supported domain.
 
 The keywords `advise`, `gmm` and `threads` are reserved. Supplying any of
 them raises an unsupported-feature error. To fit GMM1 or GMM2, use the

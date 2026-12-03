@@ -57,6 +57,7 @@ from powermean.solve.absorbed_root_records import (
     RootDirectionRecord,
 )
 from powermean.solve.cancelled_records import RootOptions
+from powermean.solve.convergence import Certification, ConvergenceCheck
 
 __all__ = [
     "RetainedRootInitializer",
@@ -105,6 +106,8 @@ class RetainedRootSnapshot:
     root_evaluations: int
     _caller_start: FloatArray | None = None
     route: str = ""
+    certification: Certification = "full"
+    convergence: ConvergenceCheck | None = None
 
     def __post_init__(self) -> None:
         """Own the caller's slopes and freeze the counts."""
@@ -223,4 +226,10 @@ def snapshot_root(
         root_evaluations=int(candidate.root_evaluations),
         _caller_start=None if given is None else owned_array(given.view()),
         route=str(candidate.route),
+        certification=candidate.certification,
+        convergence=(
+            None
+            if candidate.target_stage is None
+            else candidate.stages[candidate.target_stage].summary.convergence
+        ),
     )

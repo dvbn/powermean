@@ -4,6 +4,7 @@ import warnings
 
 import numpy as np
 import pytest
+from fe_route_panels import arithmetic_effect_mean
 from test_cancelled_root_continuation import _data, _reference
 
 import powermean as pm
@@ -20,12 +21,14 @@ def test_controlled_deep_precision_diagnostic_keeps_reference_and_warning(
     # diagnostic against its exact reference. No production option is added.
     monkeypatch.setattr(continuation_path, "MAX_REFINEMENTS", 20)
     beta, covariance, means = _reference(exponent)
+    data = _data(exponent)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         fit = pm.fit(
             "y ~ 0 + x | g",
-            _data(exponent),
+            data,
             tau=0.5,
+            certification="full",
             cancel="g",
             cluster="g",
             ssc="none",
@@ -48,7 +51,7 @@ def test_controlled_deep_precision_diagnostic_keeps_reference_and_warning(
         assert len(precision) == 1
     np.testing.assert_allclose(fit.coef(), [beta], rtol=0.0, atol=1e-7)
     assert (
-        np.max(np.abs(np.asarray(fit.predict()) - means) / (1 + np.abs(means))) < 1e-5
+        np.max(np.abs(arithmetic_effect_mean(fit, data) - means) / (1 + np.abs(means))) < 1e-5
     )
     assert np.isfinite(np.asarray(fit.vcov())).all()
     # Independent SEs, from the exact scalar root and group sandwich, demonstrate

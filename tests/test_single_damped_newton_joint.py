@@ -8,6 +8,7 @@ ends a fit whose zero rows run away; the trace records which root iteration ran.
 from __future__ import annotations
 
 import warnings
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -15,9 +16,17 @@ import pandas as pd
 import pytest
 
 import powermean as pm
+from powermean.fe.absorb import AbsorptionState
+from powermean.fe.groups import encode_blocks
+from powermean.inference.vcov import CovarianceWarning
+from powermean.interface import retained_admission
+from powermean.results.absorbed_binding import admit_absorbed_graph
 from powermean.solve import absorbed_root_step
+from powermean.solve.absorbed_scale_request import CovarianceRequest
+from powermean.solve.m1_options import AbsorbedOptions
+from powermean.solve.warm_joint_native import NativeBatch
 
-# Six-row design with three roots.
+# Codex's six-row three-root design (review-evidence/r41-exterior-roots/witness.py).
 X = [-0.5, -1.9, 0.3, -1.1, -0.4, 2.0]
 LOG_Y = [0.0, -1.0, 2.0, 2.5, 3.0, -4.5]
 GAMMA_BRANCH_ROOT = 0.5016401355790776
@@ -45,7 +54,7 @@ def _fit(formula: str, frame: pd.DataFrame, **kw: object) -> Any:
 def test_six_row_design_returns_the_root_on_the_gamma_branch(two_way: bool) -> None:
     frame, formula = _six_rows(two_way)
     result = _fit(formula, frame, tau=2.1)
-    assert result.provenance.status == "verified"
+    assert result.provenance.status == "converged"
     slope = float(result.coef()["x"])
     assert abs(slope - GAMMA_BRANCH_ROOT) <= 1e-7 * (1 + abs(GAMMA_BRANCH_ROOT))
     trace = dict(result.provenance.trace)
@@ -56,7 +65,7 @@ def test_six_row_design_without_effects_takes_the_same_root() -> None:
     frame, _ = _six_rows()
     frame = frame.assign(gb=(frame["g"] == "b").astype(float))
     result = _fit("y ~ x + gb", frame, tau=2.1)
-    assert result.provenance.status == "verified"
+    assert result.provenance.status == "converged"
     slope = float(result.coef()["x"])
     assert abs(slope - GAMMA_BRANCH_ROOT) <= 1e-7 * (1 + abs(GAMMA_BRANCH_ROOT))
 
@@ -71,7 +80,7 @@ def test_a_start_beside_the_saddle_leaves_it() -> None:
     # The IRLS step descends the criterion: the fit leaves the saddle and certifies
     # a minimum, the design's third root on the other side of the saddle (the
     # root rule of R28 and R41 concerns the automatic start, not a caller's).
-    assert result.provenance.status == "verified"
+    assert result.provenance.status == "converged"
     slope = float(result.coef()["x"])
     assert abs(slope - SADDLE) > 1e-3
     assert abs(slope - LOWER_MINIMUM) <= 1e-7 * (1 + abs(LOWER_MINIMUM))
@@ -103,6 +112,57 @@ def test_runaway_zero_rows_end_the_fit_with_the_runaway_stop(tau: float) -> None
     assert "runaway stop" in str(result.provenance.failure)
 
 
+def test_terminal_runaway_reports_earlier_failure_without_covariance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A separately identified, perfectly fitted slope has zero robust variance.
+    # Evaluating covariance at the runaway point would emit CovarianceWarning.
+    frame = pd.concat(
+        [
+            _zero_panel().assign(w=0.0),
+            pd.DataFrame(
+                {"y": 1.0, "x1": 0.0, "x2": 0.0, "w": [-1.0, 1.0, -1.0, 1.0],
+                 "unit": 40}
+            ),
+        ],
+        ignore_index=True,
+    )
+    audits = []
+    consume = retained_admission._consume_fit_audit
+
+    def capture(audit, **options):
+        audits.append(audit)
+        return consume(audit, **options)
+
+    monkeypatch.setattr(retained_admission, "_consume_fit_audit", capture)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", pm.CoverageWarning)
+        warnings.simplefilter("error", CovarianceWarning)
+        result = pm.fit(
+            "y ~ x1 + x2 + w | unit", frame, omega=1.0, tau=3.0,
+            on_failure="return", vcov="robust", bread="expected", ssc="none", certification="full",
+        )
+        assert result.provenance.status == "numerical_breakdown"
+        assert "runaway stop" in str(result.provenance.failure)
+        cert = result.certificate
+        assert cert.strict[0] == "effects"
+        assert cert.coefficients is None
+        assert cert.work[-1].name == "coefficient"
+        assert cert.work[-1].status == "unreached"
+
+        (audit,) = audits
+        for request in (None, CovarianceRequest("robust")):
+            with pytest.raises(ValueError, match="belongs to its originating fit"):
+                admit_absorbed_graph(audit, request=request)
+
+        with pytest.raises(pm.ConvergenceError) as refused:
+            pm.fit(
+                "y ~ x1 + x2 + w | unit", frame, omega=1.0, tau=3.0,
+                vcov="robust", bread="expected", ssc="none", certification="full",
+            )
+        assert refused.value.identifier == "convergence.not_certified"
+
+
 def test_failed_demeaning_runs_the_factored_root_stage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -117,8 +177,50 @@ def test_failed_demeaning_runs_the_factored_root_stage(
     trace = dict(result.provenance.trace)
     assert str(trace["root_route"]).startswith("factored root stage (fallback")
     # Today's factored root stage: the saddle of the base.
-    assert result.provenance.status == "verified"
+    assert result.provenance.status == "converged"
     assert abs(float(result.coef()["x"]) - SADDLE) <= 1e-7
+
+
+@pytest.mark.parametrize("decline_offer", [False, True])
+def test_declined_native_slope_state_can_seed_the_checked_fallback(
+    monkeypatch: pytest.MonkeyPatch, decline_offer: bool
+) -> None:
+    grouping = encode_blocks({"g": [0, 0, 1, 1]})
+    previous = AbsorptionState(grouping, ("c0",), (np.zeros((2, 1)),))
+    offered = (np.array([[0.25], [0.75]]),)
+    projector = absorbed_root_step._Projector(
+        np.empty((4, 0)), grouping, np.ones(4), AbsorbedOptions(absorbed="profiled")
+    )
+    monkeypatch.setattr(
+        projector.metric,
+        "native_batch",
+        lambda *_a, **_kw: NativeBatch(offered, (1000,), (False,)),
+    )
+    original = absorbed_root_step.absorb
+    calls = []
+
+    def capture(*args, **kwargs):
+        found = original(*args, **kwargs)
+        calls.append((kwargs["state"], kwargs["max_sweeps"], found.sweeps))
+        if decline_offer and len(calls) == 1:
+            return replace(found, status="budget", reason="forced optional decline")
+        return found
+
+    monkeypatch.setattr(absorbed_root_step, "absorb", capture)
+    residual, effects = projector._demeaned(
+        np.array([[2.0], [4.0], [6.0], [8.0]]), warm=previous
+    )
+    np.testing.assert_allclose(residual[:, 0], [-1.0, 1.0, -1.0, 1.0])
+    np.testing.assert_allclose(effects[0][:, 0], [3.0, 7.0])
+    assert calls[0][0] is not previous
+    np.testing.assert_array_equal(calls[0][0].coefficients[0], offered[0])
+    if decline_offer:
+        assert len(calls) == 2
+        assert calls[1][0] is previous
+    else:
+        assert len(calls) == 1
+    assert all(cap == projector.options.absorb_max_sweeps for _, cap, _ in calls)
+    assert projector.sweeps == sum(sweeps for _, _, sweeps in calls)
 
 
 # VERIFY-C97, D1 (repro/D1_offbranch): ordinary positive panels on which the root
@@ -177,7 +279,7 @@ def test_the_root_is_the_one_connected_to_the_gamma_fit(
 ) -> None:
     frame, formula = _d1_panel(topology, seed)
     result = _fit(formula, frame, tau=tau)
-    assert result.provenance.status == "verified"
+    assert result.provenance.status == "converged"
     branch = np.array(D1_BRANCH[(topology, seed, tau)])
     slopes = result.coef().to_numpy()
     assert np.max(np.abs(slopes - branch) / (1 + np.abs(branch))) <= 1e-7

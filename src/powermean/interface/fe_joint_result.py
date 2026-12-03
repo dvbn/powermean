@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping
 from dataclasses import asdict, replace
-from typing import Unpack, cast
+from typing import TYPE_CHECKING, Unpack, cast
 
 import numpy as np
 import pandas as pd
@@ -19,14 +19,18 @@ from powermean.data.inference_requests import (
 )
 from powermean.data.raw import _object_array
 from powermean.data.request_values import OMITTED, Omitted
+from powermean.data.specs import Inference
 from powermean.effects.targets import ReportingContext, ReportingPoint
 from powermean.errors import ConvergenceError, SpecificationError
 from powermean.fe.certificate_coordinates import (
     _apply_reporting_rows,
     _canonical_reporting_effects,
 )
+from powermean.fe.connectivity import Components
 from powermean.fe.groups import Grouping, encode_block
 from powermean.inference.absorbed_linear import rank_formed
+from powermean.inference.fit_scale import unusable_errors
+from powermean.inference.ssc import resolve_convention
 from powermean.interface.fe_bias import wz_formula_intercept
 from powermean.interface.fe_options import (
     FEBread,
@@ -36,14 +40,11 @@ from powermean.interface.fe_result_backends import (
     AbsorbedState,
     FEView,
     _bind_absorbed_cluster_codes,
-    _fe_summary_lines,
-    _joint_block_lines,
     _parse_vcov_spec_for_absorbed,
     _target_reporting_context,
     _tidy_frame,
     _vcov_attrs_from_retained,
     _vcov_frame_from_retained,
-    default_announcement,
     saturated_fe,
 )
 from powermean.interface.retained_result import RetainedAbsorbedResult
@@ -52,6 +53,7 @@ from powermean.model.variance import FloatArray
 from powermean.results import citations, naming, prediction
 from powermean.results.absorbed_geometry_records import _OperationalBasisSnapshot
 from powermean.results.absorbed_groupings import RetainedGroupingSnapshot
+from powermean.results.absorbed_history import RetainedIolsWork
 from powermean.results.absorbed_owned import RetainedCertificateSnapshot
 from powermean.results.absorbed_retained import RetainedAbsorbedEnvelope
 from powermean.results.fe_helpers import (
@@ -59,9 +61,23 @@ from powermean.results.fe_helpers import (
     normal_quantile,
 )
 from powermean.results.fe_sample import FESampleView
-from powermean.results.indefinite import indefinite, note
+from powermean.results.indefinite import indefinite
+from powermean.results.joint_bias import JointBias
+from powermean.results.outcome_recovery import (
+    CalibratedIndex,
+    RecoveredIndex,
+    calibrate_index,
+    calibration_base,
+    joint_groups,
+    original_log_index,
+)
 from powermean.results.owned import owned_array
-from powermean.results.prediction import Prediction, PredictionOptions, prediction_kind
+from powermean.results.prediction import (
+    Prediction,
+    PredictionKind,
+    PredictionOptions,
+    prediction_kind,
+)
 from powermean.results.provenance import (
     IMPLEMENTATION,
     Provenance,
@@ -82,27 +98,18 @@ from powermean.results.retained_inference import (
     absorbed_saturated,
 )
 from powermean.results.saturated import SaturatedCovariance
-from powermean.results.summary import (
-    WIDTH,
-    _table,
-)
 from powermean.results.wz_inference import joint_wz
-from powermean.solve.absorbed_direction import _move_normalization_anchor, normalize
+from powermean.solve.absorbed_direction import (
+    IndexPoint,
+    _move_normalization_anchor,
+    normalize,
+    recover_index,
+)
 from powermean.solve.absorbed_scale_details import owned_record
+from powermean.solve.iols.options import IolsOptions
 
-ABSORBED_COUNT_NOTES = {
-    "fixest": (
-        "Absorbed effects counted as fixest and pyfixest do by default: the levels "
-        "less one per further block, an upper bound on the rank; the exact rank with "
-        'ssc=pm.ssc(..., absorbed_count="exact").'
-    ),
-    "exact": (
-        "Absorbed effects counted by the exact rank of their indicators "
-        '(absorbed_count="exact").'
-    ),
-}
-"""The ``summary()`` line naming the count of fixed-effect log-OLS (ruling 80)."""
-
+if TYPE_CHECKING:
+    from powermean.inference.gppml_covariance import GPPMLCovariance
 
 def exact_count_domain(ssc: object, omega: float) -> None:
     """Refuse ``absorbed_count="exact"`` beside fixed-effect log-OLS (ruling 80).
@@ -166,25 +173,41 @@ def _reporting_effects(
         return effects
     if order == list(range(len(effects))):
         certificate = result.envelope._certificate_data()
-        if certificate is not None and isinstance(
-            certificate.basis, _OperationalBasisSnapshot
-        ):
-            basis = certificate.basis
+        basis = certificate.basis if certificate is not None else None
+        if basis is None and (convergence := getattr(result, "convergence", None)) is not None:
+            basis = convergence.basis
+        if isinstance(basis, _OperationalBasisSnapshot):
             return _apply_reporting_rows(
                 basis.columns, basis.operational.factors, effects
             )
-    canonical = Grouping(
-        tuple(
-            encode_block(grouping.blocks[i].codes, name=grouping.blocks[i].name)
-            for i in order
-        ),
-        grouping.positions,
-    )
-    canonical_parts = replace(
-        parts,
-        of_levels=tuple(parts.of_levels[i] for i in order),
-        level_counts=tuple(parts.level_counts[i] for i in order),
-    )
+    return _canonical_effects(grouping, parts, effects, order)
+
+
+def _canonical_effects(
+    grouping: Grouping | RetainedGroupingSnapshot,
+    parts: Components,
+    effects: tuple[FloatArray, ...],
+    order: list[int],
+) -> tuple[FloatArray, ...]:
+    """The existing reporting basis, shared with retained light effect values."""
+    identity = order == list(range(len(effects)))
+    if isinstance(grouping, Grouping) and identity:
+        canonical, canonical_parts = grouping, parts
+    else:
+        canonical = Grouping(
+            tuple(
+                grouping.blocks[i] if isinstance(grouping, Grouping) else encode_block(
+                    grouping.blocks[i].codes, name=grouping.blocks[i].name,
+                )
+                for i in order
+            ),
+            grouping.positions,
+        )
+        canonical_parts = replace(
+            parts,
+            of_levels=tuple(parts.of_levels[i] for i in order),
+            level_counts=tuple(parts.level_counts[i] for i in order),
+        )
     found = _canonical_reporting_effects(
         canonical, canonical_parts, tuple(effects[i] for i in order)
     )
@@ -198,7 +221,11 @@ class AbsorbedResultBackend:
         """Bind the authentic retained state to owned normal-call views."""
         self._inference_override: (
             RetainedInference | RetainedHC | SaturatedCovariance | None
-        ) = None
+        ) = state.cell_active
+        self._gppml_covariance, self._gppml_estimated_shape = (
+            state.gppml_covariance, state.gppml_covariance is not None,
+        )
+        self._cell_raw = state.cell_raw
         estimator = view.estimator
         order_sample = view.order_sample
         input_labels = view.input_labels
@@ -223,6 +250,8 @@ class AbsorbedResultBackend:
         ) = initial_inference
         self.unsolved_outcome = unsolved_outcome
         self.start_failure = start_failure
+        self._linear_check = state.linear_check
+        self.certification = state.certification
         self.status = status
         self.estimator = estimator
         self.order_sample = order_sample
@@ -235,12 +264,20 @@ class AbsorbedResultBackend:
         self.solver_options = solver_options
         self.absorbed_options = absorbed_options
         self.organization = organization
+        self._iols_options = state.iols_options
+        self._solver_failure = state.solver_failure
+        self._iols_effects: tuple[FloatArray, ...] | None = None
         self.operation = state.operation
         self.root_options = state.root_options
         self.max_dense_bytes = state.max_dense_bytes
         self._bias = state.bias_correction
+        self._raw_index = CalibratedIndex()
+        self._working_index = (
+            CalibratedIndex()
+            if self._bias is not None and order_sample.omega != 1.0
+            else self._raw_index
+        )
         self._existence, self._sample_analysis = state.existence, state.sample_analysis
-        self._announce_defaults = view.announce_defaults
         self.fit_vcov_spec = owned_record(fit_vcov_spec)
         self.requested_start = (
             None if requested_start is None else owned_array(requested_start)
@@ -264,7 +301,7 @@ class AbsorbedResultBackend:
         # record); fixed-effect log-OLS holds no certificate: its route decides it
         # (state).
         self._saturated = (
-            self.certified
+            self.success
             and retained_result is not None
             and not retained_result.empty
             and (state.saturated or absorbed_saturated(retained_result.envelope))
@@ -272,6 +309,16 @@ class AbsorbedResultBackend:
         if self._saturated:
             init_vcov, _, init_bread = self.fit_vcov_spec
             self.initial_inference = self._saturated_answer(init_vcov, init_bread)
+        self._unusable_linear: tuple[str, ...] = ()
+        if (
+            self.certification == "convergence" and self.organization == "linear"
+            and initial_inference is not None and not self._saturated
+        ):
+            indices = unusable_errors(initial_inference.standard_errors,
+                undefined=isinstance(initial_inference, RetainedHC) and bool(initial_inference.hc.undefined))
+            self._unusable_linear = tuple(self._sample_view.column_names[i] for i in indices)
+            if indices:
+                self.status = "solver_error"
         self._provenance = self._build_provenance()
 
     def _saturated_answer(self, fe_vcov: object, bread: str) -> SaturatedCovariance:
@@ -283,10 +330,34 @@ class AbsorbedResultBackend:
     def certified(self) -> bool:
         """Return the certified from the actual retained state, detached outward."""
         return (
-            self.retained_result is not None
+            self.certification == "full"
+            and self.retained_result is not None
             and bool(self.retained_result.accepted)
             and self.status in ("verified", "verified_secondary")
         )
+
+    @property
+    def success(self) -> bool:
+        """Whether the actual selected point met the requested admission policy."""
+        retained = self.retained_result
+        if self.organization == "linear":
+            return (
+                retained is not None and retained.accepted
+                and (self.status == "verified" if self.certification == "full" else
+                     self.status == "converged" and self._linear_check is not None
+                     and self._linear_check.accepted)
+            )
+        if self.certification == "full":
+            return self.certified
+        if retained is None or self.status != "converged":
+            return False
+        check = retained.convergence
+        return check is not None and check.accepted and check.status == self.status
+
+    def _uncorrected_label(self) -> str:
+        if self.organization == "linear":
+            return "absorbed least-squares estimate"
+        return "certified uncorrected root" if self.certified else "converged uncorrected root"
 
     def _indefinite_root(self) -> bool:
         """Whether the certified root's curvature is not positive definite (ruling 78).
@@ -323,6 +394,14 @@ class AbsorbedResultBackend:
 
     def _withheld(self) -> ConvergenceError:
         cert = self.certificate
+        if isinstance(self._bias, JointBias) and self._bias.error is not None:
+            return ConvergenceError(
+                "convergence.inference_failed",
+                {"reason": self._bias.error},
+                status=self.status,
+                last_state=self._bias.to_dict(),
+                certificate=cert,
+            )
         last_state: object = cert
         if self.retained_result is not None:
             if self.retained_result.history.final is not None:
@@ -333,6 +412,33 @@ class AbsorbedResultBackend:
             last_state = self.unsolved_outcome
         elif self.start_failure is not None:
             last_state = replace(self.start_failure)
+        if self.certification == "convergence":
+            current = None if self.retained_result is None else self.retained_result.convergence
+            unusable = self._unusable_linear if current is None else current.unusable_coefficients
+            if unusable:
+                return ConvergenceError(
+                    "convergence.unusable_covariance",
+                    {"coefficients": messages.format_keys(unusable)},
+                    status=self.status, last_state=detached_record(last_state), certificate=None,
+                )
+            if self._linear_check is not None and self.status == "equation_check_failed":
+                identifier, reason = "convergence.equation_check_failed", self._linear_check.message
+            elif current is not None and current.inference_error:
+                identifier, reason = "convergence.inference_failed", current.inference_error
+            elif current is not None and self.status == "equation_check_failed":
+                identifier, reason = "convergence.equation_check_failed", current.check.message
+                if last_state is None:
+                    last_state = current.check
+            else:
+                identifier = "convergence.not_converged"
+                reason = (
+                    current.check.message if current is not None else
+                    self._solver_failure or self.status
+                )
+            return ConvergenceError(
+                identifier, {"reason": reason}, status=self.status,
+                last_state=detached_record(last_state), certificate=None,
+            )
         coefficients = (
             _unusable_covariance(cert, self._sample_view.column_names)
             if self.status == "native_stop"
@@ -354,7 +460,7 @@ class AbsorbedResultBackend:
         """Return the coef from the actual retained state, detached outward."""
         if self.retained_result is None or self.retained_result.selected_point is None:
             raise self._withheld()
-        if self._bias is not None and not self.certified:
+        if self._bias is not None and not self.success:
             raise self._withheld()
         beta = (
             self.retained_result.coef()
@@ -371,7 +477,7 @@ class AbsorbedResultBackend:
 
     def se(self) -> pd.Series[float]:
         """Return the se from the actual retained state, detached outward."""
-        if not self.certified or self.retained_result is None:
+        if not self.success or self.retained_result is None:
             raise self._withheld()
         if self.retained_result.empty:
             return pd.Series(
@@ -384,7 +490,7 @@ class AbsorbedResultBackend:
             raise self._withheld()
         return pd.Series(
             np.array(
-                record.standard_errors,
+                self._standard_errors(record),
                 dtype=np.float64,
                 copy=True,
             ),
@@ -402,15 +508,36 @@ class AbsorbedResultBackend:
             else self._inference_override
         )
 
+    def _standard_errors(
+        self, record: RetainedInference | RetainedHC | SaturatedCovariance,
+    ) -> FloatArray:
+        adjustment = self._reporting_adjustment(record)
+        if adjustment is not None:
+            return adjustment.standard_errors
+        return record.standard_errors
+
+    def _reporting_adjustment(
+        self, record: RetainedInference | RetainedHC | SaturatedCovariance,
+        spec: object = None,
+    ) -> GPPMLCovariance | None:
+        """Apply the selected shape treatment to its matching fit-time covariance."""
+        active = self._gppml_estimated_shape
+        if isinstance(spec, str) and spec in ("fixed_shape", "estimated_shape"):
+            active = spec == "estimated_shape"
+        return (
+            self._gppml_covariance if active and record is self.initial_inference else None
+        )
+
     def _reporting_context(self) -> ReportingContext:
         """Bind the reported point and cached active covariance without new work."""
-        if not self.certified or self.retained_result is None:
+        if not self.success or self.retained_result is None:
             raise self._withheld()
         record = self._reported_inference()
         if record is None:
             raise self._withheld()
+        covariance_point = self._uncorrected_label()
         coefficient_point = (
-            "certified uncorrected root"
+            covariance_point
             if self._bias is None
             else f"{self._bias.label} corrected reported coefficients"
         )
@@ -419,7 +546,8 @@ class AbsorbedResultBackend:
             np.asarray(self.coef().to_numpy(), dtype=np.float64),
             record,
             self.estimator.mean.omega,
-            ReportingPoint(self.status, coefficient_point),
+            ReportingPoint(self.status, coefficient_point, covariance_point),
+            gppml_covariance=self._reporting_adjustment(record),
         )
 
     def _matches_initial(
@@ -429,19 +557,35 @@ class AbsorbedResultBackend:
         bread_val: FEBread,
     ) -> bool:
         init_vcov, init_ssc, init_bread = self.fit_vcov_spec
-        return (
-            fe_vcov == init_vcov
-            and (isinstance(ssc_val, Omitted) or ssc_val == init_ssc)
-            and bread_val == init_bread
-        )
+        if fe_vcov != init_vcov or bread_val != init_bread:
+            return False
+        if isinstance(ssc_val, Omitted) or ssc_val == init_ssc:
+            return True
+        if self._gppml_covariance is None or not isinstance(
+            self.initial_inference, RetainedInference
+        ):
+            return False
+        fitted = self.initial_inference.applied.convention
+        requested = resolve_convention(ssc_val)
+        return (requested.values, requested.origin) == (fitted.values, fitted.origin)
 
     def vcov(self, spec: object = None) -> pd.DataFrame:
         """Return detached covariance from the retained uncorrected state."""
         record = self._inference(spec)
         if isinstance(record, pd.DataFrame):
             return record
-        frame = _vcov_frame_from_retained(record, self._sample_view.column_names)
+        chosen = self._reporting_adjustment(record, spec)
+        frame = _vcov_frame_from_retained(
+            record, self._sample_view.column_names,
+            covariance=None if chosen is None else chosen.covariance,
+        )
         frame.attrs.update(self._count_fields(record))
+        if self._gppml_covariance is not None:
+            frame.attrs["variance_covariance"] = (
+                "estimated_shape" if chosen is not None else "fixed_shape"
+            )
+        if chosen is not None:
+            frame.attrs["diagnostics"] = chosen.diagnostics
         return frame
 
     def with_vcov(self, spec: object) -> AbsorbedResultBackend:
@@ -454,28 +598,68 @@ class AbsorbedResultBackend:
             )
         result = copy.copy(self)
         result._inference_override = record
-        result._provenance = result._build_provenance()
+        if (
+            self._gppml_covariance is not None
+            and isinstance(spec, str) and spec in ("fixed_shape", "estimated_shape")
+        ):
+            result._gppml_estimated_shape = spec == "estimated_shape"
+        if self._gppml_covariance is not None and record is self.initial_inference:
+            if (
+                record is self._reported_inference()
+                and result._gppml_estimated_shape == self._gppml_estimated_shape
+            ):
+                return result
+            result._provenance = replace(
+                self._provenance,
+                covariance=result._covariance_record(record),
+                degenerate=bool(np.any(result._standard_errors(record) == 0)),
+            )
+        else:
+            result._provenance = result._build_provenance()
         return result
 
     def _inference(
         self, spec: object = None
     ) -> RetainedInference | RetainedHC | SaturatedCovariance | pd.DataFrame:
         """Return the vcov from the actual retained state, detached outward."""
-        if not self.certified or self.retained_result is None:
+        if not self.success or self.retained_result is None:
             raise self._withheld()
+        shape_view = (
+            self._gppml_covariance is not None and isinstance(spec, str)
+            and spec in ("fixed_shape", "estimated_shape")
+        )
+        if shape_view:
+            spec = None
+        if isinstance(spec, str) and spec == "cell_raw" and self._cell_raw is not None:
+            return self._cell_raw
         init_vcov, init_ssc, init_bread = self.fit_vcov_spec
-        if spec is None and self._inference_override is not None:
+        if spec is None and self._inference_override is not None and not shape_view:
             return self._inference_override
         if spec is None:
             fe_vcov, ssc_val, bread_val = init_vcov, init_ssc, init_bread
             is_initial = True
         else:
+            default_bread = (
+                spec.bread
+                if self._gppml_covariance is not None and isinstance(spec, Inference)
+                else init_bread
+            )
             fe_vcov, ssc_val, bread_val = _parse_vcov_spec_for_absorbed(
-                spec, OMITTED, init_bread
+                spec, OMITTED, default_bread
             )
             if self.organization != "linear":
                 exact_count_domain(ssc_val, 1.0)
             is_initial = self._matches_initial(fe_vcov, ssc_val, bread_val)
+
+        if (
+            self.organization == "iols"
+            and isinstance(fe_vcov, ClusterRequest)
+            and fe_vcov.adjustment == "wz"
+        ):
+            raise SpecificationError(
+                "specification.unimplemented",
+                {"feature": "FE-IOLS with fixed-effect bias corrections"},
+            )
 
         if self.retained_result.empty:
             if not is_initial and not self.retained_result.keep_influence:
@@ -545,7 +729,7 @@ class AbsorbedResultBackend:
     def tidy(self, level: float = 0.95) -> pd.DataFrame:
         """Return the tidy from the actual retained state, detached outward."""
         normal_quantile(level)
-        if not self.certified or self.retained_result is None:
+        if not self.success or self.retained_result is None:
             raise self._withheld()
         names = self._sample_view.column_names
         if self.retained_result.empty:
@@ -564,7 +748,7 @@ class AbsorbedResultBackend:
             if self._bias is None
             else self._bias.coefficients()
         )
-        errors = record.standard_errors
+        errors = self._standard_errors(record)
         ref = (
             record.reference
             if type(record) is SaturatedCovariance
@@ -575,8 +759,10 @@ class AbsorbedResultBackend:
             assert self._bias.point is not None
             table["uncorrected"] = self._bias.point.uncorrected.view()
             table["bias"] = self._bias.point.bias.view()
-            table.attrs["coefficient_point"] = "WZ corrected reported coefficients"
-            table.attrs["covariance_point"] = "certified uncorrected root"
+            table.attrs["coefficient_point"] = (
+                f"{self._bias.label} corrected reported coefficients"
+            )
+            table.attrs["covariance_point"] = self._uncorrected_label()
         return table
 
     def confint(self, level: float = 0.95) -> pd.DataFrame:
@@ -593,7 +779,7 @@ class AbsorbedResultBackend:
 
     def influence(self) -> pd.DataFrame:
         """Return the influence from the actual retained state, detached outward."""
-        if not self.certified or self.retained_result is None:
+        if not self.success or self.retained_result is None:
             raise self._withheld()
         if not self.retained_result.keep_influence:
             raise SpecificationError(
@@ -629,7 +815,7 @@ class AbsorbedResultBackend:
     def fixef(self) -> dict[str, pd.Series[float]]:
         """Return normalized absorbed fixed effects per block on the reported scale."""
         if (
-            not self.certified
+            not self.success
             or self.retained_result is None
             or self.retained_result.selected_point is None
         ):
@@ -639,10 +825,10 @@ class AbsorbedResultBackend:
         grouping = sample.grouping
         if grouping is None:
             raise self._withheld()
-        norm_effects = point.normalized_effects
+        norm_effects = self._iols_effects if point.kind == "iols" else point.normalized_effects
         if norm_effects is None:
             raw_effects = point.raw_effects
-            if raw_effects is None:
+            if raw_effects is None and point.kind != "iols":
                 raise self._withheld()
             rebuilt = Grouping(
                 tuple(
@@ -654,8 +840,26 @@ class AbsorbedResultBackend:
                 ),
                 grouping.positions,
             )
-            norm_effects = normalize(rebuilt, raw_effects).effects
-        norm_effects = _reporting_effects(self.retained_result, grouping, norm_effects)
+            if raw_effects is None:
+                assert point.inner is not None
+                recovered = recover_index(
+                    rebuilt, sample._data.weight_values,
+                    IndexPoint(point._theta, point._base, point._q),
+                    tolerance=point.inner.tolerance, max_sweeps=point.inner.max_sweeps,
+                    acceleration=point.inner.acceleration,
+                )
+                if recovered.normalization is None or not recovered.complete:
+                    raise ConvergenceError(
+                        "convergence.not_converged", {"reason": recovered.reason},
+                        status="solver_error", last_state=detached_record(recovered),
+                    )
+                norm_effects = recovered.normalization.effects
+            else:
+                norm_effects = normalize(rebuilt, raw_effects).effects
+        if point.kind != "iols" or self._iols_effects is None:
+            norm_effects = _reporting_effects(self.retained_result, grouping, norm_effects)
+            if point.kind == "iols":
+                self._iols_effects = norm_effects
         omega = self.estimator.mean.omega
         out: dict[str, pd.Series[float]] = {}
         for block, eff in zip(grouping.blocks, norm_effects, strict=True):
@@ -683,17 +887,19 @@ class AbsorbedResultBackend:
         data: pd.DataFrame | None = None,
         **options: Unpack[PredictionOptions],
     ) -> Prediction:
-        """Predict at the original joint estimating point."""
+        """Predict on the requested scale at the selected slopes."""
         kind = prediction_kind(options)
         prediction.prediction_data(data, kind)
         if (
-            not self.certified
+            not self.success
             or self.retained_result is None
             or self.retained_result.selected_point is None
         ):
             raise self._withheld()
         if kind == "fixed_effects":
             return self.fixef()
+        if kind == "raw_outcome" or self._bias is not None:
+            return self._predict_calibrated(data, kind)
         q = self.retained_result.selected_point.q
         omega = self.estimator.mean.omega
         sample, labels = self.order_sample, self._sample_view.labels
@@ -733,22 +939,97 @@ class AbsorbedResultBackend:
             series = prediction.fitted_series(
                 q, labels, omega, counterfactual=data is not None
             )
-        if self._bias is not None:
-            series.attrs["evaluation_point"] = "original uncorrected estimating root"
-            series.attrs["nuisance_correction"] = "not_supplied"
         return series
 
-    def _certified_label(self) -> str:
-        """The summary's ``certified`` field.
+    def _predict_calibrated(
+        self, data: pd.DataFrame | None, kind: PredictionKind
+    ) -> pd.Series[float]:
+        """Hold the reported slopes fixed and recover only changed nonlinear points."""
+        retained = self.retained_result
+        assert retained is not None
+        assert retained.selected_point is not None
+        sample, labels = self.order_sample, self._sample_view.labels
+        raw = kind == "raw_outcome"
+        working = not raw and sample.omega != 1.0
+        omega = sample.omega if working else 1.0
+        cache = self._raw_index if raw else self._working_index
+        index = cache.index
+        delta = None
+        changed_target = raw and sample.omega not in (0.0, 1.0)
+        needs_recovery = False
+        if index is None:
+            index = retained.selected_point.q
+            if self._bias is not None:
+                adjustment = self._bias.coefficients() - retained.coef()
+                if np.any(adjustment):
+                    delta = adjustment
+            needs_recovery = changed_target or delta is not None
+        rows = (
+            prediction.retained_rows(sample.positions, self._sample_view.positions)
+            if needs_recovery or data is not None or kind == "residual" else slice(None)
+        )
+        if needs_recovery or data is not None:
+            matrix = None
+            if data is not None:
+                grouping = retained.sample._final_grouping
+                assert grouping is not None
+                prediction.check_fitted_groups(
+                    data, labels,
+                    (
+                        (names, block.levels, block.codes)
+                        for names, block in zip(
+                            self.parts.fixed_effects, grouping.blocks, strict=True
+                        )
+                        if any(name in data for name in names)
+                    ),
+                )
+                matrix = prediction.replayed_matrix(self.design, data)
+            reads_slopes = matrix is not None or delta is not None
+            beta = self.coef() if reads_slopes else None
+            original = sample.data.design[rows] if reads_slopes else None
+            if needs_recovery:
+                def recover() -> RecoveredIndex:
+                    assert index is not None
+                    origin = (
+                        original_log_index(index, sample.omega)
+                        if changed_target else index
+                    )
+                    base = calibration_base(
+                        sample, rows, origin, beta=beta, original=original, delta=delta,
+                        working=working,
+                    )
+                    return calibrate_index(
+                        sample, joint_groups(retained.sample), rows, base,
+                        variance=self.estimator.variance,
+                        controls=self.absorbed_options,
+                        start="retained_index",
+                        working=working,
+                    )
 
-        Fixed-effect log-OLS by absorption holds no certificate (owner's ruling 52):
-        the field says so, in the word the certificate's records use for a gate that
-        does not apply, whether or not its solve completed.  Every other fit prints
-        whether it is certified.
-        """
-        if self.organization == "linear":
-            return "not applicable (least squares by absorption holds no certificate)"
-        return str(self.certified)
+                index = cache.get(recover)
+            if matrix is not None:
+                assert beta is not None
+                assert original is not None
+                index = prediction.counterfactual_index(
+                    matrix, self.design.columns,
+                    beta, original, sample.data.column_names, q=index, omega=omega,
+                )
+        if raw:
+            series = prediction.raw_outcome_series(
+                index, labels, counterfactual=data is not None,
+            )
+        elif kind == "residual":
+            series = prediction.residual_series(
+                index, sample.problem.response[rows], labels, omega,
+            )
+        else:
+            series = prediction.fitted_series(
+                index, labels, omega, counterfactual=data is not None,
+            )
+        recovered = cache.result
+        if recovered is not None:
+            series.attrs["calibration"] = asdict(recovered.audit)
+        return series
 
     def _absorbed_count(self, record: object) -> str | None:
         """Fixed-effect log-OLS: the count of the absorbed effects of ``record``.
@@ -787,107 +1068,6 @@ class AbsorbedResultBackend:
             found["K"] = int(counts.k_factor)
         return found
 
-    def _block_lines(
-        self, record: RetainedInference | RetainedHC | SaturatedCovariance | None
-    ) -> list[str]:
-        """Describe the fitted row graph for the active covariance request."""
-        retained = self.retained_result
-        if retained is None:
-            return []
-        grouping = retained.sample._final_grouping
-        if grouping is None or not grouping.blocks:
-            return []
-        named = {block.name: block for block in grouping.blocks}
-        ordered = [named["^".join(term)] for term in self.parts.fixed_effects]
-        if not ordered or not ordered[0].n_rows:
-            return []
-        clusters = (
-            record.request.clusters if isinstance(record, RetainedInference) else ()
-        )
-        # A saturated view retains cluster names only. An effects-only fit can
-        # retain its requested classifications even though it has no slope covariance.
-        request = None
-        if isinstance(record, SaturatedCovariance) and record.cluster is not None:
-            dimensions = record.cluster
-            request = ClusterRequest(
-                (dimensions,) if isinstance(dimensions, str) else dimensions
-            )
-        elif record is None and isinstance(self.fit_vcov_spec[0], ClusterRequest):
-            request = self.fit_vcov_spec[0]
-        if request is not None:
-            try:
-                clusters = _bind_absorbed_cluster_codes(retained, request)
-            except SpecificationError as exc:
-                if exc.identifier not in {
-                    "specification.cluster_missing_values",
-                    "specification.cluster_not_retained",
-                }:
-                    raise
-                return [
-                    "Fixed-effect block counts (cluster codes unavailable)",
-                    *(
-                        f"  {b.name}: levels={b.n_levels}, redundant=unavailable, "
-                        "nested in=unavailable"
-                        for b in ordered
-                    ),
-                ]
-        return _joint_block_lines([(b.name, b.codes) for b in ordered], clusters)
-
-    def summary(self, level: float = 0.95) -> str:
-        """Render actual sample, formulation, coverage and retained inference."""
-        normal_quantile(level)
-        effects_line, observations_line, coverage_line = _fe_summary_lines(
-            self.estimator,
-            cast(Mapping[str, int], self.provenance.sample["counts"]),
-            self.sample.nobs,
-            self.provenance.coverage,
-        )
-        lines = [
-            "powermean",
-            "=" * WIDTH,
-            naming.estimator_name(self.estimator),
-            effects_line,
-            observations_line,
-            f"Status: {self.status}; certified: {self._certified_label()}",
-            coverage_line,
-        ]
-        if self.certified:
-            table = self.tidy(level)
-            if self._bias is not None:
-                lines.append(
-                    "WZ-corrected reported coefficients; certificate and first-order "
-                    "inference at the uncorrected root."
-                )
-                lines.append(
-                    "Fixed effects and predictions remain original, uncorrected "
-                    "estimating-root outputs."
-                )
-                lines.append(table[["uncorrected", "bias", "estimate"]].to_string())
-            lines.extend(_table(table, level))
-            if self._indefinite_root():
-                lines.append(note(self.status))
-            record = self._reported_inference()
-            lines.extend(self._block_lines(record))
-            if type(record) is SaturatedCovariance:
-                lines.append(f"Note: {record.note}")
-            counted = self._absorbed_count(record)
-            if counted is not None:
-                lines.append(ABSORBED_COUNT_NOTES[counted])
-        else:
-            lines.append("Inference withheld: the retained solution is not certified.")
-            if self._bias is not None:
-                lines.append("WZ correction withheld: no certified uncorrected root.")
-        if self._announce_defaults:
-            lines.append(
-                default_announcement(
-                    # The cancelled block of a cancelled fit that ended before its
-                    # solve (a refusal carried by this backend); None on a joint fit.
-                    getattr(self.estimator.fixed_effects, "cancelled", None),
-                    None if self._bias is None else self._bias.label,
-                )
-            )
-        return "\n".join(lines)
-
     def _root_trace(self) -> dict[str, object]:
         """The selected-root record's trace fields; none on another route.
 
@@ -923,8 +1103,26 @@ class AbsorbedResultBackend:
             "root_route": root.route,
         }
 
+    def _covariance_record(
+        self, record: RetainedInference | RetainedHC | SaturatedCovariance,
+    ) -> Mapping[str, object]:
+        """Record the active report while preserving its original convention."""
+        attrs = {str(k): v for k, v in _vcov_attrs_from_retained(record).items()}
+        attrs.update(self._count_fields(record))
+        counted = self._absorbed_count(record)
+        if counted is not None:
+            attrs["absorbed_count"] = counted
+        if self._gppml_covariance is not None:
+            adjustment = self._reporting_adjustment(record)
+            attrs["variance_covariance"] = (
+                "estimated_shape" if adjustment is not None else "fixed_shape"
+            )
+            if adjustment is not None:
+                attrs["diagnostics"] = adjustment.diagnostics
+        return _frozen(attrs)
+
     def _build_provenance(self) -> Provenance:
-        cov_label = naming.coverage(self.estimator)
+        cov_label = naming.coverage(self.estimator, certification=self.certification)
         # Ordinary scalar provenance is not a request for the canonical certificate
         # or historical presentation graphs.  Rich access remains detached outward.
         compact = (
@@ -945,6 +1143,7 @@ class AbsorbedResultBackend:
             else self.retained_result.outcome
         )
         opts_dict: dict[str, object] = {
+            "certification": self.certification,
             "sample_request": (None if outcome is None else asdict(outcome.request)),
             "solver_options": self.solver_options.to_dict(),
             "absorbed": self.organization,
@@ -953,6 +1152,9 @@ class AbsorbedResultBackend:
         }
         if self._bias is not None:
             opts_dict["bias_correction"] = self._bias.to_dict()
+        if self.organization == "iols":
+            configured = self._iols_options or IolsOptions(iols_backend="numpy")
+            opts_dict["iols_options"] = {**configured.to_dict(), "iols_backend": "numpy"}
         if self._sample_analysis is not None:  # R61, R68: what ran before the solve
             opts_dict["sample_analysis"] = self._sample_analysis
         if self.operation is not None and self.root_options is not None:
@@ -960,13 +1162,8 @@ class AbsorbedResultBackend:
             opts_dict["root_options"] = self.root_options.to_dict()
         cov_dict: Mapping[str, object] | None = None
         record = self._reported_inference()
-        if self.certified and record is not None:
-            attrs = {str(k): v for k, v in _vcov_attrs_from_retained(record).items()}
-            attrs.update(self._count_fields(record))
-            counted = self._absorbed_count(record)
-            if counted is not None:
-                attrs["absorbed_count"] = counted
-            cov_dict = _frozen(attrs)
+        if self.success and record is not None:
+            cov_dict = self._covariance_record(record)
         sample_rec = _frozen(
             {
                 "fingerprint": self._sample_view.fingerprint,
@@ -995,6 +1192,7 @@ class AbsorbedResultBackend:
                 "variables": tuple(self.design.variables),
                 "formulaic": self.design.formulaic_version,
                 "names": self._sample_view.column_names,
+                "outcome": self.parts.outcome,
                 "fixed_effects": tuple(
                     "^".join(term) for term in self.parts.fixed_effects
                 ),
@@ -1015,37 +1213,75 @@ class AbsorbedResultBackend:
             if type(self.retained_result) is RetainedAbsorbedResult
             else None
         )
-        trace_rec = (
-            _frozen(
-                {
-                    "organization": self.organization,
-                    "n_attempts": (
-                        len(self.retained_result.history.attempts)
-                        if history is None
-                        else len(history.attempts)
-                    ),
-                    "reason": (
-                        self.retained_result.history.reason
-                        if history is None
-                        else history.reason
-                    ),
-                    **self._root_trace(),
-                }
-            )
-            if self.retained_result is not None
-            else None
-        )
+        root_trace = self._root_trace()
+        trace_rec = None
+        if self.retained_result is not None:
+            if history is None:
+                exposed = self.retained_result.history
+                message = exposed.message
+                reason = exposed.reason
+                attempts = len(exposed.attempts)
+                iterations = sum(step.iterations for step in exposed.attempts)
+            else:
+                message, reason = history.message, history.reason
+                attempts = len(history.attempts)
+                iterations = sum(
+                    step.iteration.iterations for step in history.attempts
+                    if step.iteration is not None
+                )
+            trace_rec = _frozen({
+                "organization": self.organization,
+                "n_attempts": attempts,
+                "reason": reason,
+                "iterations": iterations,
+                **root_trace,
+            })
         solver = (
             "linear absorbed least squares"
             if self.organization == "linear"
             else f"newton ({self.organization})"
         )
+        if self.organization == "iols":
+            solver = "IOLS (absorbed fixed effects)"
+            if self.retained_result is not None:
+                work = self.retained_result.history.work
+                assert isinstance(work, RetainedIolsWork)
+                trace_rec = _frozen({
+                    "organization": self.organization,
+                    "reason": self.retained_result.history.reason,
+                    **asdict(work),
+                })
         if self.operation is not None:
+            route = None if trace_rec is None else trace_rec.get("root_route")
+            executed = f"; {route}" if route else ""
             solver = (
                 f"root newton ({self.operation}; requested organization "
-                f"{self.organization!r})"
+                f"{self.organization!r}{executed})"
             )
+        convergence = (
+            self.retained_result.convergence
+            if self.certification == "convergence" and self.retained_result is not None
+            else None
+        )
+        evidence = None
+        if convergence is not None:
+            check = convergence.check
+            evidence = _frozen({
+                **asdict(check),
+                "accepted": check.accepted,
+                "message": check.message,
+                "work": tuple(asdict(step) for step in convergence.work),
+                **({"inference_failure": convergence.inference_error} if convergence.inference_error else {}),
+                **({"unusable_coefficients": convergence.unusable_coefficients} if convergence.unusable_coefficients else {}),
+            })
+        if self._linear_check is not None:
+            evidence = _frozen({
+                **asdict(self._linear_check), "accepted": self._linear_check.accepted,
+                "message": self._linear_check.message,
+                **({"unusable_coefficients": self._unusable_linear} if self._unusable_linear else {}),
+            })
         return Provenance(
+            convergence=evidence,
             versions=versions(),
             implementation=IMPLEMENTATION,
             solver=solver,
@@ -1060,16 +1296,19 @@ class AbsorbedResultBackend:
                 cert.level
                 if cert is not None
                 else None
-                if self.retained_result is None
+                if self.retained_result is None or self.certification == "convergence"
                 else self.retained_result.level
             ),
             certified=self.certified,
             degenerate=(
+                bool(np.any(self._standard_errors(record) == 0))
+                if record is not None and self._reporting_adjustment(record) is not None
+                else
                 (
                     bool(cert.degenerate)
                     if cert is not None
                     else bool(
-                        self.certified
+                        self.success
                         and record is not None
                         and np.any(record.standard_errors == 0)
                     )
@@ -1086,15 +1325,11 @@ class AbsorbedResultBackend:
             requested_start=req_start,
             existence=None if self._existence is None else _frozen(self._existence),
             failure=None
-            if self.certified
+            if self.success
             else _frozen(
                 {
                     "status": self.status,
-                    "message": None
-                    if self.retained_result is None
-                    else self.retained_result.history.message
-                    if history is None
-                    else history.message,
+                    "message": None if self.retained_result is None else message,
                 }
             ),
         )

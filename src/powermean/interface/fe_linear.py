@@ -21,6 +21,8 @@ that post-fit requests, summaries and provenance read it unchanged.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 
 from powermean.data.inference_conventions import ConventionValues
@@ -69,6 +71,8 @@ from powermean.solve.absorbed_certificate_scale import (
 )
 from powermean.solve.assessment import certificate_controls
 from powermean.solve.linear_absorbed_state import AbsorbedLinearCandidate
+from powermean.solve.convergence import Certification, ConvergenceCheck, EquationCheck
+from powermean.solve.linear_newton_check import LinearNewtonCheck, check as check_linear_newton
 from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.options import SolverOptions
 from powermean.solve.reported import ReportedScale, saturated
@@ -343,6 +347,7 @@ def _initial(
     prepared: tuple[BlockPreflight, Coordinates | None] | None,
     *,
     keep_influence: bool,
+    newton: LinearNewtonCheck | None = None,
 ) -> RetainedInference | RetainedHC | None:
     """Form the fit's covariance on the retained envelope; its initial record.
 
@@ -357,7 +362,9 @@ def _initial(
     assert equations is not None
     assert point is not None
     rows, slope_map = within_influence(
-        joint.residual[:, 1:], absorbed.weights, equations.weighted
+        joint.residual[:, 1:], absorbed.weights, equations.weighted,
+        gram=None if newton is None else newton.gram,
+        factor=None if newton is None else newton.factor,
     )
     envelope = retained.envelope
     object.__setattr__(envelope, "_observed_influence", rows)
@@ -380,6 +387,19 @@ def _initial(
     return initial_hc_from_envelope(envelope) if initial is None else initial
 
 
+def linear_equation_check(
+    slopes: FloatArray, largest_level_mean: float, gap: float, tolerance: float,
+) -> ConvergenceCheck:
+    """Raw linear normal equations and reconstruction at the returned index."""
+    return ConvergenceCheck("complete", True, (
+        EquationCheck("least-squares slope equations", float(np.max(np.abs(slopes), initial=0.)),
+                      "original-column weighted residual sums", None),
+        EquationCheck("least-squares effect equations", largest_level_mean,
+                      "original-level weighted residual means", tolerance),
+        EquationCheck("normalized effect reconstruction", gap, "log index", tolerance),
+    ))
+
+
 def linear_absorbed_fit(
     sample: FESample,
     outcome: SampleOutcome,
@@ -392,7 +412,8 @@ def linear_absorbed_fit(
     estimator: Estimator,
     request: CovarianceRequest,
     keep_influence: bool,
-) -> tuple[RetainedAbsorbedResult, RetainedInference | RetainedHC | None, str, bool]:
+    certification: Certification = "full",
+) -> tuple[RetainedAbsorbedResult, RetainedInference | RetainedHC | None, str, bool, ConvergenceCheck | None]:
     """Solve, retain and report a fixed-effect log-OLS fit (module docstring).
 
     ``prepared`` is :func:`linear_request` of the same sample and request, made
@@ -430,6 +451,29 @@ def linear_absorbed_fit(
         and candidate.point is not None
         and bool(sample.active.size)
     )
+    check = None
+    diagnostic = None
+    if certification == "convergence" and candidate.status == "complete":
+        assert candidate.equations is not None and candidate.normalized is not None
+        check = linear_equation_check(
+            candidate.equations.slope_sums, candidate.equations.largest_level_mean,
+            candidate.normalized.gap, inner.absorb_tol_final,
+        )
+        if check.accepted:
+            assert candidate.joint is not None and candidate.prepared is not None
+            grouping = sample.grouping
+            assert grouping is not None
+            matrix = np.empty((sample.count, 0)) if sample.design is None else sample.design.matrix
+            diagnostic = check_linear_newton(
+                matrix, candidate.joint.residual[:, 1:],
+                tuple(value[:, 1:] for value in candidate.joint.state.coefficients),
+                grouping, candidate.prepared.weights, candidate.equations.weighted,
+                options.tol, max_sweeps=inner.absorb_max_sweeps,
+                frequency=sample.data.weights is not None and sample.data.weights.frequency,
+                level_totals=candidate.equations.level_totals,
+            )
+            check = replace(check, equations=(*check.equations, diagnostic.equation))
+        complete = complete and check.accepted
     is_saturated = complete and linear_saturated(sample)
     if is_saturated:
         object.__setattr__(retained.envelope, "_linear_saturated", True)
@@ -437,9 +481,12 @@ def linear_absorbed_fit(
         initial = _initial(
             retained, sample, request, candidate, prepared,
             keep_influence=keep_influence,
+            newton=diagnostic,
         )  # fmt: skip
     status = "verified" if retained.accepted else audit.history.reason
-    return retained, initial, status, is_saturated
+    if check is not None:
+        status = check.status
+    return retained, initial, status, is_saturated, check
 
 
 __all__ = ["linear_absorbed_fit", "linear_request", "linear_saturated"]

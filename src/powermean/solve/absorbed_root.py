@@ -108,6 +108,7 @@ from powermean.model.variance import (
 from powermean.solve.absorbed_certificate import (
     FE_GATES,
     FEPointCertificate,
+    _certify_runaway_point,
     certify_point,
 )
 from powermean.solve.absorbed_certificate import assessment as fe_assessment
@@ -178,6 +179,8 @@ from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.newton_absorbed import IndexCandidate
 from powermean.solve.newton_profiled import ProfiledCandidate
 from powermean.solve.newton_trace import NativeReason, Timing
+from powermean.solve.absorbed_convergence_records import FEConvergencePoint
+from powermean.solve.convergence import Certification, ConvergenceCheck, EquationCheck
 from powermean.solve.options import SolverOptions
 from powermean.solve.profiled_trigger import WholePoint
 from powermean.solve.quantities import euclidean_norm
@@ -271,12 +274,14 @@ class _Fit:
     work: WorkLog
     clock: tuple[float, float]
     native: NativeProjection | None
+    certification: Certification = "full"
     directions: list[RootDirectionRecord] = field(default_factory=list)
     merit_calls: Calls = field(default_factory=Calls)
     absorbed_root: bool = False
     absorbed_steps: list[AbsorbedStep] = field(default_factory=list)
     fallback: list[str] = field(default_factory=list)
     path_end: list[str] = field(default_factory=list)
+    short_refused_scale: bool = False
 
     def timing(self) -> Timing:
         """The time since the solve began."""
@@ -491,7 +496,7 @@ def _absorbed_direction(
         steps = fit.absorbed_steps
         if steps:
             # Only the latest step's slope coefficients start the next demeaning.
-            steps[-1] = replace(steps[-1], slopes=None)
+            steps[-1] = replace(steps[-1], slopes=None, slope_scale=None)
         steps.append(record)
         return immutable_array(delta)
 
@@ -715,6 +720,14 @@ class _Unformed:
 
 
 @dataclass(frozen=True, eq=False)
+class _FailedReplay:
+    """A native-stopped target whose returned point could not be admitted."""
+
+    gamma: FloatArray
+    check: ConvergenceCheck
+
+
+@dataclass(frozen=True, eq=False)
 class _Light:
     """A stage before the target of the path, with the light check only (R43).
 
@@ -731,7 +744,7 @@ class _Light:
         return self.native == "native_stop"
 
 
-Certified = FEPointCertificate | _Unformed | _Light
+Certified = FEPointCertificate | FEConvergencePoint | _FailedReplay | _Unformed | _Light
 
 
 def _light(
@@ -750,6 +763,8 @@ def stage_status(certified: Certified, native: NativeReason) -> Status:
     or conditioning gate), then the native reason (:data:`~powermean.solve.status.
     NATIVE_STATUS`); an unformed point is ``nonfinite``.
     """
+    if isinstance(certified, (FEConvergencePoint, _FailedReplay)):
+        return certified.check.status
     if isinstance(certified, _Light):
         return NATIVE_STATUS[certified.native]
     if not isinstance(certified, FEPointCertificate):
@@ -772,8 +787,84 @@ class _StageCertifier:
     fit: _Fit
     merit: MeritFactor
 
+    def replay(
+        self, variance: CancelledFamily, point: FloatArray, native: NativeReason
+    ) -> tuple[Certified, Status]:
+        """The actual stage reason and fresh equations, without a certificate."""
+        from powermean.solve.absorbed_convergence import replay_joint_point
+
+        stage, fit = _stage_variance(variance), self.fit
+        formed = False
+        try:
+            root = point_at(fit.sample, fit.basis, point, normalized=True)
+            formed = True
+            replayed = fit.work.run(
+                "root_equation_replay",
+                lambda: replay_joint_point(
+                    WholePoint(fit.sample, stage, root),
+                    fit.options,
+                    fit.absorbed,
+                    native_reason=native,
+                    native_converged=native == "native_stop",
+                    basis=fit.basis,
+                    native_projection=fit.native,
+                    layout=fit.layout,
+                ),
+            )
+        except (FloatingPointError, ValueError) as error:
+            gamma = immutable_array(np.asarray(point))
+            if native != "native_stop":
+                return _Unformed(gamma, str(error)), "nonfinite"
+            if not formed:
+                name = "normalized joint root return point"
+                units = "transformed linear-predictor units"
+                requirement = "the normalized return point must be finite"
+            else:
+                name = "joint root return-point admission and equation replay"
+                units = "original transformed equation and linear-predictor units"
+                requirement = "the return point and its fresh equations must be finite"
+            cause = str(error)
+            if error.__cause__ is not None:
+                cause = f"{cause}: {error.__cause__}"
+            failed = EquationCheck(
+                name, math.nan, units, None, f"{requirement}: {cause}"
+            )
+            check = ConvergenceCheck(native, True, (failed,))
+            return _FailedReplay(gamma, check), "equation_check_failed"
+        return replayed, replayed.check.status
+
+    def stall(self, variance: CancelledFamily, point: FloatArray) -> Certified | None:
+        """Assess the stalled target once and carry the successful action to inference."""
+        from powermean.inference.absorbed_convergence import apply_newton_check
+        from powermean.solve.absorbed_convergence import at_newton_stall
+
+        if variance != self.fit.variance:
+            return None
+        try:
+            replayed, _ = self.replay(variance, point, "native_stop")
+            if not isinstance(replayed, FEConvergencePoint) or replayed.effects is None:
+                return None
+            checked = apply_newton_check(
+                at_newton_stall(replayed), self.fit.options.tol, scale=self.fit.scale
+            )
+        except (ArithmeticError, ValueError, MemoryError, np.linalg.LinAlgError):
+            # This optional stop must not suppress the original continuation.
+            return None
+        return checked if checked.newton is not None and checked.check.accepted else None
+
     def certify(self, variance: CancelledFamily, point: FloatArray) -> Certified:
         """Certify ``point`` on the equation of ``variance`` with the fixed merit."""
+        return self._certify(variance, point, runaway=False)
+
+    def certify_runaway(
+        self, variance: CancelledFamily, point: FloatArray
+    ) -> Certified:
+        """A refused runaway on the target cannot be retried or revisited."""
+        return self._certify(variance, point, runaway=variance == self.fit.variance)
+
+    def _certify(
+        self, variance: CancelledFamily, point: FloatArray, *, runaway: bool
+    ) -> Certified:
         stage = _stage_variance(variance)
         fit = self.fit
         try:
@@ -781,9 +872,10 @@ class _StageCertifier:
         except FloatingPointError as error:
             return _Unformed(immutable_array(np.asarray(point)), str(error))
         whole = WholePoint(fit.sample, stage, root)
+        certify = _certify_runaway_point if runaway else certify_point
         return fit.work.run(
             "root_certificate",
-            lambda: certify_point(
+            lambda: certify(
                 whole,
                 fit.controls,
                 absorbed=fit.absorbed,
@@ -794,6 +886,8 @@ class _StageCertifier:
 
     def accepted(self, certified: Certified) -> bool:
         """Whether the certificate passes at either level (a light stage: R43)."""
+        if isinstance(certified, FEConvergencePoint):
+            return certified.check.accepted
         if isinstance(certified, _Light):
             return certified.accepted
         return isinstance(certified, FEPointCertificate) and certified.accepted
@@ -810,7 +904,7 @@ class _StageCertifier:
 
     def point(self, certified: Certified) -> FloatArray:
         """The point that the certificate assessed."""
-        if isinstance(certified, FEPointCertificate):
+        if isinstance(certified, (FEPointCertificate, FEConvergencePoint)):
             record = certified.point.record
             assert isinstance(record, RootPoint)
             return record.gamma
@@ -819,6 +913,31 @@ class _StageCertifier:
 
 def summary_of(certified: Certified) -> RootStageSummary:
     """The gates and quantities of a stage certificate, without its evaluation."""
+    if isinstance(certified, (FEConvergencePoint, _FailedReplay)):
+        nan = math.nan
+        effects = (
+            certified.effects if isinstance(certified, FEConvergencePoint) else None
+        )
+        return RootStageSummary(
+            None,
+            (),
+            (),
+            (),
+            nan,
+            nan,
+            nan,
+            None,
+            None,
+            "none",
+            nan if effects is None else effects.maximum,
+            MappingProxyType(
+                {"convergence": certified.check.message}
+                if not certified.check.accepted
+                else {}
+            ),
+            convergence=certified.check,
+            not_performed=FE_GATES,
+        )
     if isinstance(certified, _Light):
         nan = math.nan
         text = (
@@ -916,9 +1035,14 @@ def convex_start(
 
 
 def _initializer(
-    fit: _Fit, start: FloatArray | None, convex: ConvexRunner | None
+    fit: _Fit,
+    start: FloatArray | None,
+    convex: ConvexRunner | None,
+    pilot: ConvexFit | None = None,
 ) -> AbsorbedRootInitializer:
-    """The caller's start, or the same-sample nearest convex fit (step 1)."""
+    """The caller's start, a same-sample convex fit or the variance pilot."""
+    if pilot is not None and (start is not None or convex is not None):
+        raise ValueError("a variance pilot supplies the complete root start")
     if start is not None:
         alpha = np.zeros(fit.basis.n_kept)
         point: RootPoint | None = None
@@ -929,10 +1053,17 @@ def _initializer(
         return AbsorbedRootInitializer(
             "user_start", None, False, None, None, None, None, point, None
         )
-    if convex is None:
-        raise ValueError("an automatic start needs the same-sample convex fit")
-    kind, variance = nearest_convex(fit.variance)
-    candidate, history = convex(variance)
+    if pilot is None:
+        if convex is None:
+            raise ValueError("an automatic start needs the same-sample convex fit")
+        kind, variance = nearest_convex(fit.variance)
+        candidate, history = convex(variance)
+    else:
+        kind = "variance_pilot"
+        candidate, history = pilot
+        variance = candidate.variance
+        if type(variance) is not PowerVariance or outside_convex(variance):
+            raise ValueError("the variance pilot needs a convex power")
     if candidate.sample is not fit.sample or history.sample is not fit.sample:
         raise ValueError("the convex initializer must solve the same sample")
     converged, status = convex_convergence(history)
@@ -1110,8 +1241,24 @@ def _root(
         ),
     )
     iterations = RootBudget(max(0, options.max_iter - initializer.iterations))
-    run = RootRun(kernel, iterations, certifier, initializer.converged)
+    run = RootRun(
+        kernel,
+        iterations,
+        certifier,
+        initializer.converged,
+        runaway_certificate=(
+            certifier.certify_runaway if absorbed and fit.short_refused_scale else None
+        ),
+        native_admission=fit.certification == "convergence",
+        replay=certifier.replay if fit.certification == "convergence" else None,
+        stall=certifier.stall if fit.certification == "convergence" else None,
+    )
     _, origin = nearest_convex(fit.variance)
+    if initializer.kind == "variance_pilot" and initializer.variance != origin:
+        direct = run_root_stage(run, fit.variance, start.gamma)
+        if absorbed:
+            fit.path_end.append("direct")
+        return (direct,), 0, False
     if absorbed:
         # D1 (R41, R67): the path in the power is the outer algorithm; the direct
         # stage at the target runs only where the path ends before it.
@@ -1199,7 +1346,12 @@ def _without_root(
         native=None,
         work=_work(fit),
         timing=fit.timing(),
+        certification=fit.certification,
     )
+
+
+# Only the originating fit coordinator can select this reporting policy.
+_OWNED_TERMINAL_COVARIANCE = object()
 
 
 def solve_absorbed_root(
@@ -1212,6 +1364,9 @@ def solve_absorbed_root(
     scale: FEScaleProvider,
     convex: ConvexRunner | None,
     start: FloatArray | None = None,
+    _terminal_covariance: object = None,
+    certification: Certification = "full",
+    _variance_pilot: ConvexFit | None = None,
 ) -> AbsorbedRootCandidate:
     """Solve the absorbed joint equation outside ``[1, 2]`` (module docstring).
 
@@ -1265,9 +1420,15 @@ def solve_absorbed_root(
         clock,
         native=NativeProjection(basis.grouping, sample.active_names),
         absorbed_root=True,
+        short_refused_scale=(
+            _terminal_covariance is _OWNED_TERMINAL_COVARIANCE
+            and start is None
+            and absorbed.absorbed == "profiled"
+        ),
+        certification=certification,
     )
     caller = None if start is None else immutable_array(np.asarray(start))
-    initializer = _initializer(fit, caller, convex)
+    initializer = _initializer(fit, caller, convex, _variance_pilot)
     merit, reason, text = merit_at_start(
         sample, root_options, initializer, work=fit.work, layout=fit.layout
     )
@@ -1305,20 +1466,38 @@ def solve_absorbed_root(
     certified = final.certified
     point: RootPoint | None = None
     certificate: FEPointCertificate | None = None
+    convergence: FEConvergencePoint | None = None
     message = (
         f"{OPERATION} from the {initializer.kind} start: stage {index} of "
         f"{len(stages)} on tau = {variance.tau!r}, native {native}"
     )
-    if final.attempts[final.retained].message.startswith("runaway stop"):
-        message = f"{message}; {final.attempts[final.retained].message}"
-    if isinstance(certified, FEPointCertificate):
+    attempt = final.attempts[final.retained]
+    if attempt.newton_stall or attempt.message.startswith("runaway stop"):
+        message = f"{message}; {attempt.message}"
+    if isinstance(certified, (FEPointCertificate, FEConvergencePoint)):
         record = certified.point.record
         assert isinstance(record, RootPoint)
-        point, certificate = record, certified
+        point = record
+        if isinstance(certified, FEPointCertificate):
+            certificate = certified
+        else:
+            convergence = certified
+    elif isinstance(certified, _FailedReplay):
+        message = f"{message}; {certified.check.message}"
     else:
         # The target stage is never a light one (R43 keeps the full certificate).
         assert isinstance(certified, _Unformed)
         message = f"{message}; the point is not representable: {certified.reason}"
+    seed = None
+    if convergence is not None and convergence.check.accepted and fit.absorbed_steps:
+        from powermean.inference.absorbed_convergence import expected_bread_requested
+
+        last = fit.absorbed_steps[-1]
+        if (
+            last.tau == variance.tau and last.slopes is not None
+            and last.slope_scale is not None and expected_bread_requested(scale)
+        ):
+            seed = last.slopes, last.slope_scale
     return AbsorbedRootCandidate(
         sample=sample,
         variance=variance,
@@ -1341,4 +1520,7 @@ def solve_absorbed_root(
         timing=fit.timing(),
         route=route,
         path_end="".join(fit.path_end),
+        certification=certification,
+        convergence=convergence,
+        _expected_slope_seed=seed,
     )

@@ -169,8 +169,10 @@ from powermean.model.rows import _immutable
 from powermean.model.variance import FloatArray, NB2Variance, PowerVariance
 from powermean.solve.cancelled_records import ROOT_DOMAINS, RootOptions
 from powermean.solve.certificate import outside_convex
+from powermean.solve.convergence import CERTIFICATIONS, Certification
 from powermean.solve.iols.candidate import refuse_iols
 from powermean.solve.iols.options import (
+    IOLS_OPTION_NAMES,
     IolsOptions,
     options_to_kernel_control,
     resolve_iols_options,
@@ -219,17 +221,21 @@ class LaterOptions(TypedDict, total=False):
     difference : bool, str or mapping, optional
         Two-way difference moments; milestone M3.  The inactive ``False`` is accepted.
     bias_correction : bool or str, optional
-        ``False`` leaves the fit unchanged. In the private cancelled-FE preview,
-        ``True`` or ``"short_group"`` corrects at the cancelled-group sampling;
+        ``False`` leaves the fit unchanged. Joint BBP uses ``bias_group``
+        independently of the covariance request. With cancellation,
+        ``True`` or ``"short_group"`` corrects at the cancelled-group sampling and
         ``"cell"`` at the cancelled groups, or at a declared one-way classification
-        made of complete cancelled groups. The certified root and first-order
-        covariance stay uncorrected; reported coefficients use the BBP shift. A
-        ``vcov`` request that declares no such sampling (robust, named HC, several
-        dimensions, a classification that crosses the groups, or one coarser than
-        them beside ``True``) is answered as after the fit: the correction at the
-        cancelled groups, the requested covariance at the uncorrected root (owner's
-        ruling 82). Joint-cell fits and WZ integration remain unavailable, not zero
-        corrections.
+        made of complete cancelled groups. Other covariance requests use the
+        cancelled groups for the correction. Reported coefficients use the BBP
+        shift and first-order covariance uses the admitted uncorrected root.
+        ``"wz"`` selects the Weidner and Zylkin PPML correction.
+    bias_group : str or None, optional
+        The retained column of sampling groups for a joint BBP correction.
+        Each class is a dependence clique for ``"cell"`` or an independent short
+        history for ``"short_group"`` (also selected by ``True``). An ungrouped
+        cell correction assumes conditional independence of individual rows.
+        The covariance request is separate. For a prepared fit, retain the
+        column using ``bias_group`` or ``retain`` during preparation.
     moment : str, optional
         The instrument moment type; ``"multiplicative"``, the moment of the first
         milestone, is accepted; ``"additive"`` arrives at milestone M4.
@@ -263,6 +269,7 @@ class LaterOptions(TypedDict, total=False):
     cancel: str | bool | None
     difference: bool | str | Mapping[str, object]
     bias_correction: bool | str
+    bias_group: str | None
     moment: str
     gmm: str
     advise: str | Mapping[str, object]
@@ -322,6 +329,58 @@ class PrepareOptions(LaterOptions, total=False):
     retain: str | Sequence[str] | None
 
 
+@dataclass(frozen=True)
+class GPPML:
+    """Estimate the working variance from a single pilot mean fit.
+
+    ``pilot_tau`` selects a power in ``[1, 2]`` and defaults to 1 (PPML at
+    order one). Use ``family="power"`` for a power variance or
+    ``family="nb2"`` for an NB2 working variance. Pass this request as
+    ``variance`` to a Newton fit at a nonzero mean order.
+
+    For ``family="nb2"``, a selected variance proportional to the squared
+    mean uses the Gamma working variance. The G-PPML record reports its
+    positive ``quadratic_scale``, zero linear ``scale``, and ``kappa=None``.
+
+    The default standard errors measure sampling uncertainty in the estimated
+    slopes while holding the fitted working variance function fixed. Set
+    ``adjust_variance=True`` to propagate variance-estimation uncertainty,
+    including same-sample cross terms, for eligible joint power and
+    interior-NB2 fits. Power covariance uses a smooth approximation for the
+    pilot derivative through the cast variance moments. The variance fit keeps
+    its cast inputs and Stata stopping rule.
+    The fixed-shape covariance suffices when the shape contribution vanishes
+    at first order. The adjustment assumes common-zero held-pilot moments,
+    strong identification, and centered scores on independent sampling units.
+    It uses observed bread and the supplied one-way cluster covariance, with
+    whole short histories within each declared cluster. An eligible opted-in
+    joint fit without a cluster declaration reports its fixed-shape
+    covariance and discloses the omitted variance-estimation uncertainty in
+    the summary and covariance metadata.
+
+    An adjusted result retains the matching fit-time covariance for
+    ``result.with_vcov("fixed_shape")``. Its stored adjustment can be selected
+    again with ``result.with_vcov("estimated_shape")``. See
+    ``result.provenance.gppml`` for the inference used and any scope limitation.
+    """
+
+    family: Literal["power", "nb2"] = "power"
+    pilot_tau: float = 1.0
+    adjust_variance: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate the family, the convex pilot power and the covariance switch."""
+        if type(self.family) is not str or self.family not in ("power", "nb2"):
+            raise _invalid("family", self.family, "'power' or 'nb2'")
+        valid = "a finite power in [1, 2]"
+        power = _finite_real(self.pilot_tau, "pilot_tau", valid)
+        if not 1.0 <= power <= 2.0:
+            raise _invalid("pilot_tau", self.pilot_tau, valid)
+        if type(self.adjust_variance) is not bool:
+            raise _invalid("adjust_variance", self.adjust_variance, "True or False")
+        object.__setattr__(self, "pilot_tau", power)
+
+
 class PreparedFitOptions(LaterOptions, total=False):
     """The keywords of ``Prepared.fit`` and the estimation keywords of ``fit``.
 
@@ -330,18 +389,13 @@ class PreparedFitOptions(LaterOptions, total=False):
     omega : float, default 1.0
         The mean order, any finite real; ``0`` is log OLS.
     tau : float, optional
-        The index of the power working variance; ``1`` when neither ``tau`` nor
-        ``variance`` is given.  Not together with ``variance``.  In ``[1, 2]`` the
-        criterion is convex and the root unique.  Outside ``[1, 2]``, for the Newton
-        solver at a nonzero ``omega`` only, without fixed effects or with joint
-        absorbed fixed effects in the private FE preview, the estimate is the
-        selected root of the equation, reached by root Newton from the certified
-        nearest convex fit of the same sample (PPML below 1, Gamma above 2) or from
-        ``start``; cancellation, ``solver="iols"`` and ``omega = 0`` keep their
-        existing domains.
-    variance : NB2Variance or PowerVariance, optional
+        The index of the power working variance. The default is 1 for an
+        ordinary or joint fit and 2 for a cancelled fit. Supply either
+        ``tau`` or ``variance``. Outside ``[1, 2]`` the Newton solver at nonzero
+        order seeks a selected local root within the formulation's domain.
+    variance : NB2Variance, PowerVariance or GPPML, optional
         A working-variance object, for example ``pm.NB2(kappa=0.5)`` with any
-        ``kappa >= 0``; replaces ``tau``.
+        ``kappa >= 0``, or ``pm.GPPML()`` to estimate the variance from a pilot.
     positive_only : bool, optional
         The outcome domain, which the prepared problem fixed: an explicit value must
         equal it.
@@ -353,8 +407,9 @@ class PreparedFitOptions(LaterOptions, total=False):
     cluster : str, optional
         A shorthand for ``vcov={"cluster": cluster}``, one or several dimensions;
         consistent with ``vcov``.
-    solver : {"newton"}, default "newton"
-        The solver; ``"iols"`` arrives at milestone M1.
+    solver : {"newton", "iols"}, default "newton"
+        IOLS is available for supported positive-order models without fixed
+        effects. Order zero uses the dedicated linear solve.
     solver_options : mapping or SolverOptions, optional
         The options of the certificate and of the convex Newton solver
         (``design/02``, Section 5.7), as a mapping of names to values or as the
@@ -394,11 +449,18 @@ class PreparedFitOptions(LaterOptions, total=False):
         default they are removed, with the sample closure, on every route with
         fixed effects (joint, cancelled, mixed), as Stata's ``keepsingletons``
         option leaves them out by default.
+    certification : {"convergence", "full"}, default "convergence"
+        ``"convergence"`` requires the solver's own rule and fresh re-evaluation
+        of the original equations, including one unapplied Newton correction.
+        Its original-row index RMS must meet the primary ``tol``; an unresolved
+        correction fails the fit. Requested inference follows these checks. ``"full"``
+        retains the existing full certificate and its certificate-driven retries.
+        These policies can return different endpoints and work histories.
     """
 
     omega: float
     tau: float
-    variance: NB2Variance | PowerVariance
+    variance: NB2Variance | PowerVariance | GPPML
     positive_only: bool
     vcov: VcovSpec
     cluster: str | Sequence[str]
@@ -410,6 +472,7 @@ class PreparedFitOptions(LaterOptions, total=False):
     keep_influence: bool
     sample_analysis: Literal["light", "exact"]
     keep_singletons: bool
+    certification: Certification
 
 
 class FitOptions(PrepareOptions, PreparedFitOptions, total=False):
@@ -436,6 +499,7 @@ LATER_FEATURES: frozenset[str] = frozenset(
         "cancel",
         "difference",
         "bias_correction",
+        "bias_group",
         "moment",
         "gmm",
         "advise",
@@ -446,7 +510,7 @@ LATER_FEATURES: frozenset[str] = frozenset(
     }
 )
 FE_ACTIVE_FEATURES: frozenset[str] = frozenset(
-    {"cancel", "ssc", "bread", "retain", "bias_correction"}
+    {"cancel", "ssc", "bread", "retain", "bias_correction", "bias_group"}
 )
 # The per-request keywords of a named HC method without fixed effects (6(e)).
 NAMED_HC_FEATURES: frozenset[str] = frozenset({"ssc", "bread"})
@@ -614,7 +678,7 @@ def collect(
             raise _unknown(kind, key, valid)
     for key, value in options.items():
         if key in LATER_FEATURES:
-            if options.get("solver") == "iols":
+            if options.get("solver") == "iols" and not has_fixed_effects:
                 _iols_later_feature(key, value)
             if has_fixed_effects and key in FE_ACTIVE_FEATURES:
                 continue
@@ -652,6 +716,7 @@ def later_feature(key: str, value: object) -> None:
         "cancel": INACTIVE_CANCEL,
         "difference": INACTIVE_DIFFERENCE,
         "bias_correction": INACTIVE_BIAS_CORRECTION,
+        "bias_group": None,
         "moment": DEFAULT_MOMENT,
         "ssc": DEFAULT_SSC,
         "bread": DEFAULT_BREAD,
@@ -1187,8 +1252,10 @@ class Preparation:
     explicit_vcov: bool = False
     cancel: str | Literal[True] | None = None
     bias_correction: BiasRequest = None
+    bias_group: str | None = None
     explicit_cancel: bool = False
     explicit_bias_correction: bool = False
+    explicit_cluster: bool = False
 
 
 @dataclass(frozen=True)
@@ -1211,11 +1278,21 @@ class Specification:
     fe_solver_options: ResolvedFESolverOptions | None = None
     iols_options: IolsOptions | None = None
     bias_correction: BiasRequest = None
+    bias_group: str | None = None
     root_options: RootOptions | None = None
     explicit_cancel: bool = False
     explicit_bias_correction: bool = False
+    explicit_cluster: bool = False
     # R60, R61, R68: the sample analysis of the routes without fixed effects.
     sample_analysis: str = "light"
+    certification: Certification = "convergence"
+
+
+def resolve_certification(value: object) -> Certification:
+    """Resolve the explicit point-admission policy, independently of sampling."""
+    if not isinstance(value, str) or value not in CERTIFICATIONS:
+        raise _invalid("certification", value, messages.format_keys(CERTIFICATIONS))
+    return cast("Certification", value)
 
 
 def _ordinary_analysis(value: object) -> str:
@@ -1288,6 +1365,7 @@ def _iols_specification(
         keep_influence=keep,
         positive_only=positive,
         iols_options=iols_opts,
+        certification=resolve_certification(options.get("certification", "convergence")),
     )
 
 
@@ -1337,8 +1415,10 @@ def preparation_of(
         explicit_vcov=explicit_vcov,
         cancel=cancel,
         bias_correction=resolve_bias_correction(options.get("bias_correction", False)),
+        bias_group=resolve_name(options.get("bias_group"), "bias_group"),
         explicit_cancel="cancel" in options or cancel is not None,
         explicit_bias_correction="bias_correction" in options,
+        explicit_cluster=options.get("cluster") is not None,
     )
 
 
@@ -1353,6 +1433,8 @@ def specification_of(
         FEBread,
         bool,
         str | Literal[True] | None,
+        str | None,
+        bool,
     ]
     | None = None,
     prepared_bias: BiasRequest = None,
@@ -1363,11 +1445,9 @@ def specification_of(
     or ``cluster`` of the fit replaces, and whose named HC method takes an explicit
     ``ssc`` or ``bread`` of the fit (:func:`ordinary_inference`).
     """
-    if options.get("solver") == "iols":
-        if has_fixed_effects:
-            refuse_iols("fixed effects")
-        return _iols_specification(options, inference)
     if not has_fixed_effects:
+        if options.get("solver") == "iols":
+            return _iols_specification(options, inference)
         estimator = resolve_estimator(options)
         requested = ordinary_inference(options, inference)
         positive_only = options.get("positive_only")
@@ -1389,10 +1469,13 @@ def specification_of(
             else resolve_flag(positive_only, "positive_only"),
             root_options=root_options,
             sample_analysis=_ordinary_analysis(options.get("sample_analysis", "light")),
+            certification=resolve_certification(
+                options.get("certification", "convergence")
+            ),
         )
     omega = resolve_omega(options.get("omega", DEFAULT_OMEGA))
-    prep_vcov, prep_ssc, prep_bread, prep_explicit, prep_cancel = (
-        ("robust", OMITTED, "observed", False, None)
+    prep_vcov, prep_ssc, prep_bread, prep_explicit, prep_cancel, prep_bias_group, prep_cluster = (
+        ("robust", OMITTED, "observed", False, None, None, False)
         if prepared_fe is None
         else prepared_fe
     )
@@ -1448,18 +1531,53 @@ def specification_of(
     )
     fe_controls = options.get("solver_options", {})
     tol = _explicit_tol(options)
+    iols_options = None
+    if solver == "iols":
+        if cancel is not None:
+            raise _unimplemented("FE-IOLS with cancelled or mixed fixed effects")
+        if omega != 0 and options.get("certification") == "full":
+            raise _unimplemented("full certification of nonlinear FE-IOLS fits")
+        if isinstance(fe_controls, IolsOptions):
+            iols_options = resolve_iols_options(fe_controls)
+            fe_controls = {}
+        elif isinstance(fe_controls, SolverOptions) and omega != 0:
+            raise _unimplemented("a Newton SolverOptions record on an FE-IOLS fit")
+        elif isinstance(fe_controls, Mapping):
+            common = {k: v for k, v in fe_controls.items() if k not in IOLS_OPTION_NAMES}
+            settings = {k: v for k, v in fe_controls.items() if k in IOLS_OPTION_NAMES}
+            if omega != 0:
+                supported = {"tol", "gradient_tol", "basis_backend", "sample_request"}
+                unavailable = [str(key) for key in common if key not in supported]
+                if unavailable:
+                    raise _unimplemented(f"FE-IOLS solver options {', '.join(unavailable)}")
+            iols_options = IolsOptions.from_dict(settings) if settings else None
+            fe_controls = common
+        if iols_options is not None:
+            if omega == 0:
+                raise _unimplemented("IOLS iteration options on direct fixed-effect log-OLS")
+            if iols_options.backend_explicit and iols_options.iols_backend != "numpy":
+                raise _unimplemented("the no-fixed-effect C++ IOLS backend on a fixed-effect fit")
     if isinstance(fe_controls, SolverOptions):
         fe_controls = resolve_solver_options(fe_controls, tol).to_dict()
     fe_solver_opts = resolve_fe_solver_options(
         fe_controls,
         tol,
         cancel=cancel,
-        selected_root=cancel is None and omega != 0 and outside_convex(variance),
+        selected_root=solver == "newton" and cancel is None and omega != 0 and outside_convex(variance),
         sample_analysis=options.get("sample_analysis", "light"),
         keep_singletons=resolve_flag(
             options.get("keep_singletons", False), "keep_singletons"
         ),
     )
+    bias = (
+        resolve_bias_correction(options["bias_correction"])
+        if "bias_correction" in options
+        else prepared_bias
+    )
+    if solver == "iols" and (
+        bias is not None or (isinstance(fe_vcov, ClusterRequest) and fe_vcov.adjustment == "wz")
+    ):
+        raise _unimplemented("FE-IOLS with fixed-effect bias corrections")
     return Specification(
         estimator=estimator,
         inference=inference,
@@ -1475,15 +1593,20 @@ def specification_of(
         bread=bread_val,
         explicit_vcov=explicit_vcov,
         fe_solver_options=fe_solver_opts,
-        bias_correction=(
-            resolve_bias_correction(options["bias_correction"])
-            if "bias_correction" in options
-            else prepared_bias
+        iols_options=iols_options,
+        bias_correction=bias,
+        bias_group=resolve_name(
+            options.get("bias_group", prep_bias_group), "bias_group"
         ),
         explicit_cancel="cancel" in options or cancel is not None,
         explicit_bias_correction=(
             "bias_correction" in options or prepared_bias is not None
         ),
+        explicit_cluster=(
+            options.get("cluster") is not None
+            or (options.get("vcov") is None and prep_cluster)
+        ),
+        certification=resolve_certification(options.get("certification", "convergence")),
     )
 
 

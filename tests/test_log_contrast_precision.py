@@ -76,7 +76,7 @@ def test_masked_log_contrast_recovers_the_same_full_inference(case, keep, method
                                     message=r"^Covariance diagnostics: singular_covariance")
             model = pm.fit(formula, data, offset="offset", weights="w", weight_type=weight_type,
                            omega=0., vcov=covariance, ssc="none", keep_influence=keep)
-        assert model.certificate.level == "strict"
+        assert model.success
         np.testing.assert_array_equal(model.sample.positions, np.arange(len(data)))
         np.testing.assert_array_equal(model.predict(), model.predict(data))
         lin = model.lincom(term)

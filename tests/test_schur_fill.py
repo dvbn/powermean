@@ -127,6 +127,7 @@ def _fit_routes(monkeypatch, frame, tau):
     fit = pm.fit(
         "y ~ x1 + x2 + x3 | o + d",
         frame,
+        certification="full",
         omega=1.0,
         tau=tau,
         cluster="pair",

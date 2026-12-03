@@ -106,7 +106,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -227,7 +227,10 @@ def _detached_float(values: FloatArray) -> FloatArray:
 
 
 def _init_problem_caches(
-    problem: ProfileProblem, *, shared: ProfileProblem | None = None
+    problem: ProfileProblem,
+    *,
+    shared: ProfileProblem | None = None,
+    share_evaluation: bool = True,
 ) -> None:
     """Attach invariant row masks, log sums and single-slot evaluation state."""
     if shared is not None:
@@ -237,13 +240,18 @@ def _init_problem_caches(
             "_eligible_a",
             "_all_eligible_a",
             "_log_wz",
-            "_last_eval",
             "_inv_num",
             "_inv_den",
-            "_nb2_means",
         ):
             object.__setattr__(problem, attr, getattr(shared, attr))
         object.__setattr__(problem, "_equation_divisors", _equation_divisors(shared))
+        # The Poisson alias shares preparation but evaluates its own row kernels.
+        object.__setattr__(
+            problem, "_last_eval", shared._last_eval if share_evaluation else [None]
+        )
+        object.__setattr__(
+            problem, "_nb2_means", shared._nb2_means if share_evaluation else {}
+        )
         return
     active: BoolArray = _immutable_bool(problem.prepared.weights > 0)
     all_active = bool(active.all())
@@ -259,6 +267,8 @@ def _init_problem_caches(
             inv_num = {}
         elif variance.tau == 2.0:
             inv_den = {}
+    elif type(variance) is NB2Variance and variance.kappa == 0.0:
+        inv_num = {}
     object.__setattr__(problem, "_active_mask", active)
     object.__setattr__(problem, "_all_active", all_active)
     object.__setattr__(problem, "_eligible_a", eligible_a)
@@ -408,8 +418,14 @@ class ProfileProblem(_ProfileProblemCaches):
         object.__setattr__(problem, "variance", target_variance)
         object.__setattr__(problem, "log_weights", self.log_weights)
         object.__setattr__(problem, "log_outcomes", self.log_outcomes)
-        if variance is None or target_variance == self.variance:
-            _init_problem_caches(problem, shared=self)
+        same_variance = target_variance == self.variance
+        if same_variance or (
+            type(self.variance) is NB2Variance
+            and self.variance.kappa == 0.0
+            and type(target_variance) is PowerVariance
+            and target_variance.tau == 1.0
+        ):
+            _init_problem_caches(problem, shared=self, share_evaluation=same_variance)
         else:
             _init_problem_caches(problem)
         return problem
@@ -483,8 +499,16 @@ def prepare_profile(
 # ----------------------------------------------------------- index and update
 
 
+class _IndexGeometry(Protocol):
+    @property
+    def base(self) -> FloatArray: ...
+
+    @property
+    def grouping(self) -> Grouping: ...
+
+
 def reconstruct_index(
-    problem: ProfileProblem, coefficients: Coefficients
+    problem: _IndexGeometry, coefficients: Coefficients
 ) -> FloatArray:
     """``q = ((b + alpha_1[c_1]) + alpha_2[c_2]) + ...`` in block order, every row.
 

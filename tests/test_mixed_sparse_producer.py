@@ -120,7 +120,7 @@ def test_sparse_jacobian_respects_pair_limit() -> None:
 
 
 def test_two_row_signed_pivot_control() -> None:
-    """the raw retained diagonal is zero, the actual H is 1/4.
+    """Codex #54 item 3: the raw retained diagonal is zero, the actual H is 1/4.
 
     One two-row group, tau = 0, y = (2, 15/4), centered offset (-log 2, log 2), no
     weight, and the indicator of the first row as the only retained effect. At
@@ -282,7 +282,14 @@ def test_issue23_multiple_root_control_keeps_selected_root(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         fit = pm.fit(
-            "y ~ x | g", df, omega=1.0, tau=1.5, cancel="g", cluster="g", ssc="none"
+            "y ~ x | g",
+            df,
+            certification="full",
+            omega=1.0,
+            tau=1.5,
+            cancel="g",
+            cluster="g",
+            ssc="none",
         )
     assert fit.provenance.certified
     np.testing.assert_allclose(fit.coef().to_numpy(), [7.64206651], rtol=0, atol=1e-7)
@@ -291,7 +298,7 @@ def test_issue23_multiple_root_control_keeps_selected_root(
 
 
 def _panel(seed: int, firms: int, units: int, banded: bool) -> pd.DataFrame:
-    """Seeded fixture (NumPy default_rng, row order as generated)."""
+    """Codex's #52 recipe (NumPy default_rng, row order as generated)."""
     rng = np.random.default_rng(seed)
     unit = np.repeat(np.arange(units), 4)
     row = np.arange(4 * units)
@@ -331,8 +338,8 @@ def test_forced_sparse_route_agrees_with_dense_route(
     monkeypatch.setattr(cs, "SPARSE_MIN_RETAINED", 0)
     monkeypatch.setattr(cs, "prefers_sparse", _always)
     sparse = pm.fit(FORMULA, frame, cancel="unit", **options)
-    assert dense.provenance.certified
-    assert sparse.provenance.certified
+    assert dense.provenance.status == "converged"
+    assert sparse.provenance.status == "converged"
     np.testing.assert_allclose(
         sparse.coef().to_numpy(), dense.coef().to_numpy(), rtol=1e-10
     )
@@ -384,7 +391,7 @@ def test_codex_banded_panel_matches_dense_route_values() -> None:
         ssc="none",
         cancel="unit",
     )
-    assert fit.provenance.certified
+    assert fit.provenance.status == "converged"
     coef = [float.fromhex(v) for v in ("0x1.1718e813ba4d2p-3", "-0x1.a24535747f724p-4")]
     vcov = [
         float.fromhex(v)
@@ -448,6 +455,7 @@ def test_short_group_correction_on_forced_sparse_route(
         "tau": 1.5,
         "cancel": "pair",
         "bias_correction": "short_group",
+        "certification": "full",
     }
     monkeypatch.setattr(cs, "PREDICTED_DENSITY", 1e9)
     sparse = pm.fit("y ~ x1 + x2 | pair + ot + dt", frame, **options)
@@ -521,7 +529,7 @@ def test_accepted_sparse_certificate_defers_its_dense_diagnostic(
         return copy(matrix)
 
     monkeypatch.setattr(certificate, "dense_copy", record)
-    fitted = pm.fit(FORMULA, panel, tau=2.0, cancel="unit")
+    fitted = pm.fit(FORMULA, panel, tau=2.0, certification="full", cancel="unit")
     assert fitted.provenance.certified
     work = {item.name: item.completed for item in fitted._fe.envelope.work.counts}
     assert work["sparse_lu"] == 1
@@ -534,7 +542,7 @@ def test_accepted_sparse_certificate_defers_its_dense_diagnostic(
     assert copies == [first.shape]
 
     monkeypatch.setattr(certificate, "sparse_curvature", lambda *_: None)
-    fallback = pm.fit(FORMULA, panel, tau=2.0, cancel="unit")
+    fallback = pm.fit(FORMULA, panel, tau=2.0, certification="full", cancel="unit")
     assert fallback.provenance.certified
     assert copies == [first.shape, first.shape]
     np.testing.assert_array_equal(fallback._fe.envelope.certificate.hessian, first)

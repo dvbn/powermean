@@ -97,6 +97,7 @@ if TYPE_CHECKING:
     from numpy.typing import ArrayLike
 
     from powermean.fe.absorb_numeric import PreparedWeights as _PreparedWeights
+    from powermean.solve.iols.absorbed_equation import Point as IolsPoint
 
     type _PowerClass = type[PowerVariance]
     type _NB2Class = type[NB2Variance]
@@ -116,11 +117,11 @@ if TYPE_CHECKING:
         evaluate_rows: object
 
 
-PointKind = Literal["profiled", "reduced", "index", "linear", "root"]
+PointKind = Literal["profiled", "reduced", "index", "linear", "root", "iols"]
 Family = PowerVariance | NB2Variance
 BOUND = "the point is not bound to its sample, coordinates and effects"
 NOT_ROOT = "a root point needs a power variance with tau outside [1, 2]"
-StepStatus = Literal["completed", "failed", "refused"]
+StepStatus = Literal["completed", "failed", "refused", "unreached"]
 Counters = tuple[tuple[str, int], ...]
 
 
@@ -165,7 +166,7 @@ class AdmittedPoint:
     base: FloatArray
     q: FloatArray
     inner: InnerControls
-    record: PointProfile | ConditionalPoint | IndexPoint | LinearPoint | RootPoint
+    record: PointProfile | ConditionalPoint | IndexPoint | LinearPoint | RootPoint | IolsPoint
     _numeric_problem: ProfiledProblem | None = None
 
     @property
@@ -637,7 +638,9 @@ _FRESH_ROW_PRODUCERS = (
 )
 
 
-def _share_row_evaluation(point: AdmittedPoint, prepared: ProfileProblem) -> bool:
+def _share_row_evaluation(
+    point: AdmittedPoint, prepared: ProfileProblem, *, _allow_root: bool = False
+) -> bool:
     """Select only unchanged numeric-owned all-active row/equation composition.
 
     Replaced aliases, kernel helpers, record accessors and foreign/masked/linear
@@ -726,8 +729,7 @@ def _share_row_evaluation(point: AdmittedPoint, prepared: ProfileProblem) -> boo
     numeric = point._numeric_problem
     family = type(point.variance)
     if (
-        type(numeric) is not ProfiledProblem
-        or type(prepared.prepared) is not _ROW_WEIGHTS
+        type(prepared.prepared) is not _ROW_WEIGHTS
         or type(point.sample) is not FESample
         or type(point.sample.data) is not RegressionData
         or (
@@ -735,10 +737,8 @@ def _share_row_evaluation(point: AdmittedPoint, prepared: ProfileProblem) -> boo
             and type(point.sample.data.weights) is not ObservationWeights
         )
         or (family is not PowerVariance and family is not NB2Variance)
-        or point.kind == "root"
         or point.variance is None
         or prepared.variance is not point.variance
-        or numeric.variance is not point.variance
         or prepared._all_active is not True
         or type(point.q) is not np.ndarray
         or point.q.dtype != np.float64
@@ -746,8 +746,16 @@ def _share_row_evaluation(point: AdmittedPoint, prepared: ProfileProblem) -> boo
         or not _immutable_row_array(point.q, point.q.shape)
     ):
         return False
+    if point.kind == "root":
+        if not _allow_root or family is not PowerVariance:
+            return False
+        response, weights = point.sample.problem.response, point.sample.data.weight_values
+    else:
+        if type(numeric) is not ProfiledProblem or numeric.variance is not point.variance:
+            return False
+        response, weights = numeric.z, numeric.weights
     return (
-        _same_row_values(numeric.z, prepared.z, point.q.shape)
-        and _same_row_values(numeric.weights, prepared.prepared.weights, point.q.shape)
+        _same_row_values(response, prepared.z, point.q.shape)
+        and _same_row_values(weights, prepared.prepared.weights, point.q.shape)
         and bool((prepared.prepared.weights > 0).all())
     )

@@ -127,18 +127,24 @@ unknown to FE calls. A joint call refuses cancellation controls, and a
 cancelled call refuses `sample_request`.
 A joint call may add `max_dense_bytes`, a positive integer ceiling for the
 WZ numeric buffers of the fit and of its later covariance requests; a
-cancelled call refuses it. FE fits use Newton; `solver="iols"` is refused.
+cancelled call refuses it. These numerical records describe the default
+Newton routes. For explicit joint IOLS, see
+[joint FE IOLS controls](solver-options.md#joint-fe-iols).
 
-On that selected-root route, a joint fit starts from a certified `tau=1` fit
+On that selected-root route, a joint fit starts from a converged `tau=1` fit
 (below 1) or `tau=2` fit (above 2) of the same sample, at the requested mean
 order and computed by the requested organization, unless `start` is supplied.
-At `omega=1` these are PPML and GPML. It then runs sparse root Newton on
-the full joint equation. Its settings sit beside `"absorbed"` and
+At `omega=1` these are PPML and GPML. The root-Newton stage uses absorbed
+directions by default and can fall back to a factored joint solve. Its
+settings sit beside `"absorbed"` and
 `"sample_request"`, for example `"root_options": {"merit_metric": "gram"}`.
 It issues a `CoverageWarning` where the root is not characterized.
 `result.provenance.options` records `operation` and the resolved
-`root_options`, and `result.provenance.trace` records the initializer and the
-stage path.
+`root_options`. The solver description and `result.provenance.trace.root_route`
+report the executed route when it is available. The trace also records the
+initializer and continuation stages.
+`initializer_converged` and `initializer_certified` record convergence and full
+certification separately.
 
 The [root record](../../src/powermean/solve/cancelled_records.py), shared by
 cancellation and the selected-root routes, has `root_armijo=1e-4`,
@@ -150,26 +156,56 @@ continuation path.
 
 ## Coefficient corrections
 
-`bias_correction` requests a coefficient correction for an FE fit; ordinary
+`bias_correction` requests a coefficient correction for an FE fit. Ordinary
 no-FE calls accept only `False`. A correction is evaluated once at the
-certified uncorrected root, without refitting. A domain that is not
-established is refused rather than replaced by a zero correction.
+uncorrected root that passed the selected certification mode. The correction's
+`evaluation_point` records whether that root converged or passed full
+certification. An unsupported correction raises a named error. If collinearity
+leaves no slope for cancellation, the request takes the joint route and uses
+the joint route's correction availability.
 
 | Request | Fit | Requirements |
 | --- | --- | --- |
 | `False` (default) | Any | No correction work runs. |
+| `True` or `"short_group"` | Joint | Declare independent short histories with `bias_group`. |
 | `True` or `"short_group"` | Cancelled | Short-group correction of Benatia et al. (2026), with cancelled groups as the sampling units. |
-| `"cell"` | Cancelled | Cell correction of Benatia et al. (2026). Without `vcov`, the sampling units are the cancelled groups; a declared one-way classification that consists of complete cancelled groups is the sampling unit. |
+| `"cell"` | Joint, cancelled or mixed | Cell correction of Benatia et al. (2026), with independence or a named one-way or two-way dependence declaration. |
 | `"wz"` | Joint or cancelled | The correction of Weidner and Zylkin (2021) for PPML, `omega=1` and `tau=1`, with observed bread and no weights. |
 
-Powermean supplies the coefficient corrections of Benatia et al. (2026) for cancelled fits. A `vcov` request that declares no sampling of the correction
-(robust, named HC, several dimensions, a classification that crosses the
-cancelled groups, or one coarser than them beside `True` or `"short_group"`)
-is answered at the fit as `with_vcov` answers it after the fit: the correction
-at the cancelled groups and the requested covariance at the uncorrected root,
-with the same estimates, covariance and diagnostic notes. The
-corrections use the cancelled fit's working variance and their own numerical
-checks.
+For `bias_correction="cell"`, omitting the sampling label declares conditional
+row independence. `cluster="household"` or `vcov={"cluster": "household"}`
+declares a one-way partition. With `cluster=["origin", "destination"]`, two
+rows are paired when they share either label. An intersection contributes
+once. `bias_group="household"` can declare the correction's sampling
+separately from an explicit covariance view. A different name in
+`bias_group` and `cluster` is an input error. A prepared fit can use a column
+specified by `bias_group` or `retain` at preparation. Labels must be present
+on every fitted row.
+
+In 0.2.0 an undeclared cell correction on a cancelled fit used the
+cancelled groups as sampling units. When those groups are the sampling
+units in this version, name the cancelled block explicitly. For example,
+combine `cancel="firm"`, `bias_correction="cell"` and `cluster="firm"`.
+The declaration affects the corrected slopes and their matched covariance.
+
+The default reported covariance is the same raw first-order covariance used
+in the C.5 correction, evaluated at the admitted uncorrected root. An
+explicit small-sample convention with a single factor scales the selected
+reported covariance. An explicitly requested named HC, supported expected
+bread, or different ordinary cluster view has its own covariance. Ordinary
+DDG is available as a covariance view. `with_vcov("cell_raw")` retrieves
+the retained raw C.5 covariance. A negative diagonal entry has a missing
+standard error. Covariance views retain the same corrected coefficients and
+predictions.
+
+The short-group correction continues to use independent short histories
+declared with `bias_group` for joint fits and the cancelled groups for
+cancelled and mixed fits. Every identified fixed-effect coordinate enters
+the paper's dimension, information and leverage conditions. Short histories
+must have bounded length, and the cell correction has a bounded-degree
+condition. Joint BBP requires a nonzero mean order and an admitted
+nonsaturated fit with identified slopes.
+[Benatia, Bellégo and Pape (2026), Appendix C.2](https://arxiv.org/pdf/2203.11820v4#page=40)
 
 The analytical coefficient and covariance adjustments follow
 Weidner and Zylkin (2021), §§3.4.2–3.4.3.
@@ -191,19 +227,21 @@ Without a `vcov` request, the covariance becomes the pair cluster with
 
 `coef()`, the `estimate` column of `tidy()`, effects, contrasts and tests use
 the corrected coefficients. `tidy()` adds `uncorrected` and `bias`, and
-`summary()` prints the decomposition. The certificate refers to the
-uncorrected root; `se()`, `vcov()` and intervals use the first-order
-covariance evaluated there. `provenance.options["bias_correction"]` records
-the correction. If the root is not certified, the coefficients and the
-correction are withheld.
+`summary()` places the original coefficient beside the corrected coefficient.
+The convergence check and any full
+certificate describe the uncorrected root. `se()`, `vcov()` and intervals use
+the first-order covariance evaluated there. `provenance.options["bias_correction"]`
+records the correction. A fit that fails the requested admission checks has no
+coefficient correction. With `on_failure="return"`, the result can still
+expose uncorrected last-state estimates.
 
-After a WZ correction, `fixef()` and `predict()` are
-outputs of the original uncorrected root; corrected slopes are not combined
-with original effects. Their `attrs` record
-`evaluation_point="original uncorrected estimating root"` and
-`nuisance_correction="not_supplied"`.
-After a short-group or cell correction, cancelled predictions and effects
-use the corrected reporting point.
+`predict()` uses the reported slopes and recovers the combined fixed-effect
+index when the slope correction changes the prediction point. Individual
+effects from `fixef()` remain at the original root for joint fits and WZ
+correction. Their `attrs` identify that point and indicate that no nuisance
+bias correction was supplied. Under cancelled or mixed BBP correction the
+individual effects use the BBP reporting point, with the arithmetic
+cancelled scale. [Prediction and fixed-effect reporting](results.md#corrected-results)
 
 The WZ covariance adjustment is a separate request:
 `vcov={"cluster": pair, "adjustment": "wz"}`, where `pair` names the pair
@@ -219,8 +257,9 @@ Joint and cancelled calls accept robust, named HC (`"HC0"` to `"HC5"` and
 `"HC4m"`) and one-way or multiway cluster requests, subject to the method's
 requirements. Cancelled calls use observed bread. On a cancelled call,
 `"robust"` is the observation-level covariance of a joint call, with the same
-counts and factor; the default is the cluster on the cancelled block. A named HC request on a
-cancelled call is evaluated once at the accepted point, with or without
+counts and factor. Ordinary cancelled fits default to clustering on the
+cancelled block, and explicit cell correction uses matched C.5 inference
+by default. A named HC request on a cancelled call is evaluated once at the accepted point, with or without
 `bias_correction`.
 
 For example, a cancelled fit can use

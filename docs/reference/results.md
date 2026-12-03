@@ -15,8 +15,8 @@ fewer rows than you supplied, [inspect the estimation sample](#inspect-the-estim
 | `with_vcov(spec)` | A separate result view whose uncertainty uses the requested covariance. Both calls reuse the fitted point. [Recompute uncertainty](#recompute-uncertainty-from-stored-information) |
 | `confint(level=0.95)` | A DataFrame with `lower` and `upper`. |
 | `tidy(level=0.95)` | Coefficients and uncertainty in one table. |
-| `summary(level=0.95)` | Text summary, displayed with `print(result.summary())`. |
-| `predict(data=None, type="power_mean")` | Fitted conditional power means, fixed-effect levels or response residuals. Replacement covariates are supported for fitted means. |
+| `summary(level=0.95)` | Estimator, sample, active standard errors, convergence and coefficients, displayed with `print(result.summary())`. |
+| `predict(data=None, type="power_mean")` | Fitted conditional power means, expected-outcome predictions, fixed-effect levels or response residuals. Replacement covariates are supported for both prediction targets. |
 | `influence(unit="sampling")` | Retained first-order contributions by sampling unit and coefficient. A cancelled result gives one row per cancelled group by default. Use `unit="row"` for contributions indexed by original row position. |
 | `fixef()` | Joint FE: normalized estimated levels. Cancelled and two-way GMM: includes ex-post recovered levels. Available for fits with fixed effects. |
 | `effect`, `effects`, `contrast` | Proportional changes on the fitted conditional power mean; see [below](#proportional-effects-contrasts-and-tests). |
@@ -39,10 +39,9 @@ request whose factor or reference reads one: HC1's `N/(N-K)`, the factors
 counts the absorbed effects as `fixest` and `pyfixest` do by default, the
 levels less one per further block, or by their exact rank with
 `absorbed_count="exact"`. On the same requests, and only there,
-`provenance.covariance["absorbed_count"]` names the count, `summary()` prints
-one line on it and `etable` adds the row "Absorbed count"; a request that reads
-no count, such as the default `"stata"` robust one, shows none, as the tables
-of `fixest` and `pyfixest` show no count.
+`provenance.covariance["absorbed_count"]` names the count and `etable` adds
+the row "Absorbed count". The row appears for requests that use a parameter
+count.
 
 ## Inspect the estimation sample
 
@@ -73,8 +72,8 @@ that fit's rows. [Descriptive table calls](tables.md#describe-data-and-treatment
 | `source`, `grouping`, `cancelled_name`, `retained_names`, `accounting` | Where available on FE views, source and retained grouping records, the chosen cancellation block, the estimated blocks and the cancellation accounting. |
 
 `sample.grouping` can expose block `names` and `n_levels` on retained rows.
-Use the [joint summary](#fixed-effect-block-counts-in-the-summary) for the
-per-block redundancy and nesting report.
+See [fixed effects in the summary](#fixed-effects-in-the-summary) for the
+role of each block.
 
 ## Read the estimator and diagnostics
 
@@ -92,7 +91,11 @@ interpret the result. The record can also include `carried_files`.
 Optional entries depend on the fit type. [Worked diagnostics](../examples/reuse-a-fit.md#read-diagnostics-and-covariance)
 
 `fit.certificate` contains the numerical assessment when the route supplies
-one. Read it with the reported status and separate coverage label.
+one under `certification="full"`. By default, `fit.success` reports result admission,
+the status is `"converged"`, and `fit.provenance.convergence` describes the native
+rule and fresh original equations. No full certificate is formed. Read either
+policy with the separate coverage label; convergence is not a proof of existence
+or a strict minimum. [Certification option](options.md#convergence-and-certification)
 [Numerical assessment](../methods/numerical-methods.md#what-the-convergence-assessment-checks)
 
 ## Export tables
@@ -194,6 +197,7 @@ reference. A corrected FE result adds the columns `uncorrected` and `bias`.
 | What do you want? | Python call | What you get |
 | --- | --- | --- |
 | Fitted values | `fit.predict()` | One conditional power mean per retained observation, in fitting order. |
+| Expected outcome | `fit.predict(type="expected_outcome")` | An original-response FE calibration for nonlinear FE fits. On log-OLS and no-FE fits it returns the fitted power mean. |
 | Residuals | `fit.predict(type="residual")` | One observed minus fitted response per retained observation, on the scale used for estimation. |
 | Fixed effects | `fit.fixef()` or `fit.predict(type="fixed_effects")` | A dictionary keyed by fixed-effect term. Each Series has one log-scale value per level. |
 | Fitted values at other covariates | `fit.predict(new_data)` | A Series indexed like `new_data`. With fixed effects, change the covariates on the retained rows. |
@@ -202,6 +206,37 @@ At `omega=1`, fitted values and residuals are in outcome units. At
 `omega=0`, the fitted value is the geometric mean and the residual is on
 the log scale. At any other order, `predict()` gives the conditional power
 mean $m$ and the residual is $Y^\omega-m^\omega$.
+
+For an absorbed nonlinear fit, prediction uses the fitted working variance on
+the requested outcome scale. The default and residuals use the response
+$Y^\omega$ from estimation. `type="expected_outcome"` uses the original response
+$Y$ at the reported slopes. A matching fitted index is reused. When recovery
+is needed, Powermean holds the slopes fixed and calibrates the full fixed-effect
+design to that response. The recovery starts from a compatible retained
+index when available. Otherwise it uses retained effects where available
+and starts the remaining effects from group outcome means adjusted for
+the fixed slope and offset index. The fit and its covariance views share
+each recovered index for subsequent predictions. After log-OLS, the
+raw-outcome view exponentiates the retained linear fitted index, which
+gives a geometric mean. Without fixed effects, both prediction types evaluate the fitted
+power-mean formula. This is an arithmetic conditional mean only at
+`omega=1`. At other nonzero orders it is the corresponding
+conditional power mean. A separate retransformation model is needed to
+obtain an arithmetic mean from log-OLS. Both spellings return a Series
+named `expected_outcome`. `type="raw_outcome"` is an alias.
+
+At a variance power outside `[1, 2]`, a new recovery takes one bounded
+local stationary solve from the initialized index. Different starts can
+lead to different stationary points. For a new profile, the returned
+Series records the start, equation check, and sweep budget in
+`attrs["calibration"]`.
+
+At order one, both prediction targets and the residuals use the same index.
+In cancelled and mixed PPML, this balances the PPML group totals. For
+cancelled and mixed fits, `fixef()` reports the paper's arithmetic
+cancelled-scale functional, which can differ from the effects used in
+prediction. Counterfactual calls on the retained rows hold the calibrated
+effects fixed and apply the fitted slopes to the replacement covariates.
 
 ### Predict from a cancelled Gamma fit
 
@@ -230,33 +265,21 @@ print(pd.DataFrame({"Sales": rows["sales"], "Fitted": fitted,
                     "At higher price": higher, "Residual": residuals}).head(3).round(2))
 ```
 
-```text
-   Sales  Fitted  At higher price  Residual
-0     10   10.19             8.64     -0.19
-1      8    8.26             7.01     -0.26
-2     12   11.42             9.69      0.58
-```
-
-In 2022, firm A sold 10 units. The model fits 10.19 at its observed price
-and 8.64 at the higher price, holding the firm's recovered effect and
-the 2022 effect fixed.
-
-The fit estimates the price slope and year effects after cancelling the
-firm effects. It recovers one scale for each firm from its observed sales.
-To look up a particular firm or year, index the Series by its label.
+The higher-price column uses the same calibrated firm-and-year index
+as the fitted column. To inspect the separately reported effects and
+the arithmetic firm scale, index the returned Series by its label.
 
 ```python
-effects = fit.predict(type="fixed_effects")
-print(round(effects["firm"].loc["A"], 3), round(effects["year"].loc[2022], 3))
-# 4.102 -0.133
-
-firm_and_year = rows["firm"].map(effects["firm"]) + rows["year"].map(effects["year"])
+effects = fit.fixef()
+print(effects["firm"].loc["A"], effects["year"].loc[2022])
+print(effects["firm"].attrs["cancelled_recovery"]["scale"])
 ```
 
-`firm_and_year` is the combined fixed-effect contribution for each row.
-Here the fitted mean is `exp(price * slope + firm_and_year)`. The separate
-firm and year values depend on the normalization. With only three sales
-observations per firm the recovered firm effects can be noisy.
+The individual values describe the reporting normalization and the
+arithmetic scale of the cancelled firm effect. With only three sales
+observations per firm the recovered levels can be noisy. Use
+`fit.predict()` for the fitted-variance calibration of the combined
+index.
 [How each method obtains fixed effects](#fixed-effect-results) ·
 [Prediction after a bias correction](#corrected-results)
 
@@ -292,7 +315,10 @@ request metadata in `.attrs`. Use
 The certificate still describes the covariance requested at fitting.
 On a cancelled or mixed fit, `"robust"` is the observation-level covariance
 with the joint fit's counts, and `{"cluster": "<cancelled block>"}` is the
-group-level sandwich that the fit uses without a request.
+group-level sandwich used by ordinary cancelled and mixed fits by
+default. For a fit with cell correction, `fit.with_vcov("cell_raw")`
+selects the retained raw C.5 covariance and preserves the corrected
+slopes. This view is available after `keep_influence=False`.
 Report the view with `pm.etable(robust, uncertainty="ci")`.
 [Worked covariance example](../examples/reuse-a-fit.md#inspect-a-fit-and-change-its-covariance)
 
@@ -314,17 +340,18 @@ legacy full-frame rule under `ssc="stata"`; `fixest` under `psd="fixest"`), and
 `covariance.indefinite` is issued if the modern slope-block replacement leaves
 the final reported matrix indefinite. With `psd="none"`, negative diagonal
 entries leave the corresponding standard errors `NaN`. The fit's own request is
-answered from its stored record, even after `keep_influence=False`; another
-request needs the stored contributions and is refused once they are discarded.
+answered from its stored record, even after `keep_influence=False`.
+A request that needs fresh influence contributions is refused once those
+contributions are discarded.
 FE results refuse the `ssc=` and `bread=` keywords.
 [Inference](../methods/inference.md#other-covariance-methods-and-their-availability)
 shows call recipes.
 
 ## Proportional effects, contrasts and tests
 
-These methods derive targets from one certified point and its active
-covariance. They do not refit, recover fixed effects or change `tidy()`.
-An uncertified result withholds them, as it withholds `se()`.
+These methods use the reported coefficients and active covariance of an accepted
+fit. They work with either convergence policy and reuse the fitted result. A
+failed fit withholds these methods and `se()`.
 
 | Call | Reports |
 | --- | --- |
@@ -413,11 +440,9 @@ and in level order. Effects for linearly dependent columns are set to zero.
 The normalization preserves the fitted index and `predict()` returns in-sample
 fitted values.
 
-For cancelled fits, `fixef()` returns the retained blocks and the recovered
-cancelled block described below. `predict()` uses the same recovery across
-supported working variances. A retained all-zero group gives zero fitted
-means and a missing log effect. The prediction's `zero_boundary_rows` attribute
-lists boundary rows by position within the retained sample.
+For cancelled fits, `fixef()` returns the retained blocks and the arithmetic
+cancelled effect described below. `predict()` calibrates the combined effect
+index using the fitted working variance on the retained rows.
 
 For two-way GMM, post-estimation recovery holds the GMM slopes fixed and fits
 only the two effect blocks by PPML at the slope index. The fitted means match
@@ -427,62 +452,13 @@ its fitted mean is zero. An unsupported level has a missing effect. In each
 component of the positive support, the first supported column effect is
 normalized to zero.
 
-### Fixed-effect block counts in the summary
+<a id="fixed-effect-block-counts-in-the-summary"></a>
 
-For a successful joint fit, `print(fit.summary())` reports the number of
-levels of each block on the fitted rows, the redundant levels, and nesting
-in a cluster dimension of the active covariance. A block is nested when
-each of its levels lies in one cluster of that dimension. Reported nested
-blocks count as fully redundant in this display. Changing the active
-covariance can change the nesting calculation. With multiple cluster dimensions,
-the summary names the first matching dimension in request order.
+### Fixed effects in the summary
 
-For three or more nonnested blocks the later entries can be pairwise lower
-bounds. The covariance's `K` and `rank` have their own request-specific
-definitions above. In the [gravity summary](../get-started.md#fit-with-three-fixed-effect-blocks),
-the three-block design has a nested pair block. This small example leaves
-all three blocks nonnested and shows how the summary labels the bound.
-
-```python
-import pandas as pd
-import powermean as pm
-
-cells = [("A1", "B2", "C1"), ("A1", "B1", "C2"), ("A2", "B2", "C2")]
-data = pd.DataFrame(
-    [
-        (a, b, c, x, y + x * (1 + (i * i + 3 * i) % 7))
-        for i, (a, b, c) in enumerate(cells)
-        for x in (0, 1)
-        for y in (3 + i % 2, 6 + i % 3, 10 - i % 3)
-    ],
-    columns=["a", "b", "c", "x", "y"],
-)
-fit = pm.fit(
-    "y ~ 0 + x | a + b + c", data, omega=1, tau=1,
-    cancel=None, bias_correction=False, vcov="robust", ssc="regression",
-)
-print(fit.summary())
-```
-
-```text
-powermean
-====================================================================================
-PPML (omega = 1, tau = 1)
-Fixed effects: a (estimated), b (estimated), c (estimated)
-Observations: 18 of 18 input rows (none dropped)
-Status: verified; certified: True
-Coverage: unique_root (BBP prop:iols-exact-sample-root)
-------------------------------------------------------------------------------------
-          coef.   std. err.        t    P>|t|    [95% conf. interval]
-------------------------------------------------------------------------------------
-x        0.4169      0.1781     2.34    0.035      0.0350      0.7988
-------------------------------------------------------------------------------------
-Fixed-effect block counts (fitted rows, active covariance)
-  a: levels=2, redundant=0 (exact), nested in=none
-  b: levels=2, redundant=1 (exact), nested in=none
-  c: levels=2, redundant=1 (pairwise lower bound), nested in=none
-```
-
+The printed summary identifies the fixed-effect blocks and how the model
+handles them. Use `fit.provenance.covariance` for the parameter count and rank
+used by the active inference convention, where available.
 
 ### Recovered cancelled effects
 
@@ -507,8 +483,8 @@ is `v` centered within the group, its `log_scale`, a `status` and a
 after a short-group or cell correction, its reporting point. The package
 reports these group values without standard errors. When the number of
 observations per group stays small, an individual effect can remain noisy
-even when the slope is well estimated. Fitted means and counterfactuals
-hold these recovered scales fixed.
+even when the slope is well estimated. Counterfactual predictions hold the
+separately calibrated prediction index fixed.
 
 Inspect the fitted levels and recovered scales after following the
 [short-panel example](../methods/cancellation.md):
@@ -540,10 +516,13 @@ the uncorrected coefficients and estimated bias. Confidence intervals are
 centered on the corrected coefficients. The numerical certificate and the
 first-order covariance use the original estimating root.
 
-After the coefficient correction of Weidner and Zylkin (2021), both
-`predict()` and `fixef()` use the original slopes and effects. After a
-short-group or cell correction, a cancelled fit uses the corrected reporting
-point to predict and to recover fixed effects. [Details of the corrections](experimental-fixed-effects.md#coefficient-corrections) · [Weidner and Zylkin (2021)](https://doi.org/10.1016/j.jinteco.2021.103513)
+After a supported coefficient correction, `predict()` uses the corrected
+reported slopes, with the combined fixed-effect index recovered at those
+slopes when they differ from the original root. The reported individual
+effects have their own interpretation. Joint fits and WZ-corrected
+cancelled fits report the original effects from `fixef()`. Cancelled and
+mixed BBP fits report the retained effects at their BBP reporting point and
+the arithmetic cancelled scale. [Details of the corrections](experimental-fixed-effects.md#coefficient-corrections) · [Weidner and Zylkin (2021)](https://doi.org/10.1016/j.jinteco.2021.103513)
 
 The FE retained backends have additional recomputation paths for named HC,
 cluster and WZ-adjusted requests. Each requires the relevant retained

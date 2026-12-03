@@ -130,6 +130,7 @@ def _owned_data(data: RegressionData) -> RegressionData:
             weights=weights,
             row_labels=data.row_labels,
             column_names=data.column_names,
+            _allow_empty=not data.nparams,
         )
     return RegressionData(
         owned_array(data.y),
@@ -138,6 +139,7 @@ def _owned_data(data: RegressionData) -> RegressionData:
         weights=weights,
         row_labels=data.row_labels,
         column_names=data.column_names,
+        _allow_empty=not data.nparams,
     )
 
 
@@ -475,7 +477,7 @@ def _owned_root(candidate: JointRootCandidate) -> JointRootCandidate:
                 )
                 for attempt in stage.attempts
             ),
-            summary=replace(
+            summary=None if stage.summary is None else replace(
                 stage.summary, errors=MappingProxyType(dict(stage.summary.errors))
             ),
         )

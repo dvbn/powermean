@@ -176,6 +176,73 @@ def test_changed_weights_check_the_warm_seed_before_offering_it_to_native(monkey
     )
 
 
+@pytest.mark.parametrize("raises", [False, True])
+def test_declined_tight_offer_retires_with_original_seed(raises, monkeypatch):
+    grouping = encode_blocks([[0, 0, 1, 1]])
+    native = NativeProjection(grouping, ("x",))
+    prepared = prepare_weights(grouping, np.array([3.0, 1.0, 1.0, 3.0]))
+    values = np.array([[1.0], [-1.0], [4.0], [0.0]])
+    controls = SlopeControls(1e-10, 8, True)
+    seed = AbsorptionState(grouping, native.columns, (np.array([[0.0], [2.0]]),))
+    loose_seed = AbsorptionState(
+        grouping, native.columns, (np.array([[0.25], [1.25]]),)
+    )
+    seen = []
+    original = native.slopes
+
+    def offer(solver, matrix, state, **options):
+        seen.append(state)
+        trial = original(solver, matrix, state, **options)
+        if len(seen) == 1:
+            if raises:
+                raise FloatingPointError("controlled refusal after the first solve")
+            return seed
+        if len(seen) == 2:
+            return loose_seed
+        return trial
+
+    monkeypatch.setattr(native, "slopes", offer)
+    first = NativeStep(native, prepared.weights)
+    found, refusal = warm_joint_projection._slopes(
+        first, values, prepared, controls, seed
+    )
+    assert found is not None
+    assert found.converged
+    assert not refusal
+    assert seen[0] is seed
+    assert seen[1] is seed
+    assert seen[2] is loose_seed
+    assert found.diagnostic_passes == (3 if raises else 4)
+    np.testing.assert_allclose(
+        [call.tolerance for call in first.calls],
+        [1e-12, 1e-5, 1e-12],
+        rtol=1e-13,
+        atol=0,
+    )
+
+    later = NativeStep(native, prepared.weights)
+    found, refusal = warm_joint_projection._slopes(
+        later, values, prepared, controls, seed
+    )
+    assert found is not None
+    assert found.converged
+    assert not refusal
+    assert seen[3] is seed
+    assert len(later.calls) == 1
+    assert later.calls[0].tolerance == 1e-5
+
+    other = NativeStep(NativeProjection(grouping, native.columns), prepared.weights)
+    fresh, refusal = warm_joint_projection._slopes(
+        other, values, prepared, controls, seed
+    )
+    assert fresh is not None
+    assert fresh.converged
+    assert not refusal
+    assert len(other.calls) == 1
+    assert other.calls[0].tolerance == first.calls[0].tolerance
+    np.testing.assert_allclose(fresh.residual, found.residual, atol=1e-10, rtol=0)
+
+
 def test_zero_curvature_skips_the_inbound_seed_check_and_uses_cold_fallback(
     monkeypatch,
 ):

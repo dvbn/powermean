@@ -31,6 +31,7 @@ from powermean.fe.absorb_numeric import checked_difference, checked_product
 from powermean.fe.admission_records import WorkLog
 from powermean.fe.certificate_basis import CertificateBasis
 from powermean.inference.absorbed_block_hc import block_composition, block_preflight
+from powermean.inference.absorbed_block_hc import block_with_rows
 from powermean.inference.absorbed_details import typed_details
 from powermean.inference.absorbed_linear import linear_composition, linear_preflight
 from powermean.inference.bread import Bread
@@ -94,7 +95,7 @@ from powermean.solve.absorbed_certificate_point import FreshRows
 from powermean.solve.certificate import outside_convex
 from powermean.solve.compact_matrix import CompactMatrix
 from powermean.systems.identified import IdentifiedState
-from powermean.systems.joint import JointEvaluation
+from powermean.systems.joint import JointEvaluation, JointReplay
 
 # The later release of decision D78: the milestone that owns HAC and Conley.
 NOT_BOUND = "the retained records are not bound to one point, equation and sample"
@@ -263,21 +264,32 @@ def _joint_route(
     retained: RetainedFit, request: HCInferenceRequest, resolved: ResolvedConvention
 ) -> HCCovariance:
     """The retained equation at the certificate's evaluation, then the kernel."""
-    certificate = retained.certificate
-    evaluation = None if certificate is None else certificate.evaluation
+    evaluation = retained.evaluation
     influence = retained.influence
-    if certificate is None or evaluation is None or influence is None:
+    if evaluation is None or influence is None:
         raise _unsupported(request, "a fit without an evaluation of its point")
     _bound(
         _same(evaluation.gamma, retained.theta)
-        and _same(certificate.gamma, retained.theta)
-        and np.array_equal(influence.jacobian, -evaluation.bread)
+        and np.array_equal(influence.jacobian, -(
+            evaluation.information if retained.replay_evaluation is not None
+            and retained.inference.bread == "expected" else evaluation.bread
+        ))
     )
     system = system_of(retained.estimator, retained.sample, precise=retained.represented_point)
     kernel = joint_hc
     method = request.method
     frequency = frequency_of(retained.sample)
     bread = request.bread
+    if isinstance(evaluation, JointReplay):
+        from powermean.inference.hc import _joint_composition, hc_preflight
+
+        matrix, weights = system.active_design, system.active_weights
+        _bound(_same(matrix, evaluation.design) and _same(weights, evaluation.weights))
+        preflight = hc_preflight(matrix, weights, method, resolved, frequency=frequency)
+        return _joint_composition(
+            matrix, weights, evaluation, preflight.applied,
+            frequency=frequency, bread=bread, order=retained.sample.order_scale,
+        )
     if type(evaluation) is not JointEvaluation:
         raise TypeError("evaluation must be a JointEvaluation")
     return kernel(
@@ -293,7 +305,7 @@ def _joint_route(
 
 def _fit_hc(retained: RetainedFit, request: HCInferenceRequest) -> RetainedHC:
     """Answer a named HC request from a certified no-FE fit (module docstring)."""
-    if not retained.certified or retained.theta is None:
+    if not retained.admitted or retained.theta is None:
         raise ValueError("no selected point was certified for this candidate")
     if not retained.keep_influence or retained.influence is None:
         raise SpecificationError(
@@ -302,9 +314,10 @@ def _fit_hc(retained: RetainedFit, request: HCInferenceRequest) -> RetainedHC:
     sample, certificate = retained.sample, retained.certificate
     _bound(
         sample.omega == retained.estimator.mean.omega
-        and certificate is not None
-        and certificate.reported is not None
-        and _same_basis(certificate.reported, sample.order_scale)
+        and (retained.replay_evaluation is not None or (
+            certificate is not None and certificate.reported is not None
+            and _same_basis(certificate.reported, sample.order_scale)
+        ))
     )
     capability = _fit_capability(retained)
     # The dispatcher answers saturated requests without forming an HC engine.
@@ -481,7 +494,8 @@ def _envelope_hc(
         and envelope.accepted
     )
     if point is None or (
-        not linear and (certificate is None or not certificate.accepted)
+        not linear and not (envelope.convergence is not None and envelope.convergence.accepted)
+        and (certificate is None or not certificate.accepted)
     ):
         raise ValueError("no selected point was certified for this candidate")
     if envelope.empty:
@@ -533,55 +547,71 @@ def _envelope_hc(
     sample, order = envelope.sample, envelope.order
     if linear:
         return _linear_hc(envelope, request, capability)
-    assert certificate is not None
-    rows, geometry, design = certificate.rows, certificate.geometry, sample.design
-    if rows is not None and rows._influence_discarded:
-        # the rows of a discarded envelope stay marked whatever its flag says
-        raise SpecificationError(
-            "specification.influence_discarded", {"request": request.label}
+    current = envelope.convergence
+    requested_rows = None
+    if current is not None:
+        assert current.rows is not None and sample.design is not None and order is not None
+        matrix = sample.design.matrix
+        weights = sample.weight_values
+        basis = current.numerical_basis()
+        fresh = current.rows.fresh_rows
+        w = current.fisher
+        if w is None:
+            w = (np.ones(sample.count, dtype=np.float64) if current.rows.variance is None
+                 else evaluate_rows(current.rows.response, current.rows.q,
+                                    variance=current.rows.variance).fisher_curvature)
+        requested_rows, _ = current.influence_rows(envelope, request.bread)
+        observed_hessian = None
+    else:
+        assert certificate is not None
+        rows, geometry, design = certificate.rows, certificate.geometry, sample.design
+        if rows is not None and rows._influence_discarded:
+            # the rows of a discarded envelope stay marked whatever its flag says
+            raise SpecificationError(
+                "specification.influence_discarded", {"request": request.label}
+            )
+        if rows is None or geometry is None or design is None or order is None:
+            raise _unsupported(request, "an absorbed fit without its retained geometry")
+        _bound(
+            order.omega == sample.omega
+            and _same(order.scale, design.scale)
+            and _same_order(order, sample.order_scale)
+            and _same_order(order, point.sample.order_scale)
+            and _same_order(order, certificate.point.sample.order_scale)
+            and point.sample.omega == sample.omega
+            and certificate.point.sample.omega == sample.omega
         )
-    if rows is None or geometry is None or design is None or order is None:
-        raise _unsupported(request, "an absorbed fit without its retained geometry")
-    _bound(
-        order.omega == sample.omega
-        and _same(order.scale, design.scale)
-        and _same_order(order, sample.order_scale)
-        and _same_order(order, point.sample.order_scale)
-        and _same_order(order, certificate.point.sample.order_scale)
-        and point.sample.omega == sample.omega
-        and certificate.point.sample.omega == sample.omega
-    )
-    weights, response = sample.weight_values, rows.response
-    matrix = _bound_design(
-        geometry.design, design.matrix, rows.curvature, rows.variance, sample.omega
-    )
-    q = rows.q
-    _bound(
-        _same(certificate.point.theta, point.theta)
-        and _same(certificate.point.q, point.q)
-        and _same(q, point.q)
-        and _same(rows.weights, weights)
-        and _same(response, sample.problem.response)
-        and rows.frequency == sample.frequency
-    )
-    selected_root = (
-        point.kind == "root"
-        and certificate.point.kind == "root"
-        and outside_convex(rows.variance)
-    )
-    b, c, w = _fresh_rows(
-        response, q, weights, rows.variance, selected_root=selected_root
-    )
-    saved_basis = certificate.basis
-    basis = (
-        saved_basis.numerical_basis()
-        if type(saved_basis) is _OperationalBasisSnapshot
-        else cast("RetainedBasisSnapshot", saved_basis).basis
-    )
-    fresh = FreshRows(b, c, weights, sample.frequency)
-    observed_hessian = _checked_hc_hessian(
-        matrix, basis, fresh, rows, geometry, bread=request.bread
-    )
+        weights, response = sample.weight_values, rows.response
+        matrix = _bound_design(
+            geometry.design, design.matrix, rows.curvature, rows.variance, sample.omega
+        )
+        q = rows.q
+        _bound(
+            _same(certificate.point.theta, point.theta)
+            and _same(certificate.point.q, point.q)
+            and _same(q, point.q)
+            and _same(rows.weights, weights)
+            and _same(response, sample.problem.response)
+            and rows.frequency == sample.frequency
+        )
+        selected_root = (
+            point.kind == "root"
+            and certificate.point.kind == "root"
+            and outside_convex(rows.variance)
+        )
+        b, c, w = _fresh_rows(
+            response, q, weights, rows.variance, selected_root=selected_root
+        )
+        saved_basis = certificate.basis
+        basis = (
+            saved_basis.numerical_basis()
+            if type(saved_basis) is _OperationalBasisSnapshot
+            else cast("RetainedBasisSnapshot", saved_basis).basis
+        )
+        fresh = FreshRows(b, c, weights, sample.frequency)
+        observed_hessian = _checked_hc_hessian(
+            matrix, basis, fresh, rows, geometry, bread=request.bread
+        )
     inherited: str | ConventionValues | ResolvedConvention | None = None
     if envelope.initial_scale is not None:
         if envelope.initial_scale.details is not None:
@@ -597,15 +627,12 @@ def _envelope_hc(
         convention,
         frequency=sample.frequency,
     )
-    found = block_composition(
-        matrix,
-        basis,
-        fresh,
-        w,
-        preflight,
-        bread=request.bread,
-        observed_hessian=observed_hessian,
-    )
+    if requested_rows is None:
+        found = block_composition(matrix, basis, fresh, w, preflight,
+                                  bread=request.bread, observed_hessian=observed_hessian)
+    else:
+        found = block_with_rows(matrix, basis, fresh, w, preflight,
+                                bread=request.bread, influence=requested_rows)
     errors, reported, error = _reported_hc(found, order)
     return RetainedHC(
         request,
@@ -682,10 +709,7 @@ def _cancelled_hc(
         raise _unsupported(
             request, "a fit with a cancelled fixed effect (observed bread only)"
         )
-    initial = envelope._initial
-    resolved = _resolved(
-        request, None if initial is None else initial.applied.convention
-    )
+    resolved = _resolved(request, envelope.initial_convention)
     held = envelope._hc
     if (
         held is not None

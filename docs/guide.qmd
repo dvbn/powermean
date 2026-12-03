@@ -38,7 +38,7 @@ Start with the [first fit](../README.md#a-first-fit), then follow the same three
 
 - [Install Powermean](#install) from PyPI or a local distribution.
 - [Three worked examples](#quick-tour): fit a conditional mean, compare joint and cancelled gravity models, and estimate effects under staggered adoption.
-- [Fit one mean three ways](#model). Use twelve observations to see what PPML, Gamma PML and other working variances estimate. Then choose a power mean, log OLS or an NB2 variance for your outcome.
+- [Choose a conditional mean and working variance](#model). Compare fixed power and NB2 variances, or [estimate the variance with G-PPML](#model--estimate-the-working-variance-with-g-ppml).
 - [Prepare your data and formula](#prepare-data). Specify regressors and interactions, restrict the sample, and account for exposure, offsets or observation weights.
 - [Compare estimation samples](#compare-samples). Find which input rows each fit used, why rows were excluded and how the outcome distribution changed.
 
@@ -67,7 +67,7 @@ Start with the [first fit](../README.md#a-first-fit), then follow the same three
 - [Difference out two fixed effects](#jochmans). Check the extra assumption behind GMM1 and GMM2 before using a complete panel or directed pairs.
 - [Correct coefficient bias](#bias-correction). Compare the short-panel adjustments of Benatia et al. (2026) and the three-way PPML correction of Weidner and Zylkin (2021).
 - [Adjust pair covariance in gravity](#covariance-refinements). See how the covariance adjustment changes an interval for the agreement effect.
-- [Compare with Stata ppmlhdfe](#compare-ppmlhdfe) on the same observations and specification.
+- [Compare with Stata](#compare-ppmlhdfe). Match the specification, sample and inference for PPML or a fixed-power G-PPML comparison.
 - [Run the example scripts](#examples) to reproduce the applications.
 
 ## Reference and help {#read-the-guide--reference-and-help .unlisted}
@@ -92,21 +92,19 @@ Start with the [first fit](../README.md#a-first-fit), then follow the same three
 
 ## Install Powermean {#install}
 
-Use Python 3.12 or later. This guide describes Powermean 0.2.0. See the
-[changelog](../CHANGELOG.md#020) for changes since 0.1.1.
+Use Python 3.12 or later. This guide describes the source tree it accompanies.
 
 ### Install in your analysis environment {#install--install-in-your-analysis-environment}
 
 Install the package from PyPI in the environment where you run your analysis.
 
 ```bash
-python -m pip install --upgrade "powermean>=0.2.0"
+python -m pip install powermean
 python -c "from importlib.metadata import version; print(version('powermean'))"
 ```
 
 A local wheel or source archive installs with `python -m pip install`
-followed by the filename. To install from a source checkout, run
-`python -m pip install .` from its root.
+followed by the filename. From a source checkout, run `python -m pip install .`.
 A wheel name gives its Python version and platform.
 [IOLS installation](#iols-installation) explains the compiled and NumPy-only wheels.
 
@@ -115,6 +113,16 @@ on Linux, macOS and Windows for x86-64 and ARM64. The macOS
 wheels target macOS 15 or later.
 
 The second command prints the installed version. Keep that version with your analysis.
+
+### Match the guide to your installation {#install--match-the-guide-to-your-installation}
+
+An unversioned PyPI install selects a published distribution. Check the
+[published release notes](https://github.com/dvbn/powermean/releases) for
+its available features. To use a feature in a particular source revision,
+install its approved wheel or install from that checkout. Examples using
+`pm.GPPML` require a build that exports that constructor. Preserve the
+source commit and wheel digest along with the version when reproducing a
+checkpoint or development build.
 
 ### Know what the installation needs {#install--know-what-the-installation-needs}
 
@@ -417,6 +425,60 @@ Observations           8         8         8            8
 Standard errors in parentheses.
 Models with different mean orders describe different conditional power means; their coefficients do not estimate one common parameter.
 ```
+
+### Estimate the working variance with G-PPML {#model--estimate-the-working-variance-with-g-ppml}
+
+Set `variance=pm.GPPML()` to estimate a power variance or
+`variance=pm.GPPML(family="nb2")` to estimate NB2 dispersion. For example,
+with columns `y`, `x1` and `x2`:
+
+```python
+power_fit = pm.fit("y ~ x1 + x2", data, omega=1, variance=pm.GPPML())
+nb2_fit = pm.fit(
+    "y ~ x1 + x2", data, omega=1,
+    variance=pm.GPPML(family="nb2", pilot_tau=1.5),
+)
+print(power_fit.provenance.gppml)
+```
+
+Powermean first fits the mean with pilot power `pilot_tau`, which defaults
+to 1 and can be set within `[1, 2]`. For a nonzero mean order, it uses the
+pilot mean and squared residuals of the working response $Z=Y^\omega$.
+The variance stage estimates $h$ and $\lambda$ in $h\mu^\lambda$ for
+a power variance, or $h$ and $j$ in $h\mu+j\mu^2$ for NB2. Here $\mu$
+is the pilot mean of $Z$. NB2 variance iterations can continue from a
+boundary point with positive variance. With $h>0$, the final fit uses
+$\kappa=j/h$. Zero dispersion gives the Poisson working variance. If
+the iterations converge at $h=0$ and $j>0$, the final fit uses the Gamma
+working variance and records $j$ as `quadratic_scale`, with
+`scale=0` and `kappa=None`. A common positive variance multiplier cancels
+from the mean estimating equation.
+
+The mean order stays as requested. The variance stage needs enough
+variation in the pilot mean and at least two informative moment
+coordinates. If fixed effects absorb every slope and the pilot is
+admitted, Powermean reports that pilot and marks the variance unidentified.
+Examine `fit.success` and `fit.provenance.gppml` separately to confirm which
+fit and variance are reported. [G-PPML options and limits](#api--pmgppml) ·
+[Phase-specific validation](#validation--compare-a-multistage-fit)
+
+By default, standard errors and intervals reflect sampling uncertainty in
+the estimated slopes while holding the fitted working variance function fixed.
+Use `adjust_variance=True` in `pm.GPPML()` to propagate uncertainty from
+estimating that function in eligible joint power and interior-NB2 fits,
+including the cross terms from using the same sample for variance and slope
+estimation. The adjustment uses observed bread and an explicit one-way cluster
+declaration. Each independent cluster must contain any relevant short histories
+in full. If the shape contribution vanishes at first order, the fixed-shape
+covariance already suffices.
+
+For power G-PPML, the covariance uses a smooth approximation for the effect
+of the pilot on the held variance moments. The variance fit keeps its Stata
+casts and stopping rule. An eligible opted-in joint fit without a cluster
+declaration reports its matching fixed-shape covariance. The summary and
+covariance metadata disclose the omitted variance-estimation uncertainty.
+When both covariances are available, `with_vcov("fixed_shape")` and
+`with_vcov("estimated_shape")` select them from the same fit.
 
 ### Hold the formulation fixed when you compare weights {#model--hold-the-formulation-fixed-when-you-compare-weights}
 
@@ -800,8 +862,8 @@ stored rows. The gravity example uses a normal reference. Match these
 choices explicitly when comparing intervals across implementations.
 [Small-sample conventions](#options--small-sample-conventions)
 
-In a cancelled or mixed fit the default classification is the cancelled
-groups. `vcov="robust"` there forms, as in a joint fit, the outer products of
+In an ordinary cancelled or mixed fit the default classification is the
+cancelled groups. `vcov="robust"` there forms, as in a joint fit, the outer products of
 the row contributions of the observations a joint fit keeps, with the same
 $N/(N-1)$; at `tau=1`, where the two estimators coincide, it equals the joint
 robust covariance. Proposition 7 of Benatia et al. (2026) establishes the
@@ -816,8 +878,12 @@ can then understate the variance by 5% or more.
 If several cancelled groups form one independent history, cluster at
 that history level when the requested method supports it. Cancellation
 determines the equation and clustering determines how score contributions
-are aggregated for uncertainty. The independent short-group and cell correction arguments in Benatia et al. (2026) each specify their own sampling units.
-[Benatia et al. (2026), §5.2 and Appendix C.2](#references)
+are aggregated for uncertainty. An explicit `bias_correction="cell"` uses
+the same sampling pairs for the correction and its default raw covariance.
+It declares independence when no sampling label is supplied. The retained
+`with_vcov("cell_raw")` view is available even after
+`keep_influence=False`.
+[Cell correction](#bias-correction--correction-with-cell-dependence) · [Benatia et al. (2026), §5.2 and Appendix C.2](#references)
 
 ### Read uncertainty on the right scale {#uncertainty--read-uncertainty-on-the-right-scale}
 
@@ -1163,8 +1229,8 @@ fewer rows than you supplied, [inspect the estimation sample](#results--inspect-
 | `with_vcov(spec)` | A separate result view whose uncertainty uses the requested covariance. Both calls reuse the fitted point. [Recompute uncertainty](#results--recompute-uncertainty-from-stored-information) |
 | `confint(level=0.95)` | A DataFrame with `lower` and `upper`. |
 | `tidy(level=0.95)` | Coefficients and uncertainty in one table. |
-| `summary(level=0.95)` | Text summary, displayed with `print(result.summary())`. |
-| `predict(data=None, type="power_mean")` | Fitted conditional power means, fixed-effect levels or response residuals. Replacement covariates are supported for fitted means. |
+| `summary(level=0.95)` | Estimator, sample, active standard errors, convergence and coefficients, displayed with `print(result.summary())`. |
+| `predict(data=None, type="power_mean")` | Fitted conditional power means, expected-outcome predictions, fixed-effect levels or response residuals. Replacement covariates are supported for both prediction targets. |
 | `influence(unit="sampling")` | Retained first-order contributions by sampling unit and coefficient. A cancelled result gives one row per cancelled group by default. Use `unit="row"` for contributions indexed by original row position. |
 | `fixef()` | Joint FE: normalized estimated levels. Cancelled and two-way GMM: includes ex-post recovered levels. Available for fits with fixed effects. |
 | `effect`, `effects`, `contrast` | Proportional changes on the fitted conditional power mean; see [below](#results--proportional-effects-contrasts-and-tests). |
@@ -1187,10 +1253,9 @@ request whose factor or reference reads one: HC1's `N/(N-K)`, the factors
 counts the absorbed effects as `fixest` and `pyfixest` do by default, the
 levels less one per further block, or by their exact rank with
 `absorbed_count="exact"`. On the same requests, and only there,
-`provenance.covariance["absorbed_count"]` names the count, `summary()` prints
-one line on it and `etable` adds the row "Absorbed count"; a request that reads
-no count, such as the default `"stata"` robust one, shows none, as the tables
-of `fixest` and `pyfixest` show no count.
+`provenance.covariance["absorbed_count"]` names the count and `etable` adds
+the row "Absorbed count". The row appears for requests that use a parameter
+count.
 
 ### Inspect the estimation sample {#results--inspect-the-estimation-sample}
 
@@ -1221,8 +1286,8 @@ that fit's rows. [Descriptive table calls](#tables--describe-data-and-treatment-
 | `source`, `grouping`, `cancelled_name`, `retained_names`, `accounting` | Where available on FE views, source and retained grouping records, the chosen cancellation block, the estimated blocks and the cancellation accounting. |
 
 `sample.grouping` can expose block `names` and `n_levels` on retained rows.
-Use the [joint summary](#results--fixed-effect-block-counts-in-the-summary) for the
-per-block redundancy and nesting report.
+See [fixed effects in the summary](#results--fixed-effects-in-the-summary) for the
+role of each block.
 
 ### Read the estimator and diagnostics {#results--read-the-estimator-and-diagnostics}
 
@@ -1240,7 +1305,11 @@ interpret the result. The record can also include `carried_files`.
 Optional entries depend on the fit type. [Worked diagnostics](#reuse-a-fit--read-diagnostics-and-covariance)
 
 `fit.certificate` contains the numerical assessment when the route supplies
-one. Read it with the reported status and separate coverage label.
+one under `certification="full"`. By default, `fit.success` reports result admission,
+the status is `"converged"`, and `fit.provenance.convergence` describes the native
+rule and fresh original equations. No full certificate is formed. Read either
+policy with the separate coverage label; convergence is not a proof of existence
+or a strict minimum. [Certification option](#options--convergence-and-certification)
 [Numerical assessment](#numerical-methods--what-the-convergence-assessment-checks)
 
 ### Export tables {#results--export-tables}
@@ -1342,6 +1411,7 @@ reference. A corrected FE result adds the columns `uncorrected` and `bias`.
 | What do you want? | Python call | What you get |
 | --- | --- | --- |
 | Fitted values | `fit.predict()` | One conditional power mean per retained observation, in fitting order. |
+| Expected outcome | `fit.predict(type="expected_outcome")` | An original-response FE calibration for nonlinear FE fits. On log-OLS and no-FE fits it returns the fitted power mean. |
 | Residuals | `fit.predict(type="residual")` | One observed minus fitted response per retained observation, on the scale used for estimation. |
 | Fixed effects | `fit.fixef()` or `fit.predict(type="fixed_effects")` | A dictionary keyed by fixed-effect term. Each Series has one log-scale value per level. |
 | Fitted values at other covariates | `fit.predict(new_data)` | A Series indexed like `new_data`. With fixed effects, change the covariates on the retained rows. |
@@ -1350,6 +1420,37 @@ At `omega=1`, fitted values and residuals are in outcome units. At
 `omega=0`, the fitted value is the geometric mean and the residual is on
 the log scale. At any other order, `predict()` gives the conditional power
 mean $m$ and the residual is $Y^\omega-m^\omega$.
+
+For an absorbed nonlinear fit, prediction uses the fitted working variance on
+the requested outcome scale. The default and residuals use the response
+$Y^\omega$ from estimation. `type="expected_outcome"` uses the original response
+$Y$ at the reported slopes. A matching fitted index is reused. When recovery
+is needed, Powermean holds the slopes fixed and calibrates the full fixed-effect
+design to that response. The recovery starts from a compatible retained
+index when available. Otherwise it uses retained effects where available
+and starts the remaining effects from group outcome means adjusted for
+the fixed slope and offset index. The fit and its covariance views share
+each recovered index for subsequent predictions. After log-OLS, the
+raw-outcome view exponentiates the retained linear fitted index, which
+gives a geometric mean. Without fixed effects, both prediction types evaluate the fitted
+power-mean formula. This is an arithmetic conditional mean only at
+`omega=1`. At other nonzero orders it is the corresponding
+conditional power mean. A separate retransformation model is needed to
+obtain an arithmetic mean from log-OLS. Both spellings return a Series
+named `expected_outcome`. `type="raw_outcome"` is an alias.
+
+At a variance power outside `[1, 2]`, a new recovery takes one bounded
+local stationary solve from the initialized index. Different starts can
+lead to different stationary points. For a new profile, the returned
+Series records the start, equation check, and sweep budget in
+`attrs["calibration"]`.
+
+At order one, both prediction targets and the residuals use the same index.
+In cancelled and mixed PPML, this balances the PPML group totals. For
+cancelled and mixed fits, `fixef()` reports the paper's arithmetic
+cancelled-scale functional, which can differ from the effects used in
+prediction. Counterfactual calls on the retained rows hold the calibrated
+effects fixed and apply the fitted slopes to the replacement covariates.
 
 #### Predict from a cancelled Gamma fit {#results--predict-from-a-cancelled-gamma-fit}
 
@@ -1378,33 +1479,21 @@ print(pd.DataFrame({"Sales": rows["sales"], "Fitted": fitted,
                     "At higher price": higher, "Residual": residuals}).head(3).round(2))
 ```
 
-```text
-   Sales  Fitted  At higher price  Residual
-0     10   10.19             8.64     -0.19
-1      8    8.26             7.01     -0.26
-2     12   11.42             9.69      0.58
-```
-
-In 2022, firm A sold 10 units. The model fits 10.19 at its observed price
-and 8.64 at the higher price, holding the firm's recovered effect and
-the 2022 effect fixed.
-
-The fit estimates the price slope and year effects after cancelling the
-firm effects. It recovers one scale for each firm from its observed sales.
-To look up a particular firm or year, index the Series by its label.
+The higher-price column uses the same calibrated firm-and-year index
+as the fitted column. To inspect the separately reported effects and
+the arithmetic firm scale, index the returned Series by its label.
 
 ```python
-effects = fit.predict(type="fixed_effects")
-print(round(effects["firm"].loc["A"], 3), round(effects["year"].loc[2022], 3))
-# 4.102 -0.133
-
-firm_and_year = rows["firm"].map(effects["firm"]) + rows["year"].map(effects["year"])
+effects = fit.fixef()
+print(effects["firm"].loc["A"], effects["year"].loc[2022])
+print(effects["firm"].attrs["cancelled_recovery"]["scale"])
 ```
 
-`firm_and_year` is the combined fixed-effect contribution for each row.
-Here the fitted mean is `exp(price * slope + firm_and_year)`. The separate
-firm and year values depend on the normalization. With only three sales
-observations per firm the recovered firm effects can be noisy.
+The individual values describe the reporting normalization and the
+arithmetic scale of the cancelled firm effect. With only three sales
+observations per firm the recovered levels can be noisy. Use
+`fit.predict()` for the fitted-variance calibration of the combined
+index.
 [How each method obtains fixed effects](#results--fixed-effect-results) ·
 [Prediction after a bias correction](#results--corrected-results)
 
@@ -1440,7 +1529,10 @@ request metadata in `.attrs`. Use
 The certificate still describes the covariance requested at fitting.
 On a cancelled or mixed fit, `"robust"` is the observation-level covariance
 with the joint fit's counts, and `{"cluster": "<cancelled block>"}` is the
-group-level sandwich that the fit uses without a request.
+group-level sandwich used by ordinary cancelled and mixed fits by
+default. For a fit with cell correction, `fit.with_vcov("cell_raw")`
+selects the retained raw C.5 covariance and preserves the corrected
+slopes. This view is available after `keep_influence=False`.
 Report the view with `pm.etable(robust, uncertainty="ci")`.
 [Worked covariance example](#reuse-a-fit--inspect-a-fit-and-change-its-covariance)
 
@@ -1462,17 +1554,18 @@ legacy full-frame rule under `ssc="stata"`; `fixest` under `psd="fixest"`), and
 `covariance.indefinite` is issued if the modern slope-block replacement leaves
 the final reported matrix indefinite. With `psd="none"`, negative diagonal
 entries leave the corresponding standard errors `NaN`. The fit's own request is
-answered from its stored record, even after `keep_influence=False`; another
-request needs the stored contributions and is refused once they are discarded.
+answered from its stored record, even after `keep_influence=False`.
+A request that needs fresh influence contributions is refused once those
+contributions are discarded.
 FE results refuse the `ssc=` and `bread=` keywords.
 [Inference](#uncertainty--other-covariance-methods-and-their-availability)
 shows call recipes.
 
 ### Proportional effects, contrasts and tests {#results--proportional-effects-contrasts-and-tests}
 
-These methods derive targets from one certified point and its active
-covariance. They do not refit, recover fixed effects or change `tidy()`.
-An uncertified result withholds them, as it withholds `se()`.
+These methods use the reported coefficients and active covariance of an accepted
+fit. They work with either convergence policy and reuse the fitted result. A
+failed fit withholds these methods and `se()`.
 
 | Call | Reports |
 | --- | --- |
@@ -1561,11 +1654,9 @@ and in level order. Effects for linearly dependent columns are set to zero.
 The normalization preserves the fitted index and `predict()` returns in-sample
 fitted values.
 
-For cancelled fits, `fixef()` returns the retained blocks and the recovered
-cancelled block described below. `predict()` uses the same recovery across
-supported working variances. A retained all-zero group gives zero fitted
-means and a missing log effect. The prediction's `zero_boundary_rows` attribute
-lists boundary rows by position within the retained sample.
+For cancelled fits, `fixef()` returns the retained blocks and the arithmetic
+cancelled effect described below. `predict()` calibrates the combined effect
+index using the fitted working variance on the retained rows.
 
 For two-way GMM, post-estimation recovery holds the GMM slopes fixed and fits
 only the two effect blocks by PPML at the slope index. The fitted means match
@@ -1575,62 +1666,13 @@ its fitted mean is zero. An unsupported level has a missing effect. In each
 component of the positive support, the first supported column effect is
 normalized to zero.
 
-#### Fixed-effect block counts in the summary {#results--fixed-effect-block-counts-in-the-summary}
+<a id="fixed-effect-block-counts-in-the-summary"></a>
 
-For a successful joint fit, `print(fit.summary())` reports the number of
-levels of each block on the fitted rows, the redundant levels, and nesting
-in a cluster dimension of the active covariance. A block is nested when
-each of its levels lies in one cluster of that dimension. Reported nested
-blocks count as fully redundant in this display. Changing the active
-covariance can change the nesting calculation. With multiple cluster dimensions,
-the summary names the first matching dimension in request order.
+#### Fixed effects in the summary {#results--fixed-effects-in-the-summary}
 
-For three or more nonnested blocks the later entries can be pairwise lower
-bounds. The covariance's `K` and `rank` have their own request-specific
-definitions above. In the [gravity summary](#first-fit--fit-with-three-fixed-effect-blocks),
-the three-block design has a nested pair block. This small example leaves
-all three blocks nonnested and shows how the summary labels the bound.
-
-```python
-import pandas as pd
-import powermean as pm
-
-cells = [("A1", "B2", "C1"), ("A1", "B1", "C2"), ("A2", "B2", "C2")]
-data = pd.DataFrame(
-    [
-        (a, b, c, x, y + x * (1 + (i * i + 3 * i) % 7))
-        for i, (a, b, c) in enumerate(cells)
-        for x in (0, 1)
-        for y in (3 + i % 2, 6 + i % 3, 10 - i % 3)
-    ],
-    columns=["a", "b", "c", "x", "y"],
-)
-fit = pm.fit(
-    "y ~ 0 + x | a + b + c", data, omega=1, tau=1,
-    cancel=None, bias_correction=False, vcov="robust", ssc="regression",
-)
-print(fit.summary())
-```
-
-```text
-powermean
-====================================================================================
-PPML (omega = 1, tau = 1)
-Fixed effects: a (estimated), b (estimated), c (estimated)
-Observations: 18 of 18 input rows (none dropped)
-Status: verified; certified: True
-Coverage: unique_root (BBP prop:iols-exact-sample-root)
-------------------------------------------------------------------------------------
-          coef.   std. err.        t    P>|t|    [95% conf. interval]
-------------------------------------------------------------------------------------
-x        0.4169      0.1781     2.34    0.035      0.0350      0.7988
-------------------------------------------------------------------------------------
-Fixed-effect block counts (fitted rows, active covariance)
-  a: levels=2, redundant=0 (exact), nested in=none
-  b: levels=2, redundant=1 (exact), nested in=none
-  c: levels=2, redundant=1 (pairwise lower bound), nested in=none
-```
-
+The printed summary identifies the fixed-effect blocks and how the model
+handles them. Use `fit.provenance.covariance` for the parameter count and rank
+used by the active inference convention, where available.
 
 #### Recovered cancelled effects {#results--recovered-cancelled-effects}
 
@@ -1655,8 +1697,8 @@ is `v` centered within the group, its `log_scale`, a `status` and a
 after a short-group or cell correction, its reporting point. The package
 reports these group values without standard errors. When the number of
 observations per group stays small, an individual effect can remain noisy
-even when the slope is well estimated. Fitted means and counterfactuals
-hold these recovered scales fixed.
+even when the slope is well estimated. Counterfactual predictions hold the
+separately calibrated prediction index fixed.
 
 Inspect the fitted levels and recovered scales after following the
 [short-panel example](#cancellation):
@@ -1688,10 +1730,13 @@ the uncorrected coefficients and estimated bias. Confidence intervals are
 centered on the corrected coefficients. The numerical certificate and the
 first-order covariance use the original estimating root.
 
-After the coefficient correction of Weidner and Zylkin (2021), both
-`predict()` and `fixef()` use the original slopes and effects. After a
-short-group or cell correction, a cancelled fit uses the corrected reporting
-point to predict and to recover fixed effects. [Details of the corrections](#experimental-fe--coefficient-corrections) · [Weidner and Zylkin (2021)](https://doi.org/10.1016/j.jinteco.2021.103513)
+After a supported coefficient correction, `predict()` uses the corrected
+reported slopes, with the combined fixed-effect index recovered at those
+slopes when they differ from the original root. The reported individual
+effects have their own interpretation. Joint fits and WZ-corrected
+cancelled fits report the original effects from `fixef()`. Cancelled and
+mixed BBP fits report the retained effects at their BBP reporting point and
+the arithmetic cancelled scale. [Details of the corrections](#experimental-fe--coefficient-corrections) · [Weidner and Zylkin (2021)](https://doi.org/10.1016/j.jinteco.2021.103513)
 
 The FE retained backends have additional recomputation paths for named HC,
 cluster and WZ-adjusted requests. Each requires the relevant retained
@@ -1745,7 +1790,7 @@ numeric columns and skip their grouping, treatment and weight inputs.
 | `pm.summary_statistics(data, vars=None, **options)` | One row per variable with the usable and missing counts, mean, standard deviation and quantiles. For nonnegative variables it also reports the zero share and the mean among positive values. |
 | `pm.balance_table(data, treatment, vars=None, **options)` | Covariate means by arm, differences from the control, standard errors, p-values and standardized differences. The numeric frame also holds arm counts and standard deviations. |
 | `pm.balance_regression(data, treatment, vars=None, **options)` | Regresses treatment status on the listed covariates. It reports coefficients with standard errors, the joint test, its p-value and the fitted sample. Each noncontrol arm has its own comparison with the control. With `continuous=True`, it instead regresses the dose itself on the covariates. |
-| `pm.outcome_table(data, outcomes, treatment, **options)` | One row per nonnegative outcome and mean order. Reports zero shares, means and positive-outcome means by arm and unadjusted proportional differences from the control with intervals. The numeric frame is indexed by outcome and order. |
+| `pm.outcome_table(data, outcomes, treatment, **options)` | One row per nonnegative outcome and mean order. Each panel shows means of the transformed outcome by arm and a proportional difference with its interval on that panel's support. Arm counts and zero shares appear in the headings. The numeric frame is indexed by outcome and order. |
 
 Use the original promotion data with the price-adjusted fit to describe its
 retained rows.
@@ -1866,9 +1911,14 @@ two complete regressor settings or `fit.nlcom()` for a coefficient expression.
 | `table.to_html()` | An HTML table. In a notebook, displaying the object uses its HTML representation. |
 | `table.to_latex(booktabs=True, floating=True, label=None)` | A LaTeX table. Set `floating=False` for a standalone tabular and `booktabs=False` to use ordinary rules. |
 
-The formatted exports use the same displayed cells. Use the numeric frame
-for calculations and save model coefficients and covariance from the fitted
-result for further inference. [Worked exports](#reuse-a-fit--export-tables)
+Formatted Powermean tables and result frames include a short citation note,
+“Benatia et al. (2026).” Regression summaries and `etable` add the method
+citation for G-PPML, Jochmans, or a Weidner–Zylkin adjustment when applicable.
+The note appears below the data in the console and in HTML, LaTeX and Markdown
+exports. Numeric frames retain the
+note in `attrs["table_note"]`; CSV exports contain the data cells. Use
+the numeric frame for calculations and save model coefficients and covariance
+from the fitted result for further inference. [Worked exports](#reuse-a-fit--export-tables)
 
 # Fixed effects {#fit-a-model}
 
@@ -2062,7 +2112,7 @@ A cancelled block with fewer than 30 groups and more than 100 rows per group
 on average issues a `CoverageWarning` that names the block and suggests
 an alternative; the fit is computed as requested, and it can be slow.
 
-Without `vcov`, a cancelled fit clusters on the cancelled groups, because
+Without a covariance or cell correction request, a cancelled fit clusters on the cancelled groups, because
 that is the form Proposition 7 establishes. `vcov="robust"` is the
 observation-level covariance, defined as in a joint fit: at `tau=1` it equals
 the joint fit's robust covariance. With short groups it understates the
@@ -2087,11 +2137,11 @@ see the sample and cluster count used for your fit.
 
 ### Use the cancelled result {#cancellation--use-the-cancelled-result}
 
-To predict sales for a year in the panel, Powermean combines the price
-slope, the estimated year effect and the firm scale recovered from that
-firm's sales. `cancelled_gamma.predict()` gives fitted sales for every
-retained row. `cancelled_gamma.fixef()["firm"]` gives one recovered log
-effect per firm. With only four years per firm, these levels can be noisy.
+`cancelled_gamma.predict()` gives fitted sales for every retained row
+using the fitted Gamma variance to calibrate the combined firm-and-year
+index at the reported price slope. `cancelled_gamma.fixef()["firm"]`
+reports the separate arithmetic cancelled effect for each firm. With
+only four years per firm, these levels can be noisy.
 [Predict sales at a higher price](#results--predict-from-a-cancelled-gamma-fit) ·
 [How the firm scale is recovered](#results--recovered-cancelled-effects)
 
@@ -2189,26 +2239,6 @@ fit = pm.fit(
     vcov={"cluster": "pair"},
 )
 print(fit.summary())
-```
-
-```text
-powermean
-====================================================================================
-PPML (omega = 1, tau = 1)
-Fixed effects: pair (estimated), exporter^year (estimated), importer^year (estimated)
-Observations: 1056 of 1056 input rows (none dropped)
-Status: verified; certified: True
-Coverage: unique_root (BBP prop:iols-exact-sample-root)
-------------------------------------------------------------------------------------
-                  coef.   std. err.        z    P>|z|    [95% conf. interval]
-------------------------------------------------------------------------------------
-agreement        0.4315      0.0563     7.66    0.000      0.3210      0.5419
-------------------------------------------------------------------------------------
-Fixed-effect block counts (fitted rows, active covariance)
-  pair: levels=132, redundant=132 (exact), nested in=pair
-  exporter^year: levels=96, redundant=1 (exact), nested in=none
-  importer^year: levels=96, redundant=8 (exact), nested in=none
-Nested blocks count as fully redundant in these block counts.
 ```
 
 The console summary shows the estimator, the three jointly estimated blocks,
@@ -3014,9 +3044,10 @@ powermean
 GPML (omega = 1, tau = 2)
 Fixed effects: firm (cancelled), year (estimated)
 Observations: 384 of 384 input rows (none dropped)
-Status: verified; certified: True
+Status: converged; certified: False
 Coverage: unique_root (BBP prop:fe-fixed-design)
-BBP-corrected reported coefficients; certificate and first-order inference at the uncorrected estimating root.
+Solver convergence rule met; original equations re-evaluated; one more Newton step checked; full certification not requested
+BBP-corrected reported coefficients; first-order inference at the uncorrected estimating root.
    uncorrected      bias  estimate
 0    -0.311998 -0.001029  -0.31097
 ------------------------------------------------------------------------------------
@@ -3024,6 +3055,7 @@ BBP-corrected reported coefficients; certificate and first-order inference at th
 ------------------------------------------------------------------------------------
 price_index       -0.3110      0.0428    -7.27    0.000     -0.3948     -0.2272
 ------------------------------------------------------------------------------------
+Note: SEs cluster on `firm` (BBP Prop. 7); vcov='robust' is observation-level.
 ```
 
 The reported coefficient is the uncorrected coefficient minus estimated
@@ -3033,12 +3065,47 @@ Benatia et al. (2026) assume independent pair histories and dense support, such 
 off-diagonal pairs. A working variance other than PPML requires its own
 cancelled equation and the corresponding conditional moment.
 
-The separate `"cell"` option uses the cell form of the correction. Its
-feasible cancelled version additionally needs growing cancellation
-groups to recover scales uniformly and the stated dependence and
-information conditions. A short-pair panel does not gain that justification
-from software acceptance. Powermean supplies these coefficient corrections on
-cancelled fits. [Benatia et al. (2026), equations (5.5)–(5.7), the three-way panel remark and Appendix C.2](#references)
+### Correction with cell dependence {#bias-correction--correction-with-cell-dependence}
+
+Use `bias_correction="cell"` for eligible joint, cancelled and mixed fits.
+Choose sampling labels based on which observations can share residual
+shocks, conditional on the complete design and fixed effects. The
+cancellation group identifies a nuisance scale in the estimating equation.
+The sampling labels determine the pairs used in both C.5 contractions.
+
+The first fit below declares conditional row independence. The second
+declares that rows can share shocks within a survey cluster. For two
+sampling dimensions, pass `cluster=["origin", "destination"]`. Two rows
+are paired if either label matches, and pairs in both dimensions enter
+once. A single interaction label `cluster="origin^destination"` instead
+pairs rows only when both labels match.
+
+```python
+independent = pm.fit(formula, data, bias_correction="cell")
+clustered = pm.fit(
+    formula, data, bias_correction="cell", cluster="survey_cluster"
+)
+print(clustered.sample.nobs)
+print(clustered.vcov("cell_raw").attrs["sampling_labels"])
+```
+
+The default covariance is the raw C.5 covariance used by the correction at
+the uncorrected root. A common small-sample factor can scale the reported
+covariance, and separately requested inference can supply its own view.
+`with_vcov("cell_raw")` recovers the raw view with the same corrected
+coefficients. A negative diagonal of the raw covariance yields a missing
+standard error.
+
+The paper's cell result imposes dependence, information and moment
+conditions, including bounded degree for the cell dependence graph. For
+the feasible cancelled version it also requires growth of the cancellation
+groups sufficient for uniform recovery of their scales. The number of
+sampling clusters, the number of neighbors per row, and cancellation
+group size are separate quantities. Software acceptance and a particular
+finite group size do not establish those asymptotic conditions. The bias
+adjustment estimates a leading term and can increase realized error in an
+individual sample.
+[Benatia et al. (2026), equations (5.5)–(5.7) and Appendix C.2](#references)
 
 ### WZ for three-way PPML gravity {#bias-correction--wz-for-three-way-ppml-gravity}
 
@@ -3067,40 +3134,17 @@ wz_slope = pm.fit(
     bias_correction="wz",
     vcov={"cluster": "pair", "adjustment": "none"},
 )
-print(wz_slope.summary())
+print(wz_slope.tidy()[["uncorrected", "bias", "estimate", "std_error"]])
 ```
 
-```text
-powermean
-====================================================================================
-PPML (omega = 1, tau = 1)
-Fixed effects: pair (estimated), exporter^year (estimated), importer^year (estimated)
-Observations: 1056 of 1056 input rows (none dropped)
-Status: verified; certified: True
-Coverage: unique_root (BBP prop:iols-exact-sample-root)
-WZ-corrected reported coefficients; certificate and first-order inference at the uncorrected root.
-Fixed effects and predictions remain original, uncorrected estimating-root outputs.
-   uncorrected      bias  estimate
-0     0.431455 -0.003962  0.435417
-------------------------------------------------------------------------------------
-                  coef.   std. err.        z    P>|z|    [95% conf. interval]
-------------------------------------------------------------------------------------
-agreement        0.4354      0.0563     7.73    0.000      0.3250      0.5459
-------------------------------------------------------------------------------------
-Fixed-effect block counts (fitted rows, active covariance)
-  pair: levels=132, redundant=132 (exact), nested in=pair
-  exporter^year: levels=96, redundant=1 (exact), nested in=none
-  importer^year: levels=96, redundant=8 (exact), nested in=none
-Nested blocks count as fully redundant in these block counts.
-```
-
-For this draw the slope rises by about 0.004. `tidy()`, intervals and
-coefficient contrasts use the corrected point, with the requested
-covariance evaluated at the original root. After a WZ correction,
-`fixef()` and joint in-sample predictions remain at that root, as their
-metadata indicate. The correction works on unweighted built-in PPML with
-the three specified blocks, observed bread and the covered sample and
-normalization. See the [exact WZ requirements](#experimental-fe--coefficient-corrections)
+`tidy()` gives the uncorrected slope, estimated bias and corrected slope.
+Intervals and coefficient contrasts use the corrected point with covariance
+evaluated at the original root. For prediction Powermean holds the reported
+slopes fixed and recovers the combined index where needed. `fixef()`
+continues to report the individual effects from the original root. The
+correction works on unweighted built-in PPML with the three specified blocks,
+observed bread and the covered sample and normalization. See the
+[exact WZ requirements](#experimental-fe--coefficient-corrections)
 before using it on a different panel.
 
 [Covariance refinements](#covariance-refinements) runs the separate WZ
@@ -3162,7 +3206,7 @@ Observations                1,056          1,056                  1,056
 -----------------------------------------------------------------------------------
 Entries are 100 (exp(b) - 1) for each reported coefficient coordinate; not a standalone regressor change.
 95% confidence intervals in brackets, transformed from the coefficient interval.
-Corrected coefficients are reported with first-order inference at the certified uncorrected root.
+Corrected coefficients are reported with first-order inference at the uncorrected root.
 ```
 
 The ordinary and covariance-only columns report the same agreement effect.
@@ -3256,6 +3300,27 @@ Cluster on the directed pair. In other designs, use
 `offset="log_duration"` or `exposure="duration"` to enter a known scale,
 when the formulation supports it. [ppmlhdfe syntax](https://scorreia.com/help/ppmlhdfe.html)
 
+### Match a fixed power in gppmlhdfe {#compare-ppmlhdfe--match-a-fixed-power-in-gppmlhdfe}
+
+At order one, compare a joint `pm.fit(..., omega=1, tau=1.5)` with
+`gppmlhdfe` using `lambda(1.5)`, the same absorbed blocks and a matched
+inference convention. At nonzero orders other than one, pass the working
+response $Y^\omega$ to Stata. Multiply the log offset by $\omega$ or raise the
+exposure to $\omega$. Convert Stata's slopes and covariance to
+Powermean's reported scale by dividing by $\omega$ and $\omega^2$,
+respectively. Divide standard errors by $|\omega|$.
+
+`pm.GPPML()` estimates the power from a pilot before fitting the final
+mean. A `gppmlhdfe` call at a supplied `lambda()` compares the last
+stage only. The full power comparison also matches the pilot and
+variance-moment fit. For a cancelled or mixed adaptive fit, form the
+working means using the pilot's arithmetic cancelled scale and the
+uncorrected pilot index on those rows. Public `predict()` uses its own
+fitted-variance calibration. Validate the NB2 moment stage separately
+from a fixed-dispersion mean fit.
+[Adaptive working variance](#model--estimate-the-working-variance-with-g-ppml) ·
+[Stata G-PPML commands](https://github.com/ekwonomist/gppml)
+
 ### Check the sample and uncertainty {#compare-ppmlhdfe--check-the-sample-and-uncertainty}
 
 Check used rows, singleton and separated observations, excluded regressors,
@@ -3263,7 +3328,11 @@ offsets and weights. The fixed-effect interface uses unit
 observation multipliers. Compare coefficients and fitted values at the
 same numerical accuracy. For uncertainty, also match the cluster
 classification, treatment of absorbed degrees of freedom, small-sample
-factor and reference distribution. [Powermean conventions](#options--small-sample-conventions)
+factor and reference distribution. Match the observed or expected bread
+as well. Ordinary and joint fixed-effect covariance requests support
+`bread="expected"` within their documented domains.
+[Powermean conventions](#options--small-sample-conventions) ·
+[Bread and covariance options](#options--fit-and-inference-arguments)
 
 Coefficient correction and WZ covariance adjustment are additional
 requests with their own domains. Use the same adjustment, or compare the
@@ -3370,12 +3439,41 @@ order or equation.
 
 `pm.NB2(kappa=1.0)` returns a working variance `m + kappa*m**2`.
 Pass `variance=pm.NB2(kappa=0.5)` in place of `tau`. The fit holds the
-finite, nonnegative `kappa` fixed. Read `.kappa` or call `.to_dict()`
-to inspect the choice. Given `q = log(m)`, the variance object also
+finite, nonnegative `kappa` fixed. At `kappa=0`, the fit uses the Poisson
+working variance and convergence units and reports the requested NB2
+variance. Read `.kappa` or call `.to_dict()` to inspect the choice.
+Given `q = log(m)`, the variance object also
 provides `log_value(q)` for the log working variance, `elasticity(q)` for
 the derivative of log variance with respect to log mean, and
 `elasticity_derivative(q)` for its derivative with respect to `q`.
 [Working variances](#model--set-weights-in-the-estimating-equation)
+
+#### `pm.GPPML()` {#api--pmgppml}
+
+`pm.GPPML(family="power", pilot_tau=1.0, adjust_variance=False)` is a variance
+request for `pm.fit(..., variance=...)` or `prepared.fit(variance=...)`. The family
+is `"power"` or `"nb2"`. Supply a finite pilot power within `[1, 2]`.
+Use Newton at a nonzero mean order and omit a separate `tau`. Joint,
+cancelled and mixed fixed-effect fits use unit multipliers. No-FE
+G-PPML accepts frequency weights.
+
+Use `fit.provenance.gppml` for the pilot status, fitted variance parameters,
+and stage iteration and timing fields when available. `fit.estimator`
+identifies the working variance of the reported mean fit. At the NB2
+Gamma endpoint, the stage record reports `variance_quadratic_boundary`,
+`scale=0`, a positive `quadratic_scale` and `kappa=None`.
+Use `fit.provenance.status` and `fit.success` to check the reported fit.
+An effects-only fixed-effect fit can return a usable pilot with
+`variance_status="variance_unidentified"`, `variance_steps=0` and no
+estimated variance parameters. For other refused variance stages,
+`on_failure="return"` exposes the variance diagnostics.
+
+The default covariance measures slope sampling uncertainty while holding
+the fitted working variance function fixed. Set `adjust_variance=True` to
+include the contribution from variance estimation and the same-sample
+cross terms for eligible joint power and interior-NB2 fits. The power covariance
+uses a smooth approximation for the pilot derivative.
+[Variance estimation](#model--estimate-the-working-variance-with-g-ppml)
 
 #### `pm.ssc()` {#api--pmssc}
 
@@ -3458,7 +3556,9 @@ using retained information.
 result view whose standard errors, intervals, tables, effects and
 tests use the requested covariance at the same fitted point. With
 fixed effects, supply only `spec` to either method. Put any supported
-`ssc` or `bread` override inside the request mapping.
+`ssc` or `bread` override inside the request mapping. A cell-corrected
+fit can use `"cell_raw"` with either method to read its matched raw C.5
+covariance.
 [FE covariance options](#options--fixed-effect-options) · [Worked change of covariance](#reuse-a-fit--inspect-a-fit-and-change-its-covariance)
 
 ##### `influence()` {#api--influence}
@@ -3543,12 +3643,20 @@ of `q` per restriction row.
 ##### `predict()` {#api--predict}
 
 `fit.predict(data=None, *, type="power_mean")` returns a Series of fitted
-conditional power means. Use `type="fixed_effects"` to extract the block
+conditional power means. On nonlinear fixed-effect fits,
+`type="expected_outcome"` uses the original response when recovering the
+combined fixed-effect index at the reported slopes. Non-FE fits and
+log-OLS reuse their fitted mean formula for this view. For a fit without
+fixed effects, the returned mean is arithmetic at `omega=1` and is the
+fitted power mean at other orders. Log-OLS exponentiates its linear
+fitted index to give the geometric mean. The returned Series is named
+`expected_outcome` with either spelling. `type="raw_outcome"` is an alias.
+Use `type="fixed_effects"` to extract the block
 Series returned by `fixef()`, or `type="residual"` for response residuals
 on the fit's estimating scale. Both use the original fit sample.
 For fixed-effect counterfactuals, pass replacement covariates in the
-retained row order and keep the index. Slopes, offsets and fixed effects
-come from the fit. Fits without fixed effects also accept compatible new
+retained row order and keep the index. The counterfactual holds the
+selected target's fixed-effect index and the original offsets fixed. Fits without fixed effects also accept compatible new
 rows.
 [Prediction](#results--prediction-and-retention) · [Worked prediction](#reuse-a-fit--inspect-predictions-and-influence-contributions)
 
@@ -3580,13 +3688,19 @@ working variance. Use `fit.estimator.to_dict()` for the resolved settings.
 ##### `certificate` {#api--certificate}
 
 `fit.certificate` gives the numerical assessment when the route produces
-one. [Diagnostic records](#results--read-the-estimator-and-diagnostics)
+one under `certification="full"`. The default uses native convergence and fresh
+original-equation checks, recorded in `fit.provenance.convergence`, and leaves
+the full certificate absent. Use `fit.success` for result admission under either
+policy. [Certification option](#options--convergence-and-certification) ·
+[Diagnostic records](#results--read-the-estimator-and-diagnostics)
 
 ##### `provenance` {#api--provenance}
 
 `fit.provenance` gives the computation record, including the status,
 root-theory coverage label, options, trace and covariance where
-applicable. Use `fit.provenance.to_dict()` for export.
+applicable. Use `fit.provenance.to_dict()` for export. For adaptive variance
+fits, `fit.provenance.gppml` holds the pilot and variance-stage diagnostics
+and timing fields. `fit.provenance.status` describes the returned fit.
 [Worked diagnostics](#reuse-a-fit--read-diagnostics-and-covariance)
 
 ### Build or export a table {#api--build-or-export-a-table}
@@ -3620,10 +3734,11 @@ Use `continuous=True` to regress the dose itself on the covariates.
 
 #### `pm.outcome_table()` {#api--pmoutcome_table}
 
-`pm.outcome_table(data, outcomes, treatment, **options)` reports outcome
-means, zero shares and unadjusted proportional comparisons by arm and
-mean order. Use the fitted result's `effect()` or `contrast()` for an
-adjusted conditional change.
+`pm.outcome_table(data, outcomes, treatment, **options)` shows transformed
+outcome means by arm and mean order, with a proportional contrast and
+interval in each of the all-observation and positive-only panels. The
+headings give arm counts and zero shares. Use the fitted result's
+`effect()` or `contrast()` for an adjusted conditional change.
 [Outcome table by promotion](#compare-samples--summarize-outcomes-by-promotion-within-one-sample)
 
 #### `pm.etable()` {#api--pmetable}
@@ -3755,6 +3870,7 @@ standard errors you can use together.
 | Your data and question | What to fit |
 | --- | --- |
 | Nonnegative outcome, including zeros | Use `pm.fit` at a positive mean order. At `omega=1`, PPML (`tau=1`), Gamma PML (`tau=2`) and NB2 (`variance=pm.NB2(kappa)`) all model the arithmetic mean. [Mean order and working variance](#model) |
+| Estimate a working variance from a pilot fit | Use `pm.GPPML()` for a power variance or `pm.GPPML(family="nb2")` for NB2. These requests use Newton at a nonzero mean order and support no-FE, joint, cancelled and mixed fits within their domains. [Variance estimation](#model--estimate-the-working-variance-with-g-ppml) |
 | Outcome is strictly positive | You can also model the geometric mean by log OLS (`omega=0`) or use a negative mean order. `positive_only=True` restricts the population represented by a fit when the original data include zeros. [Outcome domain](#model--choose-a-conditional-mean) |
 | Repeated observations with group differences | Put one or more fixed-effect blocks after the formula's vertical bar. The default fits them jointly. At a nonzero mean order, `cancel="firm"` cancels one named block while estimating the other blocks. [Joint fixed effects](#fixed-effects) · [Cancellation in a short panel](#cancellation) |
 | Complete rectangular panel or directed array with two fixed-effect blocks | GMM1 and GMM2 difference out both blocks under an additional assumption on products of errors across cells. [Assumptions, eligible arrays and examples](#jochmans) |
@@ -3772,14 +3888,16 @@ standard errors you can use together.
   relevant model's scope. GMM1 and GMM2 use cell projections.
   [Covariance and conventions](#uncertainty) · [Fixed-effect covariance defaults](#options--fit-time-covariance-for-fixed-effects)
 - Newton is the default for nonlinear models. IOLS is available for
-  certain positive-order models without fixed effects. Log OLS uses a
-  linear solve. Outside the working-variance range `1 <= tau <= 2`, a
-  joint power-score fit at nonzero order seeks a local root. Read the
-  numerical assessment before reporting it.
+  certain positive-order models without fixed effects and eligible
+  unweighted joint fixed-effect models with a fixed power or NB2 working
+  variance. Log OLS uses a linear solve. Outside the working-variance range
+  `1 <= tau <= 2`, a joint power-score fit at nonzero order seeks a local
+  root. Read the numerical assessment before reporting it.
   [Solver choices](#numerical-methods) · [Solver controls](#solver-options) · [IOLS installation](#iols-installation)
-- Coefficient bias corrections target distinct panel designs. Benatia et
-  al. (2026) give the short-group and cell corrections for supported
-  cancelled models. Weidner and Zylkin (2021) give a coefficient
+- Coefficient bias corrections target distinct panel designs. Eligible
+  joint, cancelled and mixed fixed-effect fits can use BBP cell or
+  short-group correction with the appropriate sampling assumptions.
+  Weidner and Zylkin (2021) give a coefficient
   correction and a separate pair-covariance adjustment for three-way
   PPML. [Coefficient bias](#bias-correction) · [Covariance adjustment](#covariance-refinements) · [Fixed-effect controls](#experimental-fe)
 
@@ -3795,10 +3913,14 @@ standard errors you can use together.
 
 ### Current scope limits {#availability--current-scope-limits}
 
-Powermean accepts a user-specified working variance. Automatic working-variance
-targeting, instrumental-variable estimation, HAC and Conley covariance, and
-the deletion and higher-order covariance estimators of Benatia et al. (2026)
-are unavailable. [Reserved arguments](#options--reserved-requests) · [Papers and methods](#references)
+Specify a working variance directly or request a G-PPML power or NB2 fit.
+G-PPML holds the fitted working variance fixed for inference by default.
+Eligible joint fits with a declared one-way cluster can opt in to
+[variance-estimation uncertainty](#model--estimate-the-working-variance-with-g-ppml).
+Targeted IOLS,
+instrumental-variable estimation, HAC and Conley covariance, and the
+deletion and higher-order covariance estimators of Benatia et al. (2026)
+are outside the current scope. [Reserved arguments](#options--reserved-requests) · [Papers and methods](#references)
 
 ## Options {#options}
 
@@ -3820,6 +3942,7 @@ For reproducible results, record the installed version and the wheel or source a
 | `prepare(formula, data, **options)` | Capture a problem for subsequent `prepared.fit()` calls. |
 | `solver_defaults(solver="newton")` | Inspect typed defaults: `SolverOptions` for Newton, the IOLS record for `"iols"`. |
 | `NB2(kappa=1.0)` | Working variance `m + kappa * m**2` with a fixed, finite `kappa >= 0`. |
+| `GPPML(family="power", pilot_tau=1.0, adjust_variance=False)` | Estimate the power or NB2 working variance from a pilot. Opt in to the covariance adjustment for eligible joint power and interior-NB2 fits. [Variance estimation](#model--estimate-the-working-variance-with-g-ppml) |
 | `ssc(*, robust, cluster, cluster_count, reference, psd, absorbed_count="fixest")` | Declare a custom small-sample convention. The first five keywords are required. The record supports `to_dict()` and `type(record).from_dict(...)`. See [conventions](#options--small-sample-conventions). |
 
 ### Sample arguments {#options--sample-arguments}
@@ -3853,20 +3976,50 @@ equation is computed.
 | Argument | Default | Meaning |
 | --- | --- | --- |
 | `omega` | `1` | Any finite real mean order; nonpositive orders require positive outcomes. |
-| `tau` | `1`, or `2` for a cancelled `pm.fit` | User-specified power variance index. Any finite value with Newton at a nonzero `omega`; outside `[1, 2]` the estimate is a selected root. IOLS and `omega=0` accept `[1, 2]` only; see the [range note](#options--full-family-scope-and-the-current-entry-restriction). Cannot accompany `variance`. |
-| `variance` | Omitted | A variance object, including `pm.NB2(kappa)`; NB2 is refused with IOLS. |
+| `tau` | `1`, or `2` for a cancelled `pm.fit` | User-specified power variance index. Any finite value with Newton at a nonzero `omega`; outside `[1, 2]` the estimate is a selected root. The no-FE IOLS route and `omega=0` accept powers in `[1, 2]`. Joint FE IOLS at nonzero order uses the specified fixed variance within its outcome and sample domain. See the [range note](#options--full-family-scope-and-the-current-entry-restriction). Cannot accompany `variance`. |
+| `variance` | Omitted | A working variance such as `pm.NB2(kappa)`, or an estimated variance request such as `pm.GPPML()`. G-PPML requires Newton at nonzero order. |
 | `vcov` | `"robust"` for no-FE fits; see [FE defaults below](#options--fit-time-covariance-for-fixed-effects) | `"robust"`; a named HC method, `"HC0"` to `"HC5"` or `"HC4m"`, never beside a cluster; or a cluster mapping: `{"cluster": "unit"}` for one classification, `{"cluster": "a + b"}` for several dimensions, with optional `"multiway"` and `"psd"` keys. |
 | `cluster` | Omitted | Cluster shorthand; must agree with `vcov` if both appear. |
 | `ssc` | Omitted | The covariance convention, given as `"stata"`, `"none"`, `"regression"` or a `pm.ssc(...)` record. If omitted, the default `"stata"` or the prepared request's own convention applies. At fit time, pass `ssc` as a keyword alongside `vcov` or `cluster`. |
-| `sample_analysis` | `"light"` | For fits with zero outcomes, use the light separation screens with bounded follow-up when flagged, or request the exact analysis with `"exact"`. |
-| `keep_singletons` | `False` | In joint, cancelled and mixed fixed-effect fits, pass `True` to keep rows that the singleton-removal step would otherwise drop. Other sample and identification checks still apply. |
 | `bread` | `"observed"` | `"observed"` or `"expected"`. Supported for `"robust"`, named HC (`"HC0"` to `"HC5"`, `"HC4m"`) and one-way or multiway `"cluster"` on ordinary (no-FE) and joint FE fits; cancelled, mixed and WZ-adjusted FE covariances require `"observed"`. |
-| `solver` | `"newton"` | `"newton"`, or the optional no-FE `"iols"`; order zero uses a dedicated linear calculation and refuses IOLS. |
+| `solver` | `"newton"` | `"newton"` or `"iols"` on eligible no-FE and unweighted joint FE fits. Joint FE at order zero uses a dedicated linear calculation. |
 | `solver_options` | Canonical defaults | A mapping or `SolverOptions` record; inspect `pm.solver_defaults()`. With IOLS, a mapping or the record from `pm.solver_defaults("iols")`. A no-FE Newton fit with `tau` outside `[1, 2]` also reads the root-Newton keys of the [range note](#options--full-family-scope-and-the-current-entry-restriction). |
 | `tol` | Canonical default | Shorthand for the numerical `tol`; contradictory explicit values are refused. |
-| `start` | Automatic | One finite value per retained coefficient on the reported scale; omit entries for dropped regressors. Refused with IOLS. |
+| `start` | Automatic | One finite value per retained coefficient on the reported scale; omit entries for dropped regressors. The no-FE IOLS route refuses a supplied start. |
 | `on_failure` | `"raise"` | `"return"` permits inspection with inference withheld. |
 | `keep_influence` | `True` | Retain contributions needed for subsequent requests. |
+| `certification` | `"convergence"` | Require the solver's own convergence rule, fresh original-equation checks and the requested inference. `"full"` requests the existing full point certificate and its certificate-driven retries. See [convergence and certification](#options--convergence-and-certification). |
+
+#### Convergence and certification {#options--convergence-and-certification}
+
+The default `certification="convergence"` returns a successful fit with status
+`"converged"` after the solver's own rule and the applicable fresh original-equation
+checks pass and the requested inference is formed. `fit.success` identifies an
+admitted result. `fit.provenance.convergence` records the actual checks, their
+units and bounds. `fit.certificate` is `None`: full certification was not requested.
+A failed required check is a named failure under `on_failure`; it does not trigger
+an automatic full certificate or another root search.
+
+At every power, including log OLS, the fresh checks include the size of one
+Newton correction at the returned point. The correction is not applied. Its
+root mean square in the original estimation rows' transformed index must be
+at most the primary `tol` (default `1e-8`); frequency counts are respected.
+Jointly estimated fixed effects are included in the index. A correction that
+is too large or cannot be resolved gives a named `"equation_check_failed"`
+refusal before inference, without changing the selected point or restarting.
+
+Choose `certification="full"` to retain the previous full certificate, including
+its conditioning, correction and coefficient-to-standard-error assessments and
+certificate-driven retries. A successful full nonlinear fit has status `"verified"`
+or `"verified_secondary"`. The two policies can return different endpoints, attempts
+and iteration counts. The option does not change the requested covariance or the
+sample-analysis setting. Fixed-effect log OLS retains its linear absorption checks;
+a full nonlinear point certificate is not applicable to that route.
+
+```python
+fit = pm.ppml("y ~ x1 + x2 | firm + year", data)
+full = pm.ppml("y ~ x1 + x2 | firm + year", data, certification="full")
+```
 
 Prepared fits use only clustering information retained during preparation.
 Convenience wrappers refuse contradictory mean or variance choices.
@@ -3896,19 +4049,21 @@ Newton at a nonzero `omega`, an ordinary no-FE fit and a joint fit in the
 [fixed-effect options](#options--fixed-effect-options) accept any finite `tau`. Inside
 `[1, 2]` their convex Newton route is unchanged. Outside it, the estimate is
 a selected root of the specified equation. Unless `start` is supplied, root
-Newton starts from the certified fit of the nearest convex member on the same
+Newton starts from the fit of the nearest convex member on the same
 sample, at the requested mean order: `tau=1` for `tau < 1`, `tau=2` for
-`tau > 2` (PPML and GPML at `omega=1`). If that fit is not
-certified, no root step runs and the result is not certified. A supplied
+`tau > 2` (PPML and GPML at `omega=1`). At the default convergence policy,
+that starting fit must satisfy its native stopping and original-equation checks;
+with `certification="full"`, it must pass the historical certificate.
+If it fails the selected policy, no root step runs. A supplied
 `start` is used as given and recorded; it is not certified first, and no
-continuation path leaves from it. The certificate establishes a regular root;
-the root is not claimed to be unique or global.
+continuation path leaves from it. Full certification assesses a regular root;
+neither policy claims the selected root is unique or global.
 
 Existence of a finite root is not characterized for `tau < 1`, or for
 `tau > 2` with zero outcomes. Such a fit issues a `CoverageWarning`, drops no
-row for it and leaves the decision to the solver and the certificate.
+row for it and leaves the decision to the selected convergence or full policy.
 A wider family does not guarantee a finite root, identification or a
-certified fit for every user-specified value.
+successful fit for every user-specified value.
 
 A no-FE fit outside `[1, 2]` reads six root-Newton keys from the same
 `solver_options` mapping: `root_armijo`, `root_max_backtracks`,
@@ -3921,8 +4076,8 @@ see [advanced FE options](#experimental-fe--other-numerical-records).
 The resolved root options are recorded with the fit's other numerical
 settings.
 
-IOLS still accepts only `[1, 2]`, and order zero still refuses powers outside
-that interval. Cancellation resolves any finite `tau`, or an NB2
+The no-FE IOLS route accepts power `tau` in `[1, 2]`, which is also
+the power range at order zero. Cancellation resolves any finite `tau`, or an NB2
 variance, through its own routes and starts; the nearest convex start above
 applies to the no-FE and joint FE routes only.
 
@@ -4023,9 +4178,12 @@ instead of the default `"profiled"`. Preparation remains order-neutral.
 [Advanced FE options](#experimental-fe) explains the optional
 control records and their supported domains.
 
-FE fits use Newton; `solver="iols"` is refused. Through `pm.fit`, a cancelled
-call that omits both `tau` and `variance` uses power `tau=2`, not the
-ordinary default `tau=1`.
+Newton is the default. Set `solver="iols"` to use the joint IOLS route on
+unweighted additive fixed effects with a fixed power or NB2 working variance.
+It accepts offsets and exposures and uses ordinary joint covariance
+requests within their domains. See [joint FE IOLS controls](#solver-options--joint-fe-iols).
+Through `pm.fit`, a cancelled call that omits both `tau` and `variance`
+uses power `tau=2`. The ordinary default is `tau=1`.
 
 #### Fit-time covariance for fixed effects {#options--fit-time-covariance-for-fixed-effects}
 
@@ -4040,9 +4198,8 @@ for example `cluster="pair"` for a block named `pair`.
 
 An explicit covariance request, including `vcov="robust"`, takes precedence
 on this route. Omitting covariance does not request a coefficient correction
-or the WZ covariance adjustment. WZ-corrected fits and cancelled fits use
-their own covariance rules: without a request, a cancelled or mixed fit
-clusters on the cancelled block, the form Proposition 7 of Benatia et al.
+or the WZ covariance adjustment. For ordinary cancelled and mixed fits,
+the default is to cluster on the cancelled block, the form Proposition 7 of Benatia et al.
 (2026) establishes, and its `vcov().attrs` record
 `method="cluster"` and that block. An explicit `vcov="robust"` on a cancelled
 or mixed fit is the observation-level covariance with the joint fit's
@@ -4050,7 +4207,11 @@ counts: `N` is the number of observations a joint fit of the same blocks
 keeps (positive singletons excluded), with the same `N/(N-1)` or `N/(N-K*)`,
 and `attrs` record `method="robust"` with no cluster. When the typical
 cancelled group has fewer than 30 rows, a robust or `"HC0"` request issues a
-`CoverageWarning` (`coverage.robust_short_groups`).
+`CoverageWarning` (`coverage.robust_short_groups`). An explicit cell
+correction uses the matched C.5 covariance by default. Use
+`fit.vcov("cell_raw")` or `fit.with_vcov("cell_raw")` to retrieve it
+when another inference view is active.
+[Cell sampling and inference](#experimental-fe--coefficient-corrections)
 
 At fit time, joint fits accept robust, `"HC0"` to `"HC5"`, `"HC4m"` and
 one-way or multiway cluster requests with `"observed"` or `"expected"` bread
@@ -4063,6 +4224,9 @@ group effects through outcome totals and has no nuisance-free conditional
 expected bread away from `tau=1`. FE fits also accept `bias_correction`
 (`False`, `True`, `"short_group"`, `"cell"` or `"wz"`) within the
 [correction domains](#experimental-fe--coefficient-corrections).
+BBP cell sampling can be declared with `cluster` or separately with
+`bias_group`. Joint short-group correction uses `bias_group`. For a prepared fit, use `bias_group` or `retain` at
+preparation to retain their column. A joint BBP request requires an identified slope.
 Fixed-effect fits use unit multipliers. Supplied observation weights are unavailable.
 Unsupported families, domains and inference requests are refused; see the
 package API documentation and [availability](#availability).
@@ -4124,10 +4288,11 @@ spatial covariance. It does not substitute another covariance or refit.
 
 ### Reserved requests {#options--reserved-requests}
 
-Automatic working-variance selection (targeted IOLS) is unavailable.
-The `tau` and `variance` arguments choose a working variance you provide;
-neither requests automatic targeting, and `solver="iols"` computes the
-equation you specified.
+Targeted IOLS is reserved. For a fixed variance, supply `tau` or a
+working-variance object. For an estimated power or NB2 working variance,
+request [G-PPML](#model--estimate-the-working-variance-with-g-ppml)
+explicitly. The optional `solver="iols"` uses the specified power
+quasi-score on its supported domain.
 
 The keywords `advise`, `gmm` and `threads` are reserved. Supplying any of
 them raises an unsupported-feature error. To fit GMM1 or GMM2, use the
@@ -4162,20 +4327,32 @@ settings separate from the order, working variance and cancellation choice.
 
 For nonzero order and a power `tau` outside `[1, 2]`, joint and no-FE
 calls compute a selected root. Unless you supply `start`, the procedure
-starts from a certified fit of the nearest convex family member on the same
+starts from a converged fit of the nearest convex family member on the same
 sample. The available root need not be unique, and some combinations have
 narrower existence results. Cancellation uses its own starting rules.
-If continuation runs, earlier certified stages supply starting values. The
+If continuation runs, earlier accepted stages supply starting values. The
 reported result and its certification always use the requested `tau`.
 [Power-variance range](#options--full-family-scope-and-the-current-entry-restriction)
 
 ### What the convergence assessment checks {#numerical-methods--what-the-convergence-assessment-checks}
 
-The `certificate` assesses the computed point with diagnostics appropriate
+By default, a fit requires the solver's convergence rule, fresh checks of the
+original equations and one unapplied Newton correction at the returned point.
+The correction's original-row index RMS must meet the primary `tol`; an
+unresolved or large correction refuses the fit. The requested inference runs
+after these checks. Inspect `provenance.convergence` for the measured values,
+units and bounds. A failed required check does not start another root search.
+
+With `certification="full"`, the `certificate` assesses the point with diagnostics appropriate
 to the equation, which can include score residuals, index corrections and
 fixed-effect equations. Inspect the status if the achieved tolerance
 differs from the request. When the assessment fails, inference is withheld.
 Use `on_failure="return"` to inspect the returned state.
+Under full certification, for automatically initialized profiled joint fits above power 2 with robust
+covariance and no PSD adjustment, a terminal runaway can end at a confirmed
+fixed-effect equation failure. When the coefficient check is marked
+`unreached`, the fit reports the convergence failure directly and produces
+no covariance diagnostics at that point.
 [Solver options](#solver-options) · [Troubleshooting](#troubleshooting)
 
 The exact-score completion of Benatia et al. (2026) returns to the original estimating equation
@@ -4199,6 +4376,20 @@ The [prepared-fit example](#reuse-a-fit) solves one equation
 by both Newton and IOLS. IOLS can use a compiled loop or a NumPy implementation.
 The result records the implementation. To inspect or request one, see
 [IOLS installation](#iols-installation) and [IOLS controls](#iols-options).
+
+### IOLS with joint fixed effects {#numerical-methods--iols-with-joint-fixed-effects}
+
+Use `solver="iols"` to select IOLS on a joint unweighted fixed-effect fit
+with a fixed power or NB2 working variance. For example, a PPML fit with
+two additive fixed effects and observation-level robust inference uses
+
+```python
+fit = pm.fit("y ~ x | firm + year", data, omega=1, tau=1,
+             solver="iols", bread="expected", vcov="robust")
+```
+
+The joint FE route uses its own absorption and stopping checks. See
+[joint FE IOLS controls](#solver-options--joint-fe-iols).
 
 ## Solver options {#solver-options}
 
@@ -4295,9 +4486,9 @@ use the typed record or explicitly request `"numpy"`. The
 [installation guide](#iols-installation--select-the-implementation-deliberately)
 explains this distinction.
 
-IOLS refuses settings outside its no-FE scope, listed in
-[numerical methods](#numerical-methods--iols-an-optional-no-fe-solver).
-It does not select `tau` and does not change the Newton default.
+See [numerical methods](#numerical-methods--iols-an-optional-no-fe-solver)
+for the no-FE IOLS domain. Supply the working variance separately. Newton
+remains the default.
 
 ### Experimental absorption options {#solver-options--experimental-absorption-options}
 
@@ -4324,7 +4515,6 @@ Ordinary joint and cancelled fits use the package's default sample and numerical
 controls. To customize them, use `SampleRequest` for a joint fit or
 `CancelledFitControls` for a cancelled fit. The
 [advanced FE options](#experimental-fe) describes these records.
-FE fits use Newton; `solver="iols"` is refused with fixed effects.
 
 Larger budgets are not a remedy for nonidentification, separation or a wrong
 model. A numerical threshold does not establish coefficient parity, coverage or
@@ -4332,6 +4522,25 @@ a universal error bound. Preserve the actual failure and review its cause.
 
 Use [Troubleshooting](#troubleshooting) to distinguish an unavailable
 request, a sample problem and an unsuccessful numerical solve.
+
+### Joint FE IOLS {#solver-options--joint-fe-iols}
+
+Set `solver="iols"` for an unweighted joint additive fixed-effect fit with a
+fixed power or NB2 working variance. Newton is the default. For nonlinear
+joint IOLS, select `certification="convergence"`, the default.
+
+Pass an `IolsOptions` record or a mapping. The mapping also accepts
+`tol`, `gradient_tol`, `basis_backend` and `sample_request`. Omit
+`iols_backend` or explicitly set it to `"numpy"`. For a returned
+nonlinear solution, read the actual solver in `fit.provenance.solver`
+and the map-evaluation count in `fit.provenance.trace["map_evaluations"]`.
+Joint FE at `omega=0`
+uses the direct linear solve and its own options.
+
+Joint FE IOLS refuses cancelled and mixed fits, coefficient bias corrections,
+the WZ covariance adjustment, nonlinear full certification, other Newton
+solver controls, and the explicit no-FE C++ IOLS backend. G-PPML uses Newton
+at nonzero order.
 
 ## Advanced fixed-effect options {#experimental-fe}
 
@@ -4462,18 +4671,24 @@ unknown to FE calls. A joint call refuses cancellation controls, and a
 cancelled call refuses `sample_request`.
 A joint call may add `max_dense_bytes`, a positive integer ceiling for the
 WZ numeric buffers of the fit and of its later covariance requests; a
-cancelled call refuses it. FE fits use Newton; `solver="iols"` is refused.
+cancelled call refuses it. These numerical records describe the default
+Newton routes. For explicit joint IOLS, see
+[joint FE IOLS controls](#solver-options--joint-fe-iols).
 
-On that selected-root route, a joint fit starts from a certified `tau=1` fit
+On that selected-root route, a joint fit starts from a converged `tau=1` fit
 (below 1) or `tau=2` fit (above 2) of the same sample, at the requested mean
 order and computed by the requested organization, unless `start` is supplied.
-At `omega=1` these are PPML and GPML. It then runs sparse root Newton on
-the full joint equation. Its settings sit beside `"absorbed"` and
+At `omega=1` these are PPML and GPML. The root-Newton stage uses absorbed
+directions by default and can fall back to a factored joint solve. Its
+settings sit beside `"absorbed"` and
 `"sample_request"`, for example `"root_options": {"merit_metric": "gram"}`.
 It issues a `CoverageWarning` where the root is not characterized.
 `result.provenance.options` records `operation` and the resolved
-`root_options`, and `result.provenance.trace` records the initializer and the
-stage path.
+`root_options`. The solver description and `result.provenance.trace.root_route`
+report the executed route when it is available. The trace also records the
+initializer and continuation stages.
+`initializer_converged` and `initializer_certified` record convergence and full
+certification separately.
 
 The [root record](../src/powermean/solve/cancelled_records.py), shared by
 cancellation and the selected-root routes, has `root_armijo=1e-4`,
@@ -4485,26 +4700,56 @@ continuation path.
 
 ### Coefficient corrections {#experimental-fe--coefficient-corrections}
 
-`bias_correction` requests a coefficient correction for an FE fit; ordinary
+`bias_correction` requests a coefficient correction for an FE fit. Ordinary
 no-FE calls accept only `False`. A correction is evaluated once at the
-certified uncorrected root, without refitting. A domain that is not
-established is refused rather than replaced by a zero correction.
+uncorrected root that passed the selected certification mode. The correction's
+`evaluation_point` records whether that root converged or passed full
+certification. An unsupported correction raises a named error. If collinearity
+leaves no slope for cancellation, the request takes the joint route and uses
+the joint route's correction availability.
 
 | Request | Fit | Requirements |
 | --- | --- | --- |
 | `False` (default) | Any | No correction work runs. |
+| `True` or `"short_group"` | Joint | Declare independent short histories with `bias_group`. |
 | `True` or `"short_group"` | Cancelled | Short-group correction of Benatia et al. (2026), with cancelled groups as the sampling units. |
-| `"cell"` | Cancelled | Cell correction of Benatia et al. (2026). Without `vcov`, the sampling units are the cancelled groups; a declared one-way classification that consists of complete cancelled groups is the sampling unit. |
+| `"cell"` | Joint, cancelled or mixed | Cell correction of Benatia et al. (2026), with independence or a named one-way or two-way dependence declaration. |
 | `"wz"` | Joint or cancelled | The correction of Weidner and Zylkin (2021) for PPML, `omega=1` and `tau=1`, with observed bread and no weights. |
 
-Powermean supplies the coefficient corrections of Benatia et al. (2026) for cancelled fits. A `vcov` request that declares no sampling of the correction
-(robust, named HC, several dimensions, a classification that crosses the
-cancelled groups, or one coarser than them beside `True` or `"short_group"`)
-is answered at the fit as `with_vcov` answers it after the fit: the correction
-at the cancelled groups and the requested covariance at the uncorrected root,
-with the same estimates, covariance and diagnostic notes. The
-corrections use the cancelled fit's working variance and their own numerical
-checks.
+For `bias_correction="cell"`, omitting the sampling label declares conditional
+row independence. `cluster="household"` or `vcov={"cluster": "household"}`
+declares a one-way partition. With `cluster=["origin", "destination"]`, two
+rows are paired when they share either label. An intersection contributes
+once. `bias_group="household"` can declare the correction's sampling
+separately from an explicit covariance view. A different name in
+`bias_group` and `cluster` is an input error. A prepared fit can use a column
+specified by `bias_group` or `retain` at preparation. Labels must be present
+on every fitted row.
+
+In 0.2.0 an undeclared cell correction on a cancelled fit used the
+cancelled groups as sampling units. When those groups are the sampling
+units in this version, name the cancelled block explicitly. For example,
+combine `cancel="firm"`, `bias_correction="cell"` and `cluster="firm"`.
+The declaration affects the corrected slopes and their matched covariance.
+
+The default reported covariance is the same raw first-order covariance used
+in the C.5 correction, evaluated at the admitted uncorrected root. An
+explicit small-sample convention with a single factor scales the selected
+reported covariance. An explicitly requested named HC, supported expected
+bread, or different ordinary cluster view has its own covariance. Ordinary
+DDG is available as a covariance view. `with_vcov("cell_raw")` retrieves
+the retained raw C.5 covariance. A negative diagonal entry has a missing
+standard error. Covariance views retain the same corrected coefficients and
+predictions.
+
+The short-group correction continues to use independent short histories
+declared with `bias_group` for joint fits and the cancelled groups for
+cancelled and mixed fits. Every identified fixed-effect coordinate enters
+the paper's dimension, information and leverage conditions. Short histories
+must have bounded length, and the cell correction has a bounded-degree
+condition. Joint BBP requires a nonzero mean order and an admitted
+nonsaturated fit with identified slopes.
+[Benatia, Bellégo and Pape (2026), Appendix C.2](https://arxiv.org/pdf/2203.11820v4#page=40)
 
 The analytical coefficient and covariance adjustments follow
 Weidner and Zylkin (2021), §§3.4.2–3.4.3.
@@ -4526,19 +4771,21 @@ Without a `vcov` request, the covariance becomes the pair cluster with
 
 `coef()`, the `estimate` column of `tidy()`, effects, contrasts and tests use
 the corrected coefficients. `tidy()` adds `uncorrected` and `bias`, and
-`summary()` prints the decomposition. The certificate refers to the
-uncorrected root; `se()`, `vcov()` and intervals use the first-order
-covariance evaluated there. `provenance.options["bias_correction"]` records
-the correction. If the root is not certified, the coefficients and the
-correction are withheld.
+`summary()` places the original coefficient beside the corrected coefficient.
+The convergence check and any full
+certificate describe the uncorrected root. `se()`, `vcov()` and intervals use
+the first-order covariance evaluated there. `provenance.options["bias_correction"]`
+records the correction. A fit that fails the requested admission checks has no
+coefficient correction. With `on_failure="return"`, the result can still
+expose uncorrected last-state estimates.
 
-After a WZ correction, `fixef()` and `predict()` are
-outputs of the original uncorrected root; corrected slopes are not combined
-with original effects. Their `attrs` record
-`evaluation_point="original uncorrected estimating root"` and
-`nuisance_correction="not_supplied"`.
-After a short-group or cell correction, cancelled predictions and effects
-use the corrected reporting point.
+`predict()` uses the reported slopes and recovers the combined fixed-effect
+index when the slope correction changes the prediction point. Individual
+effects from `fixef()` remain at the original root for joint fits and WZ
+correction. Their `attrs` identify that point and indicate that no nuisance
+bias correction was supplied. Under cancelled or mixed BBP correction the
+individual effects use the BBP reporting point, with the arithmetic
+cancelled scale. [Prediction and fixed-effect reporting](#results--corrected-results)
 
 The WZ covariance adjustment is a separate request:
 `vcov={"cluster": pair, "adjustment": "wz"}`, where `pair` names the pair
@@ -4554,8 +4801,9 @@ Joint and cancelled calls accept robust, named HC (`"HC0"` to `"HC5"` and
 `"HC4m"`) and one-way or multiway cluster requests, subject to the method's
 requirements. Cancelled calls use observed bread. On a cancelled call,
 `"robust"` is the observation-level covariance of a joint call, with the same
-counts and factor; the default is the cluster on the cancelled block. A named HC request on a
-cancelled call is evaluated once at the accepted point, with or without
+counts and factor. Ordinary cancelled fits default to clustering on the
+cancelled block, and explicit cell correction uses matched C.5 inference
+by default. A named HC request on a cancelled call is evaluated once at the accepted point, with or without
 `bias_correction`.
 
 For example, a cancelled fit can use
@@ -4587,6 +4835,10 @@ explains what to inspect before changing it.
 
 `powermean.solver_defaults("iols")` returns a fresh `powermean.solve.iols.options.IolsOptions` record with the default settings for `solver="iols"`.
 
+The execution and backend rules below describe the no-FE route. For the
+shared options and separate joint FE rules, see
+[joint FE IOLS controls](#solver-options--joint-fe-iols).
+
 | Option | Type | Default | Constructor domain | Execution / resolver rule | Description |
 | --- | --- | --- | --- | --- | --- |
 | `eps` | `float` | `1e-12` | positive finite real numbers | positive finite real numbers | Stops iteration when the largest coefficient change is below the threshold; the final residual check determines whether the solution has converged. |
@@ -4616,6 +4868,8 @@ Before the first iteration, IOLS checks the centered standard deviation of each 
 Powermean provides a compiled implementation of the complete no-fixed-effects
 IOLS iteration loop and a corresponding NumPy implementation. Newton remains
 the default solver; installing an IOLS extension does not change that default.
+For the joint fixed-effect route, see
+[joint FE IOLS controls](#solver-options--joint-fe-iols).
 
 ### Choose the artifact before installing {#iols-installation--choose-the-artifact-before-installing}
 
@@ -4715,7 +4969,7 @@ project still declares the C++ language.
 | `iols_backend="auto"` is refused | Omit the option for automatic availability-based selection. `"auto"` is an internal request label, not a public literal. |
 | A typed default works but its `.to_dict()` mapping fails without C++ | The complete mapping made C++ explicit. Pass the typed record to preserve omission, or explicitly request NumPy. |
 | A budget of one constructs successfully but is refused when fitting | Construction and execution have distinct domains: `max_phase1_iterations` and `stopcrit` require at least two for execution; `max_phase2_evaluations=1` remains valid. Values are not silently clamped. |
-| IOLS refuses FE, weights, offsets, exposure, instruments or a supplied start | This no-FE solver does not support those requests. This is a capability refusal, not a broken installation or a reason for hidden solver substitution. |
+| The no-FE IOLS route refuses weights, offsets, exposure, instruments or a supplied start | These inputs are outside the supported domain of this route. |
 | A fitted solution fails its convergence or inference checks | An installed extension is not a guarantee of a verified fit. Keep the failure visible; changing implementation or weakening a check is not an automatic recovery step. |
 
 The supported IOLS domain uses positive `omega`, power working variance with
@@ -4970,6 +5224,18 @@ zero or silently dropping them changes the evidence. A larger sample alone
 also does not validate a covariance formula: short panels and growing numbers
 of effects require the relevant information and dependence conditions.
 
+### Compare a multistage fit {#validation--compare-a-multistage-fit}
+
+For an adaptive G-PPML comparison, record the pilot family and retained
+rows, working-scale residuals, variance moments and the working variance
+used by the reported mean fit. Record a Gamma endpoint or an unidentified
+variance with a reported pilot when either occurs. A Stata replay at the
+selected power checks the final fixed-variance fit. Match the covariance
+bread, dependence and small-sample adjustment for an SE comparison.
+Validation of the full adaptive estimator also needs a matched pilot and
+variance stage. Record whether the reported covariance treats the working
+variance as fixed.
+
 ### Compare runtime on matched tasks {#validation--compare-runtime-on-matched-tasks}
 
 For PPML, use `omega=1`, `tau=1` in Powermean and match the other package's
@@ -4977,7 +5243,10 @@ rows, regressors, effects and uncertainty calculation. State elapsed time,
 threads, repetitions and the timing boundary. A complete fit includes
 preparation, solving, final numerical assessment, covariance and storing the
 result. Compare cold fits with cold fits and prepared fits with prepared fits.
-Report unsuccessful fits and their timings separately.
+For an end-to-end workflow, also report the first prediction and extraction
+costs. Separate cached calls and distinguish fit-window from workflow-window
+peak process RSS. Keep successful fit records when prediction or inference
+extraction fails, and report the failed operation separately.
 
 Use the full analysis elapsed time to compare user workflows. [Coming from
 ppmlhdfe](#compare-ppmlhdfe) explains how to align the inputs and settings.
@@ -5002,6 +5271,13 @@ from that same revision. [Paper](https://arxiv.org/abs/2203.11820v4) ·
 | [Cancellation](#cancellation) | §5.1, Proposition 7, Supplemental Appendix S3.3 and S3.6.1. Equations (S3.18) and (S3.19) compare cancellation and joint profiling. |
 | [Bias from retained effects](#bias-correction) | §5.2, Theorem 2 and Appendix C.2. Equation (5.7) is the empirical group correction. |
 | [Delete-group and higher-order covariance](#covariance-refinements--delete-group-and-higher-order-covariance) | Supplemental Appendix S3.4.2, Proposition S12, and S3.4.3, Proposition S13. |
+
+### Adaptive working variance {#references--adaptive-working-variance}
+
+Kwon, Ohyun, Jangsu Yoon and Yoto V. Yotov (2026).
+*A Generalized Poisson-Pseudo Maximum Likelihood Estimator*.
+Journal of Business & Economic Statistics 44(2), 560–573.
+[Published article](https://doi.org/10.1080/07350015.2025.2544190)
 
 ### Two-way exponential regression {#references--two-way-exponential-regression}
 

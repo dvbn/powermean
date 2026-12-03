@@ -165,7 +165,8 @@ def test_budget_is_reserved_before_each_correction(
     max_sweeps: int, status: str, sweeps: int, optional: int
 ) -> None:
     # The correction (two optional sweeps) is offered when the probe's sweeps and
-    # its own fit within the budget; its work is recorded separately.
+    # its own fit within the budget; its work is recorded apart and not charged
+    # (round 2 of discussion_r4715490476).
     _, prepared, values = _ring(1200, 4, 2)
     result = _absorbed(prepared, values, max_sweeps=max_sweeps)
     assert result.status == status
@@ -261,7 +262,7 @@ def test_tiled_edge_assembly_and_recurrence_release(
 
 
 # ---------------------------------------------------------------------------
-# Regression tests for the sparse FE solve.
+# Codex review of PR #46 (2026-11-27): the witnesses of each finding.
 
 
 def _cycle_plus(
@@ -313,7 +314,7 @@ def _single_original(
 def test_strict_underflow_in_the_setup_declines_to_the_original(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # a zero-response three-edge component with normal
+    # discussion_r4715490488: a zero-response three-edge component with normal
     # weights [9, tiny, 9] scales its tiny edge below the normal range.
     prepared, values = _cycle_plus(
         [(0, 0), (0, 1), (1, 1)], [9.0, float(np.finfo(float).tiny), 9.0]
@@ -329,7 +330,7 @@ def test_strict_underflow_in_the_setup_declines_to_the_original(
 def test_refused_correction_declines_and_releases_the_factor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # an allocation refusal of the correction's level sums
+    # discussion_r4715490488: an allocation refusal of the correction's level sums
     # (fault-injected) declines the offer; the factor does not outlive it.
     _, prepared, values = _ring(1200, 4, 2)
     systems: list[weakref.ref[absorb_direct.DirectSystem]] = []
@@ -365,7 +366,7 @@ def test_refused_correction_declines_and_releases_the_factor(
 def test_unique_edges_are_bounded_before_the_graph_is_built(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Scaled-down fixture: a complete 64-by-64 component with zero
+    # discussion_r4715490485, scaled down: a complete 64-by-64 component with zero
     # response beside the slow 16-by-16 cycle; 4096 unique edges against an
     # envelope cap of 512.  The reviewer's complete 4096-by-4096 component is the
     # same graph at 16,777,216 edges and the cap of 2**20.
@@ -410,7 +411,7 @@ def _five_edges(weight: float) -> PreparedWeights:
 def test_zero_rounded_schur_diagonal_is_declined_before_factorization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # weights [1, 2**-60, 1, 2**-60, 4], right level 2
+    # discussion_r4715490483: weights [1, 2**-60, 1, 2**-60, 4], right level 2
     # held; free coordinates ordered [3, 0, 4, 1, 2]; a scaled edge rounds to 1.
     linalg = importlib.import_module("scipy.sparse.linalg")
     splu = linalg.splu
@@ -428,7 +429,7 @@ def test_zero_rounded_schur_diagonal_is_declined_before_factorization(
 def test_factor_that_pivoted_off_the_diagonal_is_declined(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # without the screen, SuperLU returns the row order
+    # discussion_r4715490483: without the screen, SuperLU returns the row order
     # [0, 3, 1, 2, 4] and U.nnz 9 > envelope + dimension 8; the factor is declined.
     linalg = importlib.import_module("scipy.sparse.linalg")
     splu = linalg.splu
@@ -450,7 +451,7 @@ def test_factor_that_pivoted_off_the_diagonal_is_declined(
 def test_pivoting_witness_beside_the_cycle_is_the_original(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # On an eligible call, the five-edge component beside
+    # discussion_r4715490483 on an eligible call: the five-edge component beside
     # the 4096-row cycle declines, and the absorber is the original bit for bit.
     edges = [(0, 0), (0, 1), (1, 1), (1, 2), (2, 2)]
     for weight in (2.0**-60, 2.0**-120):
@@ -475,7 +476,7 @@ def _worsened(shift: float) -> Any:
 def test_rejected_correction_keeps_the_original_recurrence(
     monkeypatch: pytest.MonkeyPatch, max_sweeps: int
 ) -> None:
-    # the 4096-row 16-by-16 cycle at tol 2e-11, whose
+    # discussion_r4715490476: the 4096-row 16-by-16 cycle at tol 2e-11, whose
     # original recurrence converges at its ninth operator (18 sweeps), offered a
     # correction worse than the probe (fresh maximum about 1.12345, injected).
     prepared, values = _cycle_plus([], [])
@@ -508,7 +509,7 @@ def test_rejected_correction_keeps_the_original_recurrence(
 def test_correction_that_improves_without_passing_is_discarded(
     monkeypatch: pytest.MonkeyPatch, max_sweeps: int
 ) -> None:
-    # a correction
+    # Round 2 of discussion_r4715490476 (VERIFY-SPARSE half update): a correction
     # that improves on the probe without passing (half the solve) restarted the
     # gradient from its point, which on the cycle ended up to 1.7e11 times worse
     # than the original at the same budget.  It is discarded: the probe's
@@ -553,7 +554,7 @@ ERROR_STATES = [
 def test_optional_route_ignores_the_callers_error_state(
     monkeypatch: pytest.MonkeyPatch, state: dict[str, str]
 ) -> None:
-    # under a caller's strict
+    # Round 2 of discussion_r4715490488 (repro46d_warn.py): under a caller's strict
     # error state, with warnings as errors, the route is declined or taken exactly
     # as under the default state; the original recurrence keeps the caller's state.
     tiny = float(np.finfo(float).tiny)
@@ -575,7 +576,7 @@ def test_optional_route_ignores_the_callers_error_state(
 def test_request_estimate_is_checked_before_factorization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # the routing estimate of SuperLU's request
+    # Round 2 of discussion_r4715490483: the routing estimate of SuperLU's request
     # is compared before SuperLU allocates; with the allowance at zero nothing is
     # factored.
     _, prepared, _ = _ring(1200, 4, 2)

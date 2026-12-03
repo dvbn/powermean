@@ -26,6 +26,7 @@ from powermean.solve.assessment import (
     certificate_controls,
 )
 from powermean.solve.cancelled_attempt import run_cancelled_attempts
+from powermean.solve.cancelled_convergence import ReplayedCancelledPoint, replay
 from powermean.solve.cancelled_gamma_certificate import CertificateTrial
 from powermean.solve.cancelled_gamma_certificate import offer as operator_certificate
 from powermean.solve.cancelled_gamma_support import GammaSupport
@@ -56,6 +57,7 @@ from powermean.solve.cancelled_sparse import (
     state_route,
 )
 from powermean.solve.certificate import GateName, failed_gates
+from powermean.solve.convergence import Certification
 from powermean.solve.factorization import (
     Factor,
     SingularJacobianError,
@@ -63,6 +65,7 @@ from powermean.solve.factorization import (
     forward_solve,
     symmetric_cholesky,
 )
+from powermean.solve.group_mean_start import cancelled_group_mean_start
 from powermean.solve.options import SolverOptions
 from powermean.solve.quantities import (
     Curvature,
@@ -94,6 +97,24 @@ class CertifiedCancelledPoint:
 
     certificate: CancelledCertificate
     state: IdentifiedState | None
+
+    @property
+    def point(self) -> FloatArray:
+        """Identified point retained by the full certification policy."""
+        return self.certificate.gamma
+
+    @property
+    def variance(self) -> CancelledFamily:
+        """Working variance of this assessed point."""
+        return self.certificate.variance
+
+    @property
+    def accepted(self) -> bool:
+        """Existing strict or secondary certification verdict."""
+        return self.certificate.accepted
+
+
+type CancelledEndpoint = CertifiedCancelledPoint | ReplayedCancelledPoint
 
 
 @dataclass
@@ -717,6 +738,7 @@ def root_initializer(
     history: list[CancelledCertificate],
     start: FloatArray | None,
     support: GammaSupport | None = None,
+    certification: Certification = "full",
 ) -> tuple[RootInitializerRecord, FloatArray | None]:
     """:func:`prepare_root_initializer`, with its certificate's curvature factor.
 
@@ -740,7 +762,12 @@ def root_initializer(
         if support is not None
         else None
     )
-    zero_start = np.zeros(geometry.n_identified, dtype=np.float64)
+    group_start = (
+        cancelled_group_mean_start(capture)
+        if geometry.design.structure.block_sizes
+        and geometry.selected_columns is not None
+        else np.zeros(geometry.n_identified)
+    )
     operator = coordinate_geometry(
         geometry,
         identity_atol=exec_bounds.identity_atol,
@@ -756,6 +783,40 @@ def root_initializer(
             obs_weights=capture.obs_weights,
         ),
     )
+
+    if certification == "convergence":
+        attempts = work.run(
+            "init_tau2_attempts",
+            lambda: run_cancelled_attempts(
+                problem,
+                group_start,
+                options,
+                assess=None,
+                gamma=gamma,
+                certification=certification,
+            ),
+        )
+        selected = attempts.attempts[attempts.retained]
+        endpoint = replay(
+            capture,
+            selected.state.coefficients,
+            PowerVariance(2),
+            selected.reason,
+            equation="gamma",
+            gradient_tol=options.gradient_tol,
+            work=work,
+        )
+        return RootInitializerRecord(
+            "gamma_tau2",
+            False,
+            endpoint.status,
+            FloatStorage.store(endpoint.point),
+            None,
+            attempts,
+            selected.iterations,
+            selected.evaluations.total,
+            convergence=endpoint.convergence,
+        ), None
 
     made: list[CertifiedCancelledPoint] = []
     lowers: list[FloatArray | None] = []
@@ -773,14 +834,14 @@ def root_initializer(
         "init_tau2_attempts",
         lambda: run_cancelled_attempts(
             problem,
-            zero_start,
+            group_start,
             options,
             assess=assess_tau2,
             gamma=gamma,
         ),
     )
     retained = attempts.attempts[attempts.retained]
-    point = zero_start if retained.state is None else retained.state.coefficients
+    point = group_start if retained.state is None else retained.state.coefficients
     certified = certified_again(made, point)
     if certified is None:
         certified, lower = _certify(

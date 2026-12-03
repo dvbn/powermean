@@ -28,6 +28,7 @@ fixed-effect, instrument and targeting citations of S6 are not carried.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
@@ -109,6 +110,9 @@ QUASI_LIKELIHOOD = "wedderburn1974"
 PPML = "santos_silva_tenreyro2006"
 CONVENTION = "ppmlhdfe2020"
 JOCHMANS = "jochmans2017"
+GPPML = "kwon_yoon_yotov2026"
+WZ = "weidner_zylkin2021"
+BBP_TABLE_NOTE = "Benatia et al. (2026)."
 
 _ENTRIES = (
     Reference(
@@ -187,6 +191,29 @@ _ENTRIES = (
         doi="10.1177/1536867X20909691",
     ),
     Reference(
+        GPPML,
+        ("Ohyun Kwon", "Jangsu Yoon", "Yoto V. Yotov"),
+        2026,
+        "A Generalized Poisson-Pseudo Maximum Likelihood Estimator",
+        kind="article",
+        journal="Journal of Business & Economic Statistics",
+        volume="44",
+        number="2",
+        pages="560-573",
+        doi="10.1080/07350015.2025.2544190",
+    ),
+    Reference(
+        WZ,
+        ("Martin Weidner", "Thomas Zylkin"),
+        2021,
+        "Bias and consistency in three-way gravity models",
+        kind="article",
+        journal="Journal of International Economics",
+        volume="132",
+        pages="103513",
+        doi="10.1016/j.jinteco.2021.103513",
+    ),
+    Reference(
         JOCHMANS,
         ("Koen Jochmans",),
         2017,
@@ -231,3 +258,17 @@ def reference_keys(estimator: Estimator) -> tuple[str, ...]:
 def references(estimator: Estimator) -> tuple[Reference, ...]:
     """The references of :func:`reference_keys`, as records."""
     return tuple(REGISTRY[key] for key in reference_keys(estimator))
+
+
+_METHOD_FOOTER = {
+    GPPML: "Kwon et al. (2026)",
+    JOCHMANS: "Jochmans (2017)",
+    WZ: "Weidner & Zylkin (2021)",
+}
+
+
+def method_citation(keys: Iterable[str]) -> str:
+    """One footer with the package reference and any invoked specialized methods."""
+    used = set(keys)
+    cited = [label for key, label in _METHOD_FOOTER.items() if key in used]
+    return "; ".join((BBP_TABLE_NOTE.removesuffix("."), *cited)) + "."

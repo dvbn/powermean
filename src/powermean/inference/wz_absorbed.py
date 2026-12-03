@@ -12,10 +12,11 @@ from dataclasses import dataclass
 import numpy as np
 
 from powermean.data.sample_fe_state import same_bits
+from powermean.inference.absorbed_convergence_input import RequestedInput
 from powermean.inference.absorbed_preflight import sampling_units
 from powermean.inference.absorbed_rank import absorbed_count
 from powermean.inference.absorbed_rows import influence_rows
-from powermean.inference.convention import ClusterCodes
+from powermean.inference.convention import ClusterCodes, Covariance
 from powermean.inference.ssc import convention_counts, resolve_convention
 from powermean.inference.wz_binding import (
     capture_rows,
@@ -62,6 +63,25 @@ def joint_scale(
     """Evaluate the requested WZ matrix on this input's fresh geometry and point."""
     if handoff is not None:
         handoff.take()
+    covariance, scale, details, information = requested_wz(scale_input, controls)
+    evidence = FEScaleEvidence(
+        scale_input.binding,
+        scale_input.request,
+        influence_rows(scale_input),
+        covariance,
+        scale,
+        details=details,
+    )
+    result_scale = FEScaleResult(scale_input, evidence)
+    if handoff is not None:
+        handoff.latest = information
+    return result_scale
+
+
+def requested_wz(
+    scale_input: FEScaleInput | RequestedInput, controls: WZControls
+) -> tuple[Covariance, ReportedScale, FEScaleDetails, Information]:
+    """Evaluate the WZ operator on its actual inputs and return its information."""
     request, geometry = scale_input.request, scale_input.geometry
     point, sample = geometry.point, geometry.point.sample
     if request.adjustment != "wz" or len(request.clusters) != 1:
@@ -139,17 +159,7 @@ def joint_scale(
         covariance_error=failure,
         wz=result,
     )
-    evidence = FEScaleEvidence(
-        scale_input.binding,
-        request,
-        influence_rows(scale_input),
-        covariance,
-        ReportedScale(
-            gamma=point.theta, order=scale_input.order, standard_errors=errors
-        ),
-        details=details,
+    scale = ReportedScale(
+        gamma=point.theta, order=scale_input.order, standard_errors=errors
     )
-    result_scale = FEScaleResult(scale_input, evidence)
-    if handoff is not None:
-        handoff.latest = information
-    return result_scale
+    return covariance, scale, details, information

@@ -1,6 +1,6 @@
 """``vcov="robust"`` of a cancelled or mixed fit is the joint fit's robust covariance.
 
-Robust is the observation-level
+Owner's ruling of 27 November 2026 (issue #53): robust is the observation-level
 covariance on joint and cancelled fits alike, with the joint fit's small-sample
 convention; the group-level sandwich is an explicit cluster request.  At
 ``tau = 1`` the joint and cancelled estimators coincide, so every covariance must

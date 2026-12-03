@@ -16,12 +16,16 @@ from __future__ import annotations
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
+from time import perf_counter
 from types import MethodType, ModuleType
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from powermean.solve.iols.absorbed_fit import PreparedGeometry
 
 from powermean._prepare.compose import PreparedFrame, _isolated_sample_base
 from powermean.data import sample_fe as _sample_fe
@@ -48,7 +52,12 @@ from powermean.data.sample_fe import _owned_fixed, close
 from powermean.data.sample_fe_source import Derived, Source, _owned_source_original
 from powermean.data.sample_fe_state import FESample, same_bits
 from powermean.data.specs import FixedEffectFormulation
-from powermean.errors import CoverageWarning, NumericalWarning, SpecificationError
+from powermean.errors import (
+    ConvergenceError,
+    CoverageWarning,
+    NumericalWarning,
+    SpecificationError,
+)
 from powermean.fe import certificate_basis as _count_basis
 from powermean.fe import retained_live as _count_live
 from powermean.fe.cancel import (
@@ -78,7 +87,7 @@ from powermean.fe.groups import (
     _cancelled_label_partition,
     _CancelledLabelPartition,
 )
-from powermean.fe.profile import cold_state
+from powermean.fe.profile import ProfileState, cold_state
 from powermean.formula.frame import Design, ModelFrame
 from powermean.inference import absorbed_rank as _count_rank
 from powermean.inference.absorbed import AbsorbedScale, preflight_absorbed_scale
@@ -97,7 +106,9 @@ from powermean.inference.wz_resources import joint_bounds
 from powermean.interface import numeric_execution as _count_execution
 from powermean.interface._ordinary_pair_default import _ordinary_pair
 from powermean.interface.cancelled_fit import (
+    CellHandoff,
     ShortGroupHandoff,
+    _CancelledVariancePilot,
     _PreparedCancelledLayout,
     fit_cancelled_private,
 )
@@ -106,22 +117,30 @@ from powermean.interface.cancelled_selection import (
     CancelledFitPolicy,
     CancelledSelection,
     NamedFEBlock,
+    _resolve_cancel_index,
     default_diagnostic,
     select_cancelled_block,
 )
 from powermean.interface.fe_bias import (
     BiasFitInputs,
+    BiasSampling,
+    CellSampling,
     apply_cancelled_bias,
+    apply_joint_bias,
     apply_joint_wz_bias,
     bias_sampling,
     coefficient_ppml,
+    joint_bias_sampling,
+    retain_cell_inference,
     unsupported_bias,
+    use_cell_inference,
     wz_formula_intercept,
     wz_pair_name,
 )
 from powermean.interface.fe_bias import (
     unavailable as coefficient_unavailable,
 )
+from powermean.interface.fe_bias_options import cell_sampling_names
 from powermean.interface.fe_cancelled_result import CancelledResultBackend
 from powermean.interface.fe_joint_result import (
     AbsorbedResultBackend,
@@ -139,7 +158,12 @@ from powermean.interface.fe_result_backends import (
     CancelledState,
     FEView,
 )
-from powermean.interface.fe_root import SameSampleTrigger, coverage_warning, root_audit
+from powermean.interface.fe_root import (
+    _OWNED_TERMINAL_COVARIANCE,
+    SameSampleTrigger,
+    coverage_warning,
+    root_audit,
+)
 from powermean.interface.numeric_execution import (
     NumericExecution,
     _bind_retained_basis,
@@ -161,6 +185,8 @@ from powermean.interface.sample import (
     SampleOutcome,
     _owned_sample_walk_original,
     _prepare_owned_sample,
+    _rebind_owned_power_target,
+    _reuse_owned_power_sample,
     _same_sample,
     admitted_outcome,
     analysis_record,
@@ -172,41 +198,61 @@ from powermean.interface.sample import (
 from powermean.interface.sample_records import (
     CollinearityInvocation,
     SampleRequest,
+    same_grouping,
     same_problem,
     start,
 )
 from powermean.model.order import IndexArray, _flags
 from powermean.model.order_scale import OrderScale
-from powermean.model.variance import FloatArray, PowerVariance
+from powermean.model.variance import FloatArray, NB2Variance, PowerVariance
 from powermean.results.absorbed_assessment_handoff import AssessmentHandoff
 from powermean.results.absorbed_outcome_records import RetainedOutcomeSnapshot
 from powermean.results.cancelled_bias import CancelledBias
+from powermean.results.cancelled_inference import request_convention
+from powermean.results.cancelled_recovery import recover_scales
 from powermean.results.cancelled_retained import (
     NO_RETAINED_SLOPE,
     CancelledReporting,
 )
 from powermean.results.fe_sample import ClosedRows
+from powermean.results.joint_bias import JointBias
 from powermean.results.numeric_assessment import NumericAssessmentHandoff
-from powermean.results.result import Result
+from powermean.results.result import Result, not_certified
 from powermean.results.retained_hc import RetainedHC, initial_hc_from_envelope
 from powermean.results.retained_hc_records import HCInferenceRequest
 from powermean.results.retained_inference import (
     InferenceRequest,
     RetainedInference,
     initial_inference_from_envelope,
+    retained_convention,
 )
 from powermean.results.wz_bias import WZBias
-from powermean.solve import newton_absorbed, newton_profiled
+from powermean.solve import (
+    absorbed_certificate_point,
+    absorbed_convergence,
+    newton_absorbed,
+    newton_profiled,
+)
 from powermean.solve.absorbed_certificate import CandidateAudit
 from powermean.solve.absorbed_certificate_history import (
     CandidateHistory,
+    index_history,
     profiled_history,
 )
 from powermean.solve.absorbed_certificate_scale import CovarianceRequest
-from powermean.solve.absorbed_direction import IndexStart
+from powermean.solve.absorbed_convergence_records import FEConvergencePoint
+from powermean.solve.absorbed_direction import IndexPoint, IndexStart
 from powermean.solve.absorbed_root_records import OPERATION
+from powermean.solve.cancelled_convergence import ReplayedCancelledPoint
 from powermean.solve.cancelled_records import RootOptions
 from powermean.solve.certificate import outside_convex
+from powermean.solve.gppml_variance import (
+    VARIANCE_FAILURES,
+    VARIANCE_QUADRATIC_BOUNDARY,
+    VARIANCE_UNIDENTIFIED,
+    GPPMLPlan,
+    cvmrtest,
+)
 from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.options import root_initializer_options
 from powermean.solve.reduced_execution import ReducedExecution
@@ -217,9 +263,19 @@ from powermean.systems import profiled as _profiled
 from powermean.systems.admitted import FitRows
 from powermean.systems.profiled import ProfiledProblem
 
+if TYPE_CHECKING:
+    from powermean.inference.gppml_covariance import (
+        GPPMLCovariance,
+        JointGPPMLCovarianceRequest,
+        JointVariancePilot,
+    )
+    from powermean.solve.gppml_variance import MomentFit
+
 _RETAINED_BASIS_BINDER = _bind_retained_basis
 _OPERATIONAL_BASIS_ADAPTERS = (_operational_data, _rebind_operational_basis)
 _OWNED_ROOT_AUDIT = root_audit
+# R106: start the owned automatic initializer with one marginal FE update.
+_MARGINAL_ROOT_OPENING = True
 
 
 def unavailable(feature: str) -> SpecificationError:
@@ -245,14 +301,24 @@ def _wz_domain(spec: Specification) -> bool:
 def _coefficient_domain(spec: Specification) -> None:
     """Keep the published PPML request distinct from general BBP admission."""
     if spec.bias_correction == "wz":
+        if spec.bias_group is not None:
+            raise unsupported_bias("bias_group applies to joint BBP corrections")
         coefficient_ppml(spec.estimator.mean.omega, spec.estimator.variance)
         if spec.bread != "observed":
             raise coefficient_unavailable("observed PPML bread required")
     elif spec.bias_correction is not None:
-        if spec.cancel is None:
-            raise unsupported_bias("joint-cell integration remains open; select cancel")
         if spec.estimator.mean.omega == 0:
             raise unsupported_bias("bias correction is not needed at omega=0")
+        if spec.bias_correction == "cell":
+            cell_sampling_names(spec.bias_group, spec.fe_vcov, explicit_cluster=spec.explicit_cluster)
+        elif spec.cancel is not None and spec.bias_group is not None:
+            raise unsupported_bias("bias_group applies to joint BBP corrections")
+        if (
+            spec.cancel is None
+            and spec.bias_correction != "cell"
+            and spec.bias_group is None
+        ):
+            raise unsupported_bias("joint short-group correction requires bias_group")
 
 
 def _initial_domain(spec: Specification) -> None:
@@ -280,13 +346,39 @@ def _initial_domain(spec: Specification) -> None:
         and not wz
         and resolve_convention(spec.ssc).values != STATA
     ):
-        raise unavailable(str(spec.ssc))
+        raise SpecificationError(
+            "specification.unsupported_inference",
+            {
+                "method": "WZ coefficient",
+                "case": (
+                    f"ordinary covariance on a pair-cancelled fit with ssc={spec.ssc!r} "
+                    "(requires the Stata SSC convention)"
+                ),
+            },
+        )
+
+
+def _bind_cell(
+    spec: Specification, dependence: BoundDependence,
+) -> tuple[CellSampling, dict[str, ClusterCodes]]:
+    """Encode each column once across scientific and reporting requests."""
+    names = cell_sampling_names(
+        spec.bias_group, spec.fe_vcov, explicit_cluster=spec.explicit_cluster,
+    )
+    request = spec.fe_vcov
+    reporting = request.dimensions if isinstance(request, ClusterRequest) else ()
+    codes = {
+        name: dependence.cluster_codes(name)
+        for name in dict.fromkeys((*names, *reporting))
+    }
+    return CellSampling(tuple(codes[name] for name in names), dependence.count), codes
 
 
 def _joint_covariance_request(
     spec: Specification,
     sample: FESample,
     dependence: BoundDependence,
+    known_clusters: Mapping[str, ClusterCodes] | None = None,
 ) -> CovarianceRequest:
     """Build the exact current-point :class:`CovarianceRequest` for a joint FE fit."""
     fe_vcov = spec.fe_vcov
@@ -303,7 +395,9 @@ def _joint_covariance_request(
         )
     if isinstance(fe_vcov, ClusterRequest):
         clusters = tuple(
-            (name, dependence.cluster_codes(name).codes) for name in fe_vcov.dimensions
+            (name, (dependence.cluster_codes(name) if known_clusters is None
+                    else known_clusters[name]).codes)
+            for name in fe_vcov.dimensions
         )
         if (
             len(clusters) == 1
@@ -453,6 +547,353 @@ def _same_polish_sample(original: FESample, diagnosed: FESample) -> bool:
     )
 
 
+@contextmanager
+def _joint_native_candidate(  # noqa: PLR0913
+    spec: Specification,
+    sample: FESample,
+    outcome: SampleOutcome,
+    mapped: FloatArray | None,
+    *,
+    numeric: NumericFit | None,
+    prepared_basis: CertificateBasis | None,
+    execution: NumericExecution | None,
+    existence: newton_profiled.Existence | None,
+    group_mean_opening: bool,
+    opening_effects: ProfileState | None = None,
+    variance_pilot: bool = False,
+    power_opening: _JointPowerPilot | None = None,
+) -> Iterator[
+    tuple[
+        newton_profiled.ProfiledCandidate | newton_absorbed.IndexCandidate,
+        ProfiledProblem,
+        FEConvergencePoint | None,
+    ]
+]:
+    """Keep the native candidate's workspace live through its consumer."""
+    controls = spec.fe_solver_options
+    assert controls is not None
+    assert controls.absorbed_options is not None
+    inner = controls.absorbed_options
+    problem = (
+        absorbed_certificate_point.problem_of(sample, spec.estimator.variance)
+        if numeric is None
+        else ProfiledProblem._from_numeric(numeric, spec.estimator.variance)
+    )
+    if power_opening is not None:
+        mapped, opening_effects = power_opening.opening(sample, problem)
+        if not problem.n_slopes and inner.absorbed == "profiled":
+            mapped = None
+    replayed: list[FEConvergencePoint] = []
+
+    def strict_replay(whole, _controls):
+        # This callback only clears an original alarm that already recorded the
+        # native convergence criterion. The final history independently checks it.
+        record = absorbed_convergence.replay_joint_point(
+            whole,
+            spec.options,
+            inner,
+            native_reason="native_stop",
+            native_converged=True,
+            basis=prepared_basis,
+            numeric=problem,
+        )
+        replayed[:] = [record]
+        return record.check.accepted
+
+    with _joint_workspace(
+        problem, prepared_basis, execution, profiled=inner.absorbed == "profiled"
+    ):
+        trigger = _Coordinator(outcome)
+        if inner.absorbed == "index":
+            assert sample.grouping is not None
+            start = (
+                None
+                if mapped is None
+                else IndexStart(mapped, opening_effects or cold_state(sample.grouping))
+            )
+            call = newton_absorbed._IndexCall(
+                sample,
+                spec.estimator.variance,
+                spec.options,
+                inner,
+                trigger,
+                admitted_outcome,
+                None,
+                start,
+                group_mean_opening=group_mean_opening,
+                native_result_admission=True,
+            )
+            candidate = newton_absorbed._solve_numeric(call, problem)
+        else:
+            call = newton_profiled._ProfiledCall(
+                sample,
+                spec.estimator.variance,
+                spec.options,
+                inner,
+                trigger,
+                admitted_outcome,
+                None,
+                None if mapped is None else Start(mapped, "user"),
+                None
+                if variance_pilot
+                else newton_profiled._ZeroRowPolish(_same_polish_sample, strict_replay),
+                existence=existence,
+                final_work_purpose="variance_pilot" if variance_pilot else "result",
+                marginal_opening=numeric is not None,
+                group_mean_opening=group_mean_opening,
+                native_result_admission=True,
+                opening_effects=opening_effects,
+            )
+            candidate = newton_profiled._solve_numeric(call, problem)
+        yield candidate, problem, None if not replayed else replayed[0]
+
+
+def _joint_native_audit(  # noqa: PLR0913
+    spec: Specification,
+    sample: FESample,
+    outcome: SampleOutcome,
+    scale: AbsorbedScale,
+    mapped: FloatArray | None,
+    *,
+    numeric: NumericFit | None,
+    prepared_basis: CertificateBasis | None,
+    execution: NumericExecution | None,
+    existence: newton_profiled.Existence | None,
+    group_mean_opening: bool,
+    opening_effects: ProfileState | None = None,
+    power_opening: _JointPowerPilot | None = None,
+) -> CandidateAudit:
+    """Native final work and fresh equations, without constructing an assessor."""
+    with _joint_native_candidate(
+        spec,
+        sample,
+        outcome,
+        mapped,
+        numeric=numeric,
+        prepared_basis=prepared_basis,
+        execution=execution,
+        existence=existence,
+        group_mean_opening=group_mean_opening,
+        opening_effects=opening_effects,
+        power_opening=power_opening,
+    ) as (candidate, problem, replay):
+        return absorbed_convergence.audit_joint_candidate(
+            candidate,
+            scale=scale,
+            numeric=problem,
+            basis=prepared_basis,
+            replay=replay,
+        )
+
+
+@dataclass(frozen=True)
+class _JointPowerPilot:
+    """One native mean solve and the moments computed from its retained point."""
+
+    candidate: newton_profiled.ProfiledCandidate | newton_absorbed.IndexCandidate
+    problem: ProfiledProblem
+    slopes: FloatArray
+    effects: ProfileState
+    variance: PowerVariance | NB2Variance
+    moments: Mapping[str, object]
+    pilot_seconds: float
+    variance_seconds: float
+    _covariance: tuple[JointGPPMLCovarianceRequest, JointVariancePilot] | None = None
+
+    def opening(
+        self, sample: FESample, problem: ProfiledProblem
+    ) -> tuple[FloatArray, ProfileState]:
+        """Transfer the retained coefficients in the destination's own identities."""
+        origin = self.candidate.sample
+        if origin is not sample and not _same_polish_sample(origin, sample):
+            raise ValueError(
+                "the power pilot and final solve need the same coordinates"
+            )
+        effects = self.effects
+        if effects.grouping is problem.grouping:
+            return self.slopes, effects
+        if not same_grouping(effects.grouping, problem.grouping):
+            raise ValueError("the power pilot effects need the same grouping")
+        return self.slopes, ProfileState(problem.grouping, effects.coefficients)
+
+    def history(self) -> CandidateHistory:
+        """The native point's owned history for use as a selected-root origin."""
+        candidate = self.candidate
+        if isinstance(candidate, newton_profiled.ProfiledCandidate):
+            return profiled_history(
+                candidate, _problem=self.problem, purpose="variance_pilot"
+            )
+        return index_history(candidate, _problem=self.problem)
+
+
+def _joint_power_pilot(
+    spec: Specification,
+    outcome: SampleOutcome,
+    basis: CertificateBasis | None,
+    execution: NumericExecution | None,
+    plan: GPPMLPlan,
+) -> _JointPowerPilot:
+    """Run the configured native mean route and estimate variance on its fixed rows."""
+    sample = outcome.sample
+    controls = spec.fe_solver_options
+    assert sample is not None
+    assert controls is not None
+    deferred = deferred_analysis(outcome)
+    existence = (
+        _decision(deferred, controls.sample_analysis == "exact")
+        if deferred is not None
+        else _light_decision
+        if controls.sample_analysis == "light"
+        else None
+    )
+    mapped = _mapped_start(
+        spec,
+        sample.active_names,
+        np.empty(0) if sample.design is None else sample.design.scale,
+    )
+    started = perf_counter()
+    with _joint_native_candidate(
+        spec,
+        sample,
+        outcome,
+        mapped,
+        numeric=None if execution is None else execution.numeric,
+        prepared_basis=basis,
+        execution=execution,
+        existence=existence,
+        group_mean_opening=_joint_group_mean_opening(spec, sample, outcome),
+        variance_pilot=True,
+    ) as (candidate, problem, _):
+        attempt = candidate.attempts[candidate.retained]
+        if attempt.reason not in ("native_stop", "profile_only") or (
+            attempt.final is None or not attempt.final.complete
+        ):
+            raise ConvergenceError(
+                "convergence.not_converged",
+                {"reason": f"G-PPML pilot: {attempt.reason}"},
+                status=attempt.reason,
+                last_state=attempt,
+            )
+        point = candidate.point().point
+        if isinstance(point, IndexPoint):
+            recovery = point.recovered
+            assert recovery is not None
+            assert recovery.normalization is not None
+            held = ProfileState(problem.grouping, recovery.normalization.effects)
+        else:
+            held = point.state
+        variance_start = perf_counter()
+        record = {
+            "family": plan.family,
+            "pilot_tau": spec.estimator.variance.tau,
+            "pilot_status": attempt.reason,
+            "pilot_rows": sample.count,
+            "pilot_effective_n": sample.count,
+            "pilot_iterations": candidate.iterations,
+        }
+        request = plan._covariance
+        covariance_reason = None
+        if request is not None:
+            covariance_options = spec.fe_vcov
+            declared_cluster = spec.explicit_vcov and isinstance(
+                covariance_options, ClusterRequest
+            )
+            if (
+                spec.bread != "observed" or spec.bias_correction == "wz"
+                or (
+                    isinstance(covariance_options, ClusterRequest)
+                    and (
+                        len(covariance_options.dimensions) != 1
+                        or covariance_options.multiway is not OMITTED
+                        or covariance_options.adjustment == "wz"
+                    )
+                )
+            ):
+                covariance_reason = (
+                    "the requested covariance is outside the explicit observed "
+                    "one-way cluster scope"
+                )
+            elif not declared_cluster:
+                covariance_reason = (
+                    "variance-estimation uncertainty was omitted because no one-way "
+                    "cluster was declared"
+                )
+        moments_fit: list[MomentFit] | None = (
+            [] if request is not None and covariance_reason is None else None
+        )
+        try:
+            with np.errstate(
+                over="raise", divide="raise", invalid="raise", under="ignore"
+            ):
+                mean = np.exp(point.index)
+                variance, moments = plan.estimate(
+                    problem.z, mean, sample.data.design[:, sample.active],
+                    cvmrtest, record,
+                    _capture=None if moments_fit is None else moments_fit.append,
+                )
+        except (FloatingPointError, np.linalg.LinAlgError) as error:
+            raise plan.failure(record, reason=f"G-PPML working means: {error}") from error
+        covariance = None
+        if request is not None:
+            from powermean.inference.gppml_covariance import (  # noqa: PLC0415
+                GPPMLCovarianceUnavailable,
+                joint_variance_pilot,
+            )
+
+            if covariance_reason is not None:
+                if plan.family == "nb2" and (
+                    not isinstance(variance, NB2Variance) or variance.kappa == 0.0
+                ):
+                    covariance_reason = "adjustment requires a regular joint interior NB2 fit"
+                request.result = GPPMLCovarianceUnavailable(covariance_reason)
+            elif moments_fit:
+                try:
+                    assert controls.absorbed_options is not None
+                    held_variance = joint_variance_pilot(
+                        moments_fit[0], request, sample=candidate.sample, basis=basis,
+                        problem=problem, index=point.index,
+                        controls=controls.absorbed_options,
+                        projection=attempt.final.absorbed if attempt.final.point is point
+                        else None,
+                    )
+                    covariance = (request, held_variance)
+                except (
+                    ArithmeticError, ValueError, MemoryError, np.linalg.LinAlgError,
+                ) as error:
+                    request.result = GPPMLCovarianceUnavailable(str(error))
+        return _JointPowerPilot(
+            candidate,
+            problem,
+            point.theta,
+            held,
+            variance,
+            moments,
+            variance_start - started,
+            perf_counter() - variance_start,
+            covariance,
+        )
+
+
+def _joint_group_mean_opening(
+    spec: Specification, sample: FESample, outcome: SampleOutcome
+) -> bool:
+    """The fixed-variance arithmetic-mean opening and its divergence exception."""
+    family = spec.estimator.variance
+    grouping = sample.grouping
+    return (
+        _selected_root(spec) is None
+        and spec.estimator.mean.omega == 1.0
+        and (
+            (type(family) is PowerVariance and family.tau > 1.0)
+            or (type(family) is NB2Variance and family.kappa > 0.0)
+        )
+        and (
+            not outcome.existence_deferred
+            or (grouping is not None and len(grouping.blocks) > 2)
+        )
+    )
+
+
 def _joint_audit(  # noqa: PLR0913
     spec: Specification,
     sample: FESample,
@@ -464,6 +905,7 @@ def _joint_audit(  # noqa: PLR0913
     prepared_basis: CertificateBasis | None = None,
     execution: NumericExecution | None = None,
     existence: newton_profiled.Existence | None = None,
+    power_opening: _JointPowerPilot | None = None,
 ) -> CandidateAudit:
     """Keep the existing solver/assessment sequence under the resolved request.
 
@@ -479,12 +921,31 @@ def _joint_audit(  # noqa: PLR0913
     assert inner is not None
     omega = spec.estimator.mean.omega
     target = _selected_root(spec)
+    group_mean_opening = _joint_group_mean_opening(spec, sample, outcome)
     audit: CandidateAudit
+    if target is None and spec.certification == "convergence":
+        return _joint_native_audit(
+            spec,
+            sample,
+            outcome,
+            scale,
+            mapped,
+            numeric=numeric,
+            prepared_basis=prepared_basis,
+            execution=execution,
+            existence=existence,
+            group_mean_opening=group_mean_opening,
+            power_opening=power_opening,
+        )
     if target is not None:
         root = controls.root_options
         assert root is not None
         run_root = root_audit
-        if (
+        if power_opening is not None:
+            history = power_opening.history()
+            run_root = partial(root_audit, variance_pilot=(history.candidate, history))
+            mapped = None
+        elif (
             mapped is None
             and numeric is not None
             and prepared_basis is not None
@@ -511,6 +972,7 @@ def _joint_audit(  # noqa: PLR0913
                         None,
                         final_work_purpose="root_initializer",
                         root_initializer_restart=spec.options.retry == 1,
+                        marginal_opening=_MARGINAL_ROOT_OPENING,
                     )
                     candidate = newton_profiled._solve_numeric(call, problem)
                     history = profiled_history(
@@ -518,7 +980,13 @@ def _joint_audit(  # noqa: PLR0913
                     )
                     return candidate, history
 
-            run_root = partial(root_audit, owned_convex=owned_convex)
+            run_root = partial(
+                root_audit,
+                owned_convex=owned_convex,
+                _terminal_covariance=_OWNED_TERMINAL_COVARIANCE,
+            )
+        if spec.certification == "convergence":
+            run_root = partial(run_root, certification=spec.certification)
         audit = run_root(
             sample,
             target,
@@ -538,6 +1006,15 @@ def _joint_audit(  # noqa: PLR0913
             if numeric is None
             else ProfiledProblem._from_numeric(numeric, spec.estimator.variance)
         )
+        opening_effects = None
+        if power_opening is not None:
+            if owned_problem is None:
+                owned_problem = absorbed_certificate_point.problem_of(
+                    sample, spec.estimator.variance
+                )
+            mapped, opening_effects = power_opening.opening(sample, owned_problem)
+            if not owned_problem.n_slopes and inner.absorbed == "profiled":
+                mapped = None
         with _joint_workspace(
             owned_problem,
             prepared_basis,
@@ -560,7 +1037,9 @@ def _joint_audit(  # noqa: PLR0913
                 start = (
                     None
                     if mapped is None
-                    else IndexStart(mapped, cold_state(sample.grouping))
+                    else IndexStart(
+                        mapped, opening_effects or cold_state(sample.grouping)
+                    )
                 )
                 if owned_problem is None:
                     candidate = newton_absorbed.solve(
@@ -572,6 +1051,7 @@ def _joint_audit(  # noqa: PLR0913
                         admit=admitted_outcome,
                         assess=assessor,
                         start=start,
+                        _group_mean_opening=group_mean_opening,
                     )
                 else:
                     call = newton_absorbed._IndexCall(
@@ -583,6 +1063,7 @@ def _joint_audit(  # noqa: PLR0913
                         admitted_outcome,
                         assessor,
                         start,
+                        group_mean_opening=group_mean_opening,
                     )
                     candidate = newton_absorbed._solve_numeric(call, owned_problem)
             else:
@@ -604,6 +1085,7 @@ def _joint_audit(  # noqa: PLR0913
                             _same_polish_sample, assessor.strictly_assess
                         ),
                         existence=existence,
+                        _group_mean_opening=group_mean_opening,
                     )
                 else:
                     numeric_assessor = cast("NumericAssessmentHandoff", assessor)
@@ -620,6 +1102,9 @@ def _joint_audit(  # noqa: PLR0913
                             _same_polish_sample, numeric_assessor.strictly_assess
                         ),
                         existence=existence,
+                        marginal_opening=True,
+                        group_mean_opening=group_mean_opening,
+                        opening_effects=opening_effects,
                     )
                     candidate = newton_profiled._solve_numeric(
                         profiled_call, owned_problem
@@ -639,6 +1124,7 @@ def _joint_sample(  # noqa: PLR0913
     defer_existence: bool = False,
     known: GammaResult | None = None,
     light_screens: bool = False,
+    iols_geometry: PreparedGeometry | None = None,
 ) -> tuple[ModelFrame | None, OrderSample, SampleOutcome]:
     """Produce the original ordered sample and fresh outcome in their exact order.
 
@@ -650,6 +1136,11 @@ def _joint_sample(  # noqa: PLR0913
         order_sample, order_rows = frame._order_parts(
             omega, positive_only=problem.positive_only
         )
+        iols_controls = {} if iols_geometry is None else {
+            "retain_start_data": True,
+            "rank_projection": iols_geometry.rank,
+            "reuse_flagged_support_design": omega == 1 and request.variance == PowerVariance(1),
+        }
         outcome = (
             _prepare_owned_sample(
                 frame,
@@ -659,6 +1150,7 @@ def _joint_sample(  # noqa: PLR0913
                 defer_existence=defer_existence,
                 known=known,
                 light_screens=light_screens,
+                **iols_controls,
             )
             if _prepare_owned_sample is _OWNED_COORDINATOR
             else _prepare_owned_sample(
@@ -706,6 +1198,8 @@ def _numeric_joint_sample(  # noqa: PLR0913
     defer_existence: bool = False,
     known: GammaResult | None = None,
     light_screens: bool = False,
+    power_origin: _JointPowerPreparation | None = None,
+    iols_geometry: PreparedGeometry | None = None,
 ) -> tuple[
     ModelFrame | None,
     OrderSample,
@@ -725,11 +1219,21 @@ def _numeric_joint_sample(  # noqa: PLR0913
             defer_existence=defer_existence,
             known=known,
             light_screens=light_screens,
+            **({} if iols_geometry is None else {"iols_geometry": iols_geometry}),
         )
         if _joint_sample is _OWNED_JOINT_SAMPLE
         else _joint_sample(problem, prep, frame, request, omega)
     )
     original_source = _numeric_source_original()
+    if (
+        power_origin is not None
+        and original_source
+        and _joint_sample is _OWNED_JOINT_SAMPLE
+        and _admit_owned_sample_outcome is _OWNED_OUTCOME_ADMITTER
+    ):
+        carried = _rebind_joint_power_sample(power_origin, outcome)
+        if carried is not None:
+            return model, power_origin.order, *carried
     execution = (
         bind_numeric_sample(prep, outcome, order_sample, source=problem._numeric_source)
         if original_source
@@ -779,6 +1283,111 @@ def _numeric_joint_sample(  # noqa: PLR0913
 _NUMERIC_JOINT_SAMPLE = _numeric_joint_sample
 
 
+def _reuse_joint_power_sample(
+    pilot: SampleOutcome,
+    request: SampleRequest,
+    order_sample: OrderSample,
+    execution: NumericExecution,
+) -> tuple[SampleOutcome, RetainedOutcomeSnapshot] | None:
+    """Admit the next power on this operation's existing numeric sample."""
+    if not _owns_power_sample(pilot, execution):
+        return None
+    target = _reuse_owned_power_sample(pilot, request)
+    if target is None:
+        return None
+    snapshot = _admit_owned_sample_outcome(
+        target,
+        context=execution.preparation.context,
+        order_sample=order_sample,
+        execution=execution,
+    )
+    return target, snapshot
+
+
+@dataclass(frozen=True)
+class _JointPowerPreparation:
+    """The pilot's admitted sample and its still-live basis and execution."""
+
+    order: OrderSample
+    outcome: SampleOutcome
+    execution: NumericExecution | None
+    basis: CertificateBasis | None
+
+
+def _owns_power_sample(pilot: SampleOutcome, execution: NumericExecution) -> bool:
+    """Require the live numeric producer and the original admitted outcome."""
+    operation = execution.preparation.context._operation
+    return (
+        operation is not None
+        and operation.numeric is execution.numeric
+        and operation.frame is pilot.prepared
+        and execution._sample is not None
+        and execution._sample is pilot.sample
+        and id(pilot) in operation.maps.outcome_memo
+        and any(owned is pilot for owned in operation.maps._outcome_refs)
+    )
+
+
+def _rebind_joint_power_sample(
+    prepared: _JointPowerPreparation, target: SampleOutcome
+) -> tuple[SampleOutcome, RetainedOutcomeSnapshot, NumericExecution] | None:
+    """Admit a freshly composed destination walk before sharing the pilot owner."""
+    execution = prepared.execution
+    if execution is None or not _owns_power_sample(prepared.outcome, execution):
+        return None
+    admitted = _rebind_owned_power_target(prepared.outcome, target)
+    if admitted is None:
+        return None
+    snapshot = _admit_owned_sample_outcome(
+        admitted,
+        context=execution.preparation.context,
+        order_sample=prepared.order,
+        execution=execution,
+    )
+    return admitted, snapshot, execution
+
+
+def _joint_power_final(
+    problem: PreparedProblem,
+    pilot: _JointPowerPilot,
+    stacklevel: int,
+    prepared: _JointPowerPreparation,
+    plan: GPPMLPlan,
+    native_basis: ModuleType | None,
+    refused_cancel: str | None,
+) -> Result:
+    """Deliver the normal joint fit at the variance stage's parameter."""
+    target = plan.resolve(pilot.variance)
+    _initial_domain(target)
+    started = perf_counter()
+    result = _joint(
+        problem,
+        target,
+        stacklevel + 2,
+        _native_basis=native_basis,
+        _refused_cancel=refused_cancel,
+        _power_preparation=prepared,
+        _power_opening=pilot,
+    )
+    result._record_gppml(
+        {
+            "family": plan.family,
+            "pilot_tau": pilot.candidate.variance.tau,
+            "pilot_rows": pilot.candidate.sample.count,
+            "pilot_iterations": pilot.candidate.iterations,
+            "pilot_status": pilot.candidate.reason,
+            **plan.parameter(pilot.moments),
+            "scale": pilot.moments["h"],
+            "variance_steps": pilot.moments["steps"],
+            "variance_converged": pilot.moments["converged"],
+            "pilot_seconds": pilot.pilot_seconds,
+            "variance_seconds": pilot.variance_seconds,
+            "final_seconds": perf_counter() - started,
+        }
+    )
+    return result
+
+
 def _announce_defaults(
     problem: PreparedProblem, spec: Specification
 ) -> tuple[str, ...]:
@@ -805,7 +1414,7 @@ def _announce_defaults(
 def _with_zero_row_warning(
     audit: CandidateAudit | None, result: Result, *, stacklevel: int
 ) -> Result:
-    """Report the original fitted-mean warning on the strictly verified return."""
+    """Report the fitted-mean warning under the actual successful policy."""
     candidate = None if audit is None else audit.history.candidate
     if type(candidate) is not newton_profiled.ProfiledCandidate:
         return result
@@ -814,11 +1423,18 @@ def _with_zero_row_warning(
         return result
     assert alarm.zero_rows is not None
     provenance = result.provenance
-    if not provenance.certified or provenance.status != "verified":
-        raise ValueError("a fit polished after a zero-row alarm must be verified")
+    if not (
+        (provenance.certified and provenance.status == "verified")
+        or (result.success and provenance.status == "converged")
+    ):
+        return result
     warnings.warn(
         NumericalWarning(
-            "numerical.zero_row_false_alarm",
+            (
+                "numerical.zero_row_native_stop"
+                if provenance.status == "converged"
+                else "numerical.zero_row_false_alarm"
+            ),
             {"positions": alarm.zero_rows.positions.tolist()},
             status=provenance.status,
             certificate=result.certificate,
@@ -835,9 +1451,13 @@ def _joint(
     *,
     _native_basis: ModuleType | None = None,
     _refused_cancel: str | None = None,
+    _slope_free_cancel: str | Literal[True] | None = None,
     _defer: bool = True,
     _known: GammaResult | None = None,
     _existence: Mapping[str, object] | None = None,
+    _gppml_plan: GPPMLPlan | None = None,
+    _power_preparation: _JointPowerPreparation | None = None,
+    _power_opening: _JointPowerPilot | None = None,
 ) -> Result:
     """Fresh sample, actual current-point provider, authentic solver and handoff.
 
@@ -881,23 +1501,77 @@ def _joint(
             {"first": "sample_request", "second": "current estimator/domain"},
         )
     light = controls.sample_analysis == "light"
+    iols_geometry = None
+    iols_started = 0.0
+    if spec.solver == "iols" and omega != 0:
+        from powermean.solve.iols.absorbed_fit import PreparedGeometry
+
+        assert variance is not None
+        iols_started = perf_counter()
+        iols_geometry = PreparedGeometry.for_fit(
+            omega, variance, sample_analysis=controls.sample_analysis, start=spec.start,
+            options=spec.iols_options, factor_fe=True, weighted=False,
+        )
     frame = prep.context.new_fit_frame()
-    model, order_sample, outcome, snapshot, execution = (
-        _numeric_joint_sample(
+    boundary_opening = (
+        _power_opening is not None
+        and _power_opening.moments.get("status") == VARIANCE_QUADRATIC_BOUNDARY
+    )
+    carried = None
+    if (
+        _power_preparation is not None
+        and _power_preparation.execution is not None
+        and _power_preparation.outcome.light_screened == light
+    ):
+        carried = _reuse_joint_power_sample(
+            _power_preparation.outcome,
+            request,
+            _power_preparation.order,
+            _power_preparation.execution,
+        )
+    shared_basis = None
+    if carried is not None:
+        assert _power_preparation is not None
+        model, order_sample, execution = (
+            frame._frame,
+            _power_preparation.order,
+            _power_preparation.execution,
+        )
+        outcome, snapshot = carried
+        shared_basis = _power_preparation.basis
+    elif _numeric_joint_sample is _NUMERIC_JOINT_SAMPLE:
+        model, order_sample, outcome, snapshot, execution = _numeric_joint_sample(
             problem,
             prep,
             frame,
             request,
             omega,
             basis_native=_native_basis,
-            defer_existence=_defer,
+            defer_existence=_defer and (light or iols_geometry is None),
             known=_known,
             light_screens=light,
+            power_origin=(
+                _power_preparation
+                if _power_opening is not None
+                and (boundary_opening or _selected_root(spec) is not None)
+                else None
+            ),
+            **({} if iols_geometry is None else {"iols_geometry": iols_geometry}),
         )
-        if _numeric_joint_sample is _NUMERIC_JOINT_SAMPLE
-        else _numeric_joint_sample(problem, prep, frame, request, omega)
-    )
+        if (
+            _power_preparation is not None
+            and execution is not None
+            and execution is _power_preparation.execution
+        ):
+            shared_basis = _power_preparation.basis
+    else:
+        model, order_sample, outcome, snapshot, execution = _numeric_joint_sample(
+            problem, prep, frame, request, omega
+        )
     deferred = deferred_analysis(outcome)
+    if boundary_opening and deferred is not None and shared_basis is not None:
+        # Keep the live basis with the solve, rather than the retained sample evidence.
+        deferred = replace(deferred, _basis=shared_basis)
     # R60 and R61: one switch for every estimator.  "light" (default): Stata's light
     # screens before the solve, no exact analysis; "exact": the exact analyses.
     asked = controls.sample_analysis == "exact"
@@ -908,6 +1582,15 @@ def _joint(
         prep = execution.preparation
         model = frame._frame
     screen: Mapping[str, object] | None = None
+    stage_failure: ConvergenceError | None = None
+    iols_failure = None
+    effects_only = (
+        _gppml_plan is not None
+        and outcome.sample is not None
+        and outcome.status == "complete"
+        and not outcome.sample.active_names
+    )
+    pilot_started = perf_counter() if effects_only else None
     try:
         if deferred is not None and asked:
             screen = _light_screen(deferred)
@@ -915,13 +1598,78 @@ def _joint(
                 verdict = deferred.analyze()
                 if verdict.kind == "refuses":
                     raise _Rerun(verdict, _existence_record(verdict, screen=screen))
+        if (
+            _gppml_plan is not None
+            and outcome.sample is not None
+            and outcome.status == "complete"
+            and not effects_only
+        ):
+            basis = (
+                None if execution is None else execution.prepare_basis(outcome.sample)
+            )
+            prepared = _JointPowerPreparation(order_sample, outcome, execution, basis)
+            try:
+                pilot = _joint_power_pilot(spec, outcome, basis, execution, _gppml_plan)
+            except ConvergenceError as error:
+                if spec.on_failure == "raise":
+                    raise
+                stage_failure = error
+            else:
+                return _joint_power_final(
+                    problem, pilot, stacklevel, prepared, _gppml_plan, _native_basis,
+                    _refused_cancel,
+                )
+        if (
+            _power_opening is not None
+            and outcome.sample is not None
+            and outcome.sample is not _power_opening.candidate.sample
+            and (
+                _selected_root(spec) is not None
+                or (
+                    (boundary_opening or isinstance(spec.estimator.variance, NB2Variance))
+                    and not _same_polish_sample(_power_opening.candidate.sample, outcome.sample)
+                )
+            )
+        ):
+            destination = "destination" if boundary_opening else "exterior"
+            stage_failure = ConvergenceError(
+                "convergence.not_converged",
+                {"reason": f"G-PPML could not bind the pilot point to the {destination} sample"},
+                status="pilot_handover_failed",
+                last_state=outcome.ledger,
+            )
+            if spec.on_failure == "raise":
+                raise stage_failure
         retained = audit = None
         initial: RetainedInference | RetainedHC | None = None
+        cell_raw = cell_active = None
         linear_saturated = False
-        status = outcome.status
-        correction = WZBias(None, None) if spec.bias_correction == "wz" else None
-        if outcome.sample is not None and outcome.status == "complete":
+        linear_check = None
+        status = outcome.status if stage_failure is None else stage_failure.status
+        bbp = spec.bias_correction if spec.cancel is None else None
+        correction: JointBias | WZBias | None = None
+        if spec.bias_correction == "wz":
+            correction = WZBias(None, None)
+        elif bbp is not None:
+            method: Literal["cell", "short_group"] = (
+                "cell" if bbp == "cell" else "short_group"
+            )
+            correction = JointBias(bbp, method, spec.bias_group, None)
+        if outcome.sample is not None and status == "complete":
             sample = outcome.sample
+            if _slope_free_cancel is not None:
+                assert sample.grouping is not None
+                blocks = sample.grouping.blocks
+                names = tuple(block.name for block in blocks)
+                index, _ = _resolve_cancel_index(
+                    names, tuple(block.n_levels for block in blocks), _slope_free_cancel,
+                )
+                warnings.warn(
+                    CoverageWarning("coverage.cancel_effects_only", {"block": names[index]}),
+                    stacklevel=stacklevel,
+                )
+            if bbp in ("auto", "cell", "short_group") and not sample.active_names:
+                raise unsupported_bias("joint BBP requires an identified slope")
             _note_unconfirmed(unconfirmed_rows(outcome), stacklevel=stacklevel)
             _note_omitted(
                 sample.data.column_names,
@@ -930,6 +1678,16 @@ def _joint(
                 stacklevel=stacklevel,
             )
             dependence = bind_sample_metadata(prep, sample, weights=sample.data.weights)
+            cell_codes = None
+            matched = False
+            bbp_sampling: CellSampling | BiasSampling | None
+            if bbp == "cell":
+                bbp_sampling, cell_codes = _bind_cell(spec, dependence)
+                matched = use_cell_inference(spec, bbp_sampling)
+            elif bbp in ("auto", "short_group"):
+                bbp_sampling = joint_bias_sampling(bbp, spec.bias_group, dependence)
+            else:
+                bbp_sampling = None
             formula_intercept = (
                 wz_formula_intercept(
                     (model if model is not None else frame.frame).design
@@ -969,7 +1727,7 @@ def _joint(
                         ssc=spec.ssc,
                     )
             if cov is None:
-                cov = _joint_covariance_request(spec, sample, dependence)
+                cov = _joint_covariance_request(spec, sample, dependence, cell_codes)
             if omega == 0:
                 # Log-OLS: plain absorption, no exact basis and no certificate
                 # (owner's ruling 52); its covariance is formed with the fit.
@@ -979,7 +1737,7 @@ def _joint(
                     sample.active_names,
                     np.empty(0) if sample.design is None else sample.design.scale,
                 )
-                retained, initial, status, linear_saturated = linear_absorbed_fit(
+                retained, initial, status, linear_saturated, linear_check = linear_absorbed_fit(
                     sample,
                     outcome,
                     inner,
@@ -990,7 +1748,47 @@ def _joint(
                     estimator=spec.estimator,
                     request=cov,
                     keep_influence=spec.keep_influence,
+                    certification=spec.certification,
                 )
+            elif iols_geometry is not None:
+                from powermean.interface.fe_iols import fit_owned_iols
+
+                scale, prepared_basis = _joint_scale(
+                    spec, sample, cov,
+                    (model if model is not None else frame.frame).parts.fixed_effects,
+                    execution=execution,
+                )
+                assert prepared_basis is not None
+                mapped = _mapped_start(
+                    spec, sample.active_names,
+                    np.empty(0) if sample.design is None else sample.design.scale,
+                )
+                target = _selected_root(spec)
+                if target is not None:
+                    coverage_warning(
+                        sample, target, certification=spec.certification, stacklevel=stacklevel,
+                    )
+                try:
+                    retained = fit_owned_iols(
+                        spec, outcome, snapshot, dependence, request, iols_geometry,
+                        scale, prepared_basis, start=mapped, before=iols_started,
+                    )
+                except (ArithmeticError, np.linalg.LinAlgError) as error:
+                    status, iols_failure = "solver_error", str(error)
+                else:
+                    assert retained.convergence is not None
+                    status = retained.convergence.status
+                    if retained.accepted and not retained.empty:
+                        initial = (
+                            initial_hc_from_envelope(retained.envelope)
+                            if cov.kind == "hc" else
+                            initial_inference_from_envelope(retained.envelope)
+                        )
+                if deferred is not None:
+                    existence = _after_solve(
+                        deferred, retained is not None and retained.accepted, status,
+                        screen, asked=asked, certified=False,
+                    )
             else:
                 scale, prepared_basis = _joint_scale(
                     spec,
@@ -999,6 +1797,7 @@ def _joint(
                     (model if model is not None else frame.frame).parts.fixed_effects,
                     formula_intercept=formula_intercept,
                     execution=execution,
+                    shared_basis=shared_basis,
                     identified=(
                         None
                         if coefficient_controls is None
@@ -1012,7 +1811,10 @@ def _joint(
                 )
                 target = _selected_root(spec)
                 if target is not None:
-                    coverage_warning(sample, target, stacklevel=stacklevel)
+                    coverage_warning(
+                        sample, target,
+                        certification=spec.certification, stacklevel=stacklevel,
+                    )
                 audit = _joint_audit(
                     spec,
                     sample,
@@ -1022,6 +1824,7 @@ def _joint(
                     numeric=None if execution is None else execution.numeric,
                     prepared_basis=prepared_basis,
                     execution=execution,
+                    power_opening=_power_opening,
                     existence=(
                         _decision(deferred, asked)
                         if deferred is not None
@@ -1032,7 +1835,9 @@ def _joint(
                 )
                 if coefficient_controls is not None and coefficient_cluster is not None:
                     correction = apply_joint_wz_bias(
-                        audit.certificate,
+                        audit.certificate
+                        if audit.convergence is None
+                        else audit.convergence,
                         coefficient_controls,
                         coefficient_cluster,
                         shared=(
@@ -1055,15 +1860,49 @@ def _joint(
                     if retained.accepted
                     else audit.history.reason
                 )
+                if retained.convergence is not None:
+                    status = retained.convergence.status
                 if deferred is not None:
                     existence = _after_solve(
-                        deferred, retained.accepted, status, screen, asked=asked
+                        deferred,
+                        retained.accepted,
+                        status,
+                        screen,
+                        asked=asked,
+                        certified=spec.certification == "full",
                     )
                 if retained.accepted and not retained.empty:
                     if cov.kind == "hc":
                         initial = initial_hc_from_envelope(retained.envelope)
                     else:
                         initial = initial_inference_from_envelope(retained.envelope)
+                if bbp_sampling is not None:
+                    correction = apply_joint_bias(
+                        audit.certificate
+                        if audit.convergence is None
+                        else audit.convergence,
+                        bbp_sampling,
+                        rcond_min=spec.options.rcond_min,
+                        max_dense_bytes=controls.max_dense_bytes,
+                    )
+                    if correction.error is not None:
+                        status = "solver_error"
+                    elif (
+                        isinstance(bbp_sampling, CellSampling)
+                        and correction.cell_covariance is not None
+                    ):
+                        assert initial is not None
+                        assert sample.order_scale is not None
+                        envelope = retained.envelope
+                        cell_raw, cell_active = retain_cell_inference(
+                            correction.cell_covariance,
+                            bbp_sampling,
+                            sample.order_scale,
+                            initial,
+                            spec,
+                            matched=matched,
+                            counts=lambda request: retained_convention(envelope, request),
+                        )
         estimator = replace(
             spec.estimator,
             fixed_effects=FixedEffectFormulation(
@@ -1090,6 +1929,30 @@ def _joint(
             spec.start,
             announce_defaults=_announce_defaults(problem, spec),
         )
+        gppml_covariance: GPPMLCovariance | None = None
+        if (
+            status in ("converged", "verified", "verified_secondary")
+            and initial is not None and audit is not None
+            and _power_opening is not None and _power_opening._covariance is not None
+        ):
+            from powermean.inference.gppml_covariance import (  # noqa: PLC0415
+                GPPMLCovarianceUnavailable,
+                joint_gppml_covariance,
+            )
+
+            covariance_request, variance_pilot = _power_opening._covariance
+            try:
+                if cell_active is not None:
+                    raise ValueError("the matched cell covariance is outside the scope")
+                adjustment = joint_gppml_covariance(variance_pilot, audit)
+                covariance_request.result = adjustment
+                if not isinstance(adjustment, GPPMLCovarianceUnavailable):
+                    gppml_covariance = adjustment
+            except (
+                ArithmeticError, ValueError, MemoryError, RuntimeError,
+                np.linalg.LinAlgError,
+            ) as error:
+                covariance_request.result = GPPMLCovarianceUnavailable(str(error))
         state = AbsorbedState(
             retained,
             initial,
@@ -1097,20 +1960,57 @@ def _joint(
             None,
             status,
             inner,
-            "linear" if omega == 0 else inner.absorbed,
+            "linear" if omega == 0 else "iols" if iols_geometry is not None else inner.absorbed,
             controls.max_dense_bytes,
             correction,
-            None if _selected_root(spec) is None else OPERATION,
-            None if _selected_root(spec) is None else controls.root_options,
+            None if iols_geometry is not None or _selected_root(spec) is None else OPERATION,
+            None if iols_geometry is not None or _selected_root(spec) is None else controls.root_options,
             saturated=linear_saturated,
             existence=existence,
             sample_analysis=None
             if omega == 0
             else analysis_record(controls.sample_analysis, outcome),
+            certification=spec.certification,
+            linear_check=linear_check,
+            cell_raw=cell_raw,
+            cell_active=cell_active,
+            iols_options=spec.iols_options,
+            solver_failure=iols_failure,
+            gppml_covariance=gppml_covariance,
         )
-        return _with_zero_row_warning(
-            audit, Result(AbsorbedResultBackend(view, state)), stacklevel=stacklevel
-        )
+        result = Result(AbsorbedResultBackend(view, state))
+        if stage_failure is not None and stage_failure.status in VARIANCE_FAILURES:
+            assert isinstance(stage_failure.last_state, Mapping)
+            result._record_gppml(stage_failure.last_state)
+        elif _gppml_plan is not None and effects_only and result.success:
+            assert audit is not None and pilot_started is not None
+            result._record_gppml(
+                {
+                    "family": _gppml_plan.family,
+                    "pilot_tau": spec.estimator.variance.tau,
+                    "pilot_rows": result.sample.count,
+                    "pilot_effective_n": result.sample.count,
+                    "pilot_iterations": audit.history.candidate.iterations,
+                    "pilot_status": audit.history.reason,
+                    "pilot_seconds": perf_counter() - pilot_started,
+                    **_gppml_plan.parameter(None),
+                    "scale": None,
+                    "variance_status": VARIANCE_UNIDENTIFIED,
+                    "variance_steps": 0,
+                    "variance_converged": False,
+                }
+            )
+        elif _gppml_plan is not None:
+            result._record_gppml(
+                {
+                    "family": _gppml_plan.family,
+                    "pilot_tau": spec.estimator.variance.tau,
+                    "pilot_status": status,
+                    **_gppml_plan.parameter(None),
+                    "variance_converged": False,
+                }
+            )
+        return _with_zero_row_warning(audit, result, stacklevel=stacklevel)
     except _Rerun as again:
         rerun = again
     finally:
@@ -1122,9 +2022,12 @@ def _joint(
         stacklevel,
         _native_basis=_native_basis,
         _refused_cancel=_refused_cancel,
+        _slope_free_cancel=_slope_free_cancel,
         _defer=False,
         _known=rerun.verdict.result,
         _existence=rerun.record,
+        _gppml_plan=_gppml_plan,
+        _power_opening=_power_opening,
     )
 
 
@@ -1206,6 +2109,7 @@ def _after_solve(
     screen: Mapping[str, object] | None,
     *,
     asked: bool,
+    certified: bool = True,
 ) -> Mapping[str, object]:
     """The existence record after the solve of a deferred sample (R39, R61).
 
@@ -1219,8 +2123,11 @@ def _after_solve(
     if accepted:
         record: dict[str, object] = {
             "order": "solve_first" if screen is None else "screen_flagged",
-            "established_by": "certified_solution",
         }
+        if certified:
+            record["established_by"] = "certified_solution"
+        else:
+            record.update(solve=status, full_certification="not_requested")
         if screen is not None:
             record["screen"] = dict(screen)
         if found is not None:
@@ -1230,7 +2137,15 @@ def _after_solve(
                 analysis_verdict=verdict.kind,
                 analysis_seconds=verdict.seconds,
             )
+            if not certified and verdict.kind == "exists":
+                record["established_by"] = verdict.reason
         return record
+    if not certified and status == "equation_check_failed":
+        return {
+            "order": "solve_first",
+            "analysis": "not_run_after_failed_equation_replay",
+            "solve": status,
+        }
     if not asked:
         return {
             "order": "solve_first",
@@ -1372,6 +2287,7 @@ def _joint_scale(
     execution: NumericExecution | None = None,
     identified: tuple[str, bytes] | None = None,
     formula_intercept: int | None = None,
+    shared_basis: CertificateBasis | None = None,
 ) -> tuple[AbsorbedScale, CertificateBasis | None]:
     """Bind the same covariance and one actual operation's structural preparation.
 
@@ -1397,17 +2313,22 @@ def _joint_scale(
             except MemoryError:
                 pass  # Optional composition, before preflight work.
 
-            root = _selected_root(spec) is not None
+            root = spec.solver == "newton" and _selected_root(spec) is not None
             # A root fit audits the basis it holds: the audit takes the producer's
             # own pass of the same rows (PERFB item 2).
             with producer_replay() if root else nullcontext():
                 preflight, basis = _preflight_numeric(
-                    sample, request, producer, prepare_count
+                    sample,
+                    request,
+                    producer if shared_basis is None else lambda _: shared_basis,
+                    prepare_count,
                 )
                 if root:
                     # The root solve reads the sample's owned construction: hold
                     # this producer's basis there once it validates (PERFA item 1).
                     hold_prepared(sample, basis)
+        elif spec.solver == "iols":
+            preflight, basis = _preflight_numeric(sample, request, owned_basis)
         else:
             preflight, basis = preflight_absorbed_scale(sample, request), None
         return AbsorbedScale(request, preflight), basis
@@ -1509,6 +2430,8 @@ def _cancelled_sample(
     spec: Specification,
     frame: PreparedFrame,
     full: OrderSample,
+    *,
+    warn: bool = True,
 ) -> (
     tuple[
         OrderSample,
@@ -1600,7 +2523,8 @@ def _cancelled_sample(
         kept = outcome.sample.positions
         invocation = outcome.collinearity
         presolve = analysis_record(controls.sample_analysis, outcome)
-        _note_unconfirmed(unconfirmed_rows(outcome), stacklevel=5)
+        if warn:
+            _note_unconfirmed(unconfirmed_rows(outcome), stacklevel=5)
     if np.array_equal(kept, full.positions):
         return full, None, invocation, presolve
     base = _isolated_sample_base(frame.base)
@@ -1665,7 +2589,8 @@ def _note_few_groups(
 ) -> None:
     """One ``coverage.few_cancelled_groups`` note for a block of few, large groups.
 
-    BBP's Proposition 7 lets the number of cancelled
+    Owner's ruling of 27 November 2026 (issue #52): "warn and don't make it fast,
+    it's not designed for that".  BBP's Proposition 7 lets the number of cancelled
     groups grow with bounded group sizes.  The note is issued for a certified
     cancelled fit whose cancelled block has fewer than ``FEW_GROUPS`` groups and
     more than ``FEW_GROUPS_SIZE`` rows per group on average on the fitted sample,
@@ -1786,6 +2711,7 @@ def _cancelled_refused(
         inner.absorbed,
         controls.max_dense_bytes,
         sample_analysis=controls.sample_analysis,
+        certification=spec.certification,
     )
     return Result(AbsorbedResultBackend(view, state))
 
@@ -1908,8 +2834,96 @@ def _cancelled_layout_inputs(
     return inputs.slopes, structure, to_original(structure, centered)
 
 
+def _cancelled_pilot_record(
+    pilot: _CancelledVariancePilot, sample: OrderSample, plan: GPPMLPlan
+) -> dict[str, object]:
+    endpoint = pilot.route.final
+    return {
+        "family": plan.family,
+        "pilot_tau": endpoint.variance.tau,
+        "pilot_rows": len(sample.positions),
+        "pilot_effective_n": sample.effective_n,
+        "pilot_iterations": pilot.iterations,
+        "pilot_status": endpoint.native if endpoint.accepted else pilot.route.status,
+        **plan.parameter(None),
+        "variance_converged": False,
+    }
+
+
+def _cancelled_variance(
+    pilot: _CancelledVariancePilot, sample: OrderSample, plan: GPPMLPlan
+) -> tuple[PowerVariance | NB2Variance, dict[str, object]]:
+    """Estimate variance from the held, uncorrected cancelled pilot's working rows."""
+    endpoint = pilot.route.final
+    assert isinstance(endpoint, ReplayedCancelledPoint)
+    record = _cancelled_pilot_record(pilot, sample, plan)
+    if not endpoint.accepted or endpoint.state is None:
+        raise ConvergenceError(
+            "convergence.not_converged",
+            {"reason": f"G-PPML pilot: {pilot.route.status}"},
+            status=pilot.route.status,
+            last_state=record,
+        )
+    geometry = pilot.capture.admission.geometry
+    structure = geometry.structure
+    q = endpoint.state.full_state.q
+    z = pilot.capture.z
+    try:
+        with np.errstate(over="raise", divide="raise", invalid="raise", under="ignore"):
+            scale = recover_scales(to_sorted(structure, z), q, structure, sample.omega)
+            codes = structure.sorted_codes
+            means = to_original(
+                structure, np.exp(q - scale.center[codes] + scale.log_scale[codes])
+            )
+            instruments = sample.data.design[:, geometry.kept_slope_indices]
+            return plan.estimate(z, means, instruments, cvmrtest, record)
+    except (FloatingPointError, np.linalg.LinAlgError) as error:
+        raise plan.failure(record, reason=f"G-PPML working means: {error}") from error
+
+
+def _cancelled_joint_fallback(
+    problem: PreparedProblem,
+    spec: Specification,
+    stacklevel: int,
+    plan: GPPMLPlan | None,
+    *,
+    no_slope_block: str | None = None,
+) -> Result:
+    """Use the ordinary joint fallback for a cancelled request with no chart."""
+    def joint_specification(request: Specification) -> Specification:
+        joint = _joint_controls_after_cancel(request)
+        return replace(joint, cancel=None) if no_slope_block is not None else joint
+
+    def resolve_joint(variance: PowerVariance | NB2Variance) -> Specification:
+        assert plan is not None
+        return joint_specification(plan.resolve(variance))
+
+    joint = joint_specification(spec)
+    if no_slope_block is not None:
+        _initial_domain(joint)
+        if joint.bias_correction in ("auto", "cell", "short_group"):
+            raise unsupported_bias("joint BBP requires an identified slope") from None
+        warnings.warn(
+            CoverageWarning("coverage.cancel_no_slope", {"block": no_slope_block}),
+            stacklevel=stacklevel + 1,
+        )
+
+    return _joint(
+        problem,
+        joint,
+        stacklevel + 2,
+        _refused_cancel=str(spec.cancel) if no_slope_block is None else None,
+        _gppml_plan=None if plan is None else replace(plan, resolve=resolve_joint),
+    )
+
+
 def _cancelled(
-    problem: PreparedProblem, spec: Specification, stacklevel: int
+    problem: PreparedProblem,
+    spec: Specification,
+    stacklevel: int,
+    *,
+    _gppml_plan: GPPMLPlan | None = None,
+    _variance_opening: _CancelledVariancePilot | None = None,
 ) -> Result:
     """Normal selected-block route through the accepted complete-fit lifecycle.
 
@@ -1921,6 +2935,16 @@ def _cancelled(
     assert controls.cancelled_controls is not None
     assert spec.cancel is not None
     stated = spec
+    started = perf_counter() if _gppml_plan is not None else None
+    if _gppml_plan is not None:
+        spec = replace(
+            spec,
+            certification="convergence",
+            bias_correction=None,
+            fe_vcov="robust",
+            explicit_vcov=False,
+            ssc=OMITTED,
+        )
     spec, hc_request = _without_named_hc(spec)
     frame = prep.context.new_fit_frame()
     model = frame._frame if prep.context._operation is not None else None
@@ -1931,14 +2955,20 @@ def _cancelled(
     invocation: CollinearityInvocation | None = None
     presolve = controls.sample_analysis
     if spec.estimator.mean.omega != 0:
-        stepped = _cancelled_sample(problem, spec, frame, sample)
+        stepped = (
+            _cancelled_sample(problem, spec, frame, sample, warn=False)
+            if _gppml_plan is not None
+            else _cancelled_sample(problem, spec, frame, sample)
+        )
         if isinstance(stepped, str):
-            return _joint(
-                problem,
-                _joint_controls_after_cancel(stated),
-                stacklevel + 1,
-                _refused_cancel=str(spec.cancel),
-            )
+            if _variance_opening is not None:
+                raise ConvergenceError(
+                    "convergence.not_converged",
+                    {"reason": f"G-PPML could not admit the cancelled destination: {stepped}"},
+                    status="pilot_handover_failed",
+                    last_state=stepped,
+                )
+            return _cancelled_joint_fallback(problem, stated, stacklevel, _gppml_plan)
         invocation, presolve = stepped[2], stepped[3]
         if stepped[1] is not None:
             walked = (sample, stepped[1])
@@ -2020,13 +3050,17 @@ def _cancelled(
         sample.design.matrix.shape,
         conditioned=sample.positive_only or sample.conditioned,
     )
+    cell, cell_codes = (
+        _bind_cell(spec, dependence) if spec.bias_correction == "cell" else (None, None)
+    )
     requested = None
     if spec.explicit_vcov or not isinstance(spec.ssc, Omitted):
         dimension = _cancelled_dimension(spec)
         clusters: tuple[ClusterCodes, ...] = ()
         if isinstance(dimension, ClusterRequest):
             clusters = tuple(
-                dependence.cluster_codes(name) for name in dimension.dimensions
+                dependence.cluster_codes(name) if cell_codes is None else cell_codes[name]
+                for name in dimension.dimensions
             )
         elif dimension == "cluster_cancelled":
             clusters = (ClusterCodes(selected.cancelled_name, structure.cancel_codes),)
@@ -2046,7 +3080,7 @@ def _cancelled(
     if spec.bias_correction is not None and spec.bias_correction != "wz":
         inference_bounds = controls.cancelled_controls.inference
         bias_bounds = BiasBounds(inference_bounds.max_bytes, inference_bounds.max_work)
-        sampling = bias_sampling(
+        sampling = cell if cell is not None else bias_sampling(
             spec.bias_correction,
             structure.cancel_codes,
             selected.cancelled_name,
@@ -2054,7 +3088,7 @@ def _cancelled(
             bounds=bias_bounds,
         )
     mapped = None
-    if spec.start is not None:
+    if spec.start is not None and _variance_opening is None:
         # A start is one value per reported coefficient (docs/reference/options.md):
         # the slopes the geometry keeps; an omitted slope takes zero, the geometry's
         # normalization of omitted coefficients.
@@ -2087,6 +3121,9 @@ def _cancelled(
         if sampling is not None and sampling.method == "short_group"
         else None
     )
+    cell_handoff = (
+        CellHandoff(use_cell_inference(stated, cell)) if cell is not None else None
+    )
     policy = CancelledFitPolicy(
         requested,
         mapped,
@@ -2101,6 +3138,8 @@ def _cancelled(
         merit_metric_given=controls.merit_metric_given,
         report_secondary=False,
         short_group=short_group,
+        certification=spec.certification,
+        cell=cell_handoff,
     )
     fit = (
         partial(
@@ -2127,19 +3166,39 @@ def _cancelled(
             ),
             spec.options,
             policy=policy,
+            **(
+                {"_variance_pilot": True}
+                if _gppml_plan is not None
+                else {"_variance_opening": _variance_opening}
+                if _variance_opening is not None
+                else {}
+            ),
+        )
+    except ConvergenceError as error:
+        if _variance_opening is None or error.status != "pilot_handover_failed":
+            raise
+        if stated.on_failure == "raise":
+            raise
+        return _cancelled_refused(
+            problem, stated, frame, model,
+            sample=sample, selected=selected, walked=walked, status=error.status,
         )
     except SpecificationError as error:
         if error.fields.get("method") != NO_RETAINED_SLOPE:
             raise
-        # Every regressor is collinear with the fixed effects on the fitted sample:
-        # no slope is left for the cancelled equation.  The fit is the joint route's
-        # (owner's ruling 70: the cancelled route reaches the joint route's outcome),
-        # which drops the regressors by name and estimates the effects alone.
-        return _joint(
-            problem,
-            _joint_controls_after_cancel(stated),
-            stacklevel + 1,
-            _refused_cancel=str(spec.cancel),
+        # An owned cancelled pilot cannot initialize a destination without its
+        # chart. A request with no retained slope at entry uses the joint route.
+        if _variance_opening is not None:
+            failed = _cancelled_refused(
+                problem, stated, frame, model, sample=sample, selected=selected,
+                walked=walked, status="pilot_handover_failed",
+            )
+            if stated.on_failure == "raise":
+                raise not_certified(failed) from error
+            return failed
+        return _cancelled_joint_fallback(
+            problem, stated, stacklevel, _gppml_plan,
+            no_slope_block=selected.cancelled_name,
         )
     except (GeometryAdmissionError, GeometryRankError) as error:
         if (
@@ -2158,15 +3217,57 @@ def _cancelled(
             walked=walked,
             status="singular_system",
         )
+    if isinstance(envelope, _CancelledVariancePilot):
+        assert _gppml_plan is not None and started is not None
+        stage_started = perf_counter()
+        try:
+            estimated, moments = _cancelled_variance(envelope, sample, _gppml_plan)
+        except ConvergenceError as error:
+            if stated.on_failure == "raise":
+                raise
+            failed = _cancelled_refused(
+                problem, stated, frame, model,
+                sample=sample, selected=selected, walked=walked, status=error.status,
+            )
+            assert isinstance(error.last_state, Mapping)
+            failed._record_gppml(error.last_state)
+            return failed
+        finished = perf_counter()
+        target = _gppml_plan.resolve(estimated)
+        _initial_domain(target)
+        try:
+            result = _cancelled(
+                problem, target, stacklevel + 1, _variance_opening=envelope
+            )
+        except ConvergenceError as error:
+            if error.status != "pilot_handover_failed" or stated.on_failure == "raise":
+                raise
+            result = _cancelled_refused(
+                problem, target, frame, model, sample=sample, selected=selected,
+                walked=walked, status=error.status,
+            )
+        result._record_gppml(
+            {
+                **_cancelled_pilot_record(envelope, sample, _gppml_plan),
+                **_gppml_plan.parameter(moments),
+                "scale": moments["h"],
+                "variance_converged": True,
+                "variance_steps": moments["steps"],
+                "pilot_seconds": stage_started - started,
+                "variance_seconds": finished - stage_started,
+                "final_seconds": perf_counter() - finished,
+            }
+        )
+        return result
     _note_omitted(*omitted, stacklevel=stacklevel)
     # The coverage notes concern a cancelled fit that is reported: a refused fit
     # raises its refusal, and the joint fit that answers a request without a
     # retained slope (above) is not a cancelled fit.
-    answered = envelope.status in ("verified", "verified_secondary")
+    answered = envelope.accepted
     if answered:
         _note_few_groups(selected, structure, stacklevel=stacklevel)
     # A saturated fit reports no covariance, at fit time as on a later request.
-    covered = answered and not (envelope.accepted and envelope.certificate.saturated)
+    covered = answered and not envelope.saturated
     # ``note_short_groups`` warns one frame below this function.
     if (
         covered
@@ -2185,6 +3286,7 @@ def _cancelled(
             stacklevel=stacklevel - 1,
         )
     correction: CancelledBias | WZBias | None = envelope._wz_bias
+    cell_raw = cell_active = None
     if sampling is not None:
         correction = apply_cancelled_bias(
             envelope,
@@ -2198,7 +3300,21 @@ def _cancelled(
                 spec.options.rcond_min,
             ),
             fit_point=None if short_group is None else short_group.take(),
+            cell_point=None if cell_handoff is None else cell_handoff.take(),
         )
+        if (
+            cell is not None and correction is not None
+            and correction.cell_covariance is not None
+        ):
+            initial = envelope._hc or envelope._initial
+            assert initial is not None
+            cell_raw, cell_active = retain_cell_inference(
+                correction.cell_covariance, cell, envelope.order, initial, stated,
+                matched=cell_handoff is not None and cell_handoff.matched,
+                counts=lambda request: (
+                    request_convention(envelope.geometry, request), None,
+                ),
+            )
     estimator = replace(
         spec.estimator,
         fixed_effects=FixedEffectFormulation(
@@ -2228,6 +3344,8 @@ def _cancelled(
         controls.absorbed_options,
         correction,
         walked,
+        cell_raw=cell_raw,
+        cell_active=cell_active,
     )
     return Result(CancelledResultBackend(view, state))
 
@@ -2238,6 +3356,7 @@ def fit_fe_prepared(
     *,
     stacklevel: int = 1,
     _light: bool = True,
+    _gppml_plan: GPPMLPlan | None = None,
 ) -> Result:
     """Dispatch a genuine normal private FE fit, never the no-FE solver.
 
@@ -2247,7 +3366,8 @@ def fit_fe_prepared(
     ruling 87), which declines to the exact route below; ``_light=False`` is that
     exact route, which the light result calls for what it does not hold.
     """
-    _initial_domain(spec)
+    if _gppml_plan is None or spec.cancel is None:
+        _initial_domain(spec)
     exact_count_domain(spec.ssc, spec.estimator.mean.omega)
     if problem.frame.columns.weights is not None:
         raise SpecificationError(
@@ -2293,7 +3413,26 @@ def fit_fe_prepared(
         # for its duration.
         with support_memo(), validation_memo():
             if spec.cancel is not None:
-                return _cancelled(problem, spec, stacklevel + 4)
+                if not problem.frame.base.inputs.nparams:
+                    joint = replace(_joint_controls_after_cancel(spec), cancel=None)
+                    _initial_domain(joint)
+                    return _joint(
+                        problem, joint, stacklevel + 4, _native_basis=native_basis,
+                        _slope_free_cancel=spec.cancel, _gppml_plan=_gppml_plan,
+                    )
+                if _gppml_plan is None:
+                    return _cancelled(problem, spec, stacklevel + 4)
+                return _cancelled(
+                    problem, spec, stacklevel + 4, _gppml_plan=_gppml_plan
+                )
+            if _gppml_plan is not None:
+                return _joint(
+                    problem,
+                    spec,
+                    stacklevel + 4,
+                    _native_basis=native_basis,
+                    _gppml_plan=_gppml_plan,
+                )
             # The warning frames are unchanged: no new forwarding fit function.
             return (
                 _joint(problem, spec, stacklevel + 4)

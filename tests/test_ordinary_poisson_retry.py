@@ -51,7 +51,7 @@ def _fit(frame, *, options=None, keep=True):
         return pm.fit(
             "y ~ x + z", frame, omega=-1., tau=1., cluster="group", ssc="none",
             positive_only=True, weights="w", weight_type="frequency",
-            keep_influence=keep, solver_options={} if options is None else options,
+            certification="full", keep_influence=keep, solver_options={} if options is None else options,
             on_failure="return",
         )
 
@@ -115,7 +115,7 @@ def test_poisson_resolves_original_dispersion_in_the_first_attempt(omega, ulps):
         fitted = pm.fit("y ~ 1", frame, omega=omega, tau=1., positive_only=True,
                         vcov="HC0", ssc="none", solver_options={"retry": 0})
     trace = fitted.provenance.to_dict()["trace"]
-    assert trace["retries"] == 0 and fitted.certificate.level == "strict"
+    assert trace["retries"] == 0 and fitted.success
     assert fitted.se().iloc[0] == pytest.approx(expected, abs=0., rel=1e-11)
     np.testing.assert_array_equal(fitted.predict(), fitted.predict(frame))
 
@@ -130,14 +130,14 @@ def test_exhausted_pre_search_does_not_certify_a_rounded_zero():
     trace = fitted.provenance.to_dict()["trace"]
     assert trace["evaluations"] == 2 and trace["retries"] == 0
     assert fitted.provenance.status == "iteration_limit"
-    assert not fitted.certificate.degenerate
+    assert not fitted.provenance.degenerate and not fitted.success
 
 
 def test_exact_response_proof_does_not_replace_the_last_allowed_iterate():
     frame = pd.DataFrame(dict(y=[1.]*4, o=[-1e15]*4))
     fitted = pm.fit(
         "y ~ 1", frame, omega=1., tau=1., offset="o", start=[1e15 + 1.],
-        vcov="HC0", ssc="none", solver_options={"retry": 0, "max_iter": 1, "gradient_tol": 1.},
+        vcov="HC0", ssc="none", certification="full", solver_options={"retry": 0, "max_iter": 1, "gradient_tol": 1.},
         on_failure="return",
     )
     trace = fitted.provenance.to_dict()["trace"]
@@ -153,7 +153,7 @@ def test_unrepresentable_rounded_stop_obeys_the_public_failure_mode(max_evaluati
     frame = pd.DataFrame(dict(y=[1.,1.], x=[1., .75], o=[-beta, -(.75*beta)]))
     args = dict(
         omega=1., tau=1., offset="o", start=[beta], vcov="HC0", ssc="none",
-        solver_options={"retry": 0, "max_evaluations": max_evaluations},
+        certification="full", solver_options={"retry": 0, "max_evaluations": max_evaluations},
     )
     fitted = pm.fit("y ~ 0 + x", frame, on_failure="return", **args)
     trace = fitted.provenance.to_dict()["trace"]

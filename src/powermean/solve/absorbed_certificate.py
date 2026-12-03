@@ -68,6 +68,7 @@ from powermean.fe.certificate_basis import (
 from powermean.fe.profile_arithmetic import ProfileProblem
 from powermean.model.rows import RowEvaluation
 from powermean.model.variance import FloatArray
+from powermean.solve.absorbed_convergence_records import FEConvergencePoint
 from powermean.solve.absorbed_certificate_geometry import (
     FEGeometry,
     assembled,
@@ -185,6 +186,7 @@ class FEPointCertificate:
     secondary: tuple[FEGate, ...] = ()
     merit: MeritFactor | None = None
     _mixed_retry_scale: FEScaleResult | None = None
+    coefficient_unreached: bool = False
 
     @property
     def scale(self) -> FEScaleResult | None:
@@ -280,6 +282,8 @@ def failed_gates(c: FEPointCertificate, tolerance: float) -> tuple[FEGate, ...]:
         "coefficient": c.empty or (check is not None and check.accepted),
     }
     skipped = c.not_applicable
+    if c.coefficient_unreached:
+        skipped = (*skipped, "coefficient")
     return tuple(gate for gate in FE_GATES if gate not in skipped and not passed[gate])
 
 
@@ -302,6 +306,9 @@ def _fresh(
     errors: dict[FEGate, str],
     steps: list[WorkStep],
     prepared: ProfileProblem | None,
+    *,
+    _evaluation: list[RowEvaluation | None] | None = None,
+    _allow_root_rows: bool = False,
 ) -> tuple[FreshRows | None, EffectEquations | None]:
     """The fresh rows, then the effect equations; a range refusal stops the work."""
     evaluated: list[RowEvaluation | None] | None = None
@@ -315,17 +322,30 @@ def _fresh(
         if (
             prepared is not None
             and all(a is b for a, b in zip(current, _FRESH_ROW_HOOKS, strict=True))
-            and _share_row_evaluation(point, prepared)
+            and (
+                _share_row_evaluation(point, prepared, _allow_root=True)
+                if _allow_root_rows
+                else _share_row_evaluation(point, prepared)
+            )
         ):
             evaluated = [None]
     except MemoryError:
         # Only optional admission/collector allocation, never row or equation math.
         evaluated = None
+    # A handoff may compare the fresh row evaluation even when it cannot share
+    # that evaluation with the prepared FE equations. Cache availability does
+    # not change which scientific evidence the original row call can report.
+    collected = evaluated
+    if (
+        collected is None and _evaluation is not None
+        and fresh_rows is _FRESH_ROW_HOOKS[0]
+    ):
+        collected = [None]
     try:
         rows = (
             fresh_rows(point)
-            if evaluated is None
-            else fresh_rows(point, _evaluated=evaluated)
+            if collected is None
+            else fresh_rows(point, _evaluated=collected)
         )
     except FloatingPointError as error:
         errors["evaluation"] = str(error)
@@ -333,6 +353,8 @@ def _fresh(
         return None, None
     steps.append(WorkStep("rows", "completed", "", None))
     evaluation = None if evaluated is None else evaluated[0]
+    if _evaluation is not None:
+        _evaluation[0] = None if collected is None else collected[0]
     try:
         effects = (
             effect_equations(point)
@@ -393,25 +415,27 @@ def _measured(
     point: AdmittedPoint,
     rows: FreshRows,
     basis: CertificateBasis,
-    controls: CertificateControls,
-    scale: FEScaleProvider,
+    call: _CertificateCall,
     *,
     factors: tuple[MeritFactor | None, FinalFactor | None],
     errors: dict[FEGate, str],
     steps: list[WorkStep],
+    effects_refusal: bool,
 ) -> tuple[
     FEGeometry | None,
     SparseMeasures | None,
     FEScaleResult | None,
     CoefficientCheck | None,
+    bool,
 ]:
     """The geometry, the sparse measures and the coefficient gate of the fresh rows."""
+    controls, scale = call.controls, call.scale
     merit, reuse = factors
     del factors
     geometry = _geometry(point, rows, basis, steps, reuse)
     if isinstance(geometry, str):
         errors["evaluation"] = geometry
-        return None, None, None, None
+        return None, None, None, None, False
     ordinary = None if reuse is None else (reuse.record, reuse.factor)
     del reuse
     measures = sparse_measures(geometry, controls.rcond_min, merit, ordinary=ordinary)
@@ -445,16 +469,27 @@ def _measured(
         # retained evidence. Do not diagnose its overflow as lost influence.
         measures = replace(measures, slope_map=None)
     if saturated(int(geometry.design.shape[0]), geometry.dimension):
-        return geometry, measures, None, None  # no coefficient gate, no provider call
+        return geometry, measures, None, None, False
     if map_refused:
         errors["coefficient"] = "the raw slope map is not representable in float64"
-        return geometry, measures, None, None
+        return geometry, measures, None, None, False
     _release_geometry_working(geometry)
+    if (
+        effects_refusal
+        and geometry.n_slopes
+        and measures.correction is not None
+        and measures.slope_map is not None
+        and point.sample.order_scale is not None
+    ):
+        steps.append(
+            WorkStep("coefficient", "unreached", "terminal fresh effects refusal", None)
+        )
+        return geometry, measures, None, None, True
     # Charge the retained geometry's distinct buffers to the provider's
-    # expected or constant bread factor.
+    # expected or constant bread factor (41#issuecomment-7224506957).
     with live_buffers(_buffers(geometry)):
         scaled, check = _coefficients(geometry, measures, scale, controls.coef_tol)
-    return geometry, measures, scaled, check
+    return geometry, measures, scaled, check, False
 
 
 def _release_geometry_working(geometry: FEGeometry) -> None:
@@ -643,6 +678,20 @@ def certify_point(
     return _certify(call, None)
 
 
+def _certify_runaway_point(
+    whole: object,
+    controls: CertificateControls,
+    *,
+    absorbed: AbsorbedOptions,
+    scale: FEScaleProvider,
+    merit: MeritFactor,
+) -> FEPointCertificate:
+    """Certify the last target runaway after the owned root produces it."""
+    return _certify(
+        _CertificateCall(whole, controls, absorbed, scale, merit, True), None
+    )
+
+
 @dataclass(frozen=True)
 class _CertificateCall:
     """Unchanged certification arguments, shared by checked and owned entry points."""
@@ -652,6 +701,7 @@ class _CertificateCall:
     absorbed: object
     scale: FEScaleProvider
     merit: MeritFactor | None
+    runaway: bool = False
 
 
 def _certify_numeric_point(
@@ -759,6 +809,7 @@ def _certify(
     rows, effects = _fresh(point, errors, steps, prepared)
     del prepared
     inner = geometry = measures = scaled = check = None
+    coefficient_unreached = False
     if rows is not None:
         projection = None
         try:
@@ -779,20 +830,32 @@ def _certify(
             errors["inner"] = inner.reason
         factors = (fixed, _take_final(execution, point, rows, basis))
         del execution
-        geometry, measures, scaled, check = _measured(
+        effects_refusal = (
+            call.runaway
+            and point.selected_root
+            and effects is not None
+            and effects.maximum > controls.tol
+        )
+        geometry, measures, scaled, check, coefficient_unreached = _measured(
             point,
             rows,
             basis,
-            controls,
-            scale,
+            call,
             factors=factors,
             errors=errors,
             steps=steps,
+            effects_refusal=effects_refusal,
         )
         del factors
     parts = (controls, point, basis, rows, effects, inner, geometry, measures)
     found = FEPointCertificate(
-        *parts, scaled, check, MappingProxyType(errors), tuple(steps), merit=fixed
+        *parts,
+        scaled,
+        check,
+        MappingProxyType(errors),
+        tuple(steps),
+        merit=fixed,
+        coefficient_unreached=coefficient_unreached,
     )
     return _check_with_mixed_retry(found, scale)
 
@@ -833,12 +896,13 @@ class FEAssessor:
 class CandidateAudit:
     """The admitted history, the controls and the selected point's certificate.
 
-    ``certificate`` is ``None`` when the candidate holds no point; no combined verdict.
+    The selected policy supplies its own evidence. An absent point has neither record.
     """
 
     history: CandidateHistory
     controls: CertificateControls
     certificate: FEPointCertificate | None
+    convergence: FEConvergencePoint | None = None
 
 
 def certify_candidate(

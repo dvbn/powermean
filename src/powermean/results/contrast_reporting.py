@@ -37,6 +37,7 @@ from powermean.results.effect_reporting import (
     context_metadata,
     target_label,
 )
+from powermean.results.table_frame import cite_frame
 
 RawRow = tuple[tuple[str, object], ...]
 
@@ -176,7 +177,7 @@ class ContrastResult:
         """Fresh one-row target table with detached metadata."""
         table = pd.DataFrame([self.to_dict()])
         table.attrs.update(self.metadata)
-        return table
+        return cite_frame(table)
 
     def influence(self) -> pd.Series[float]:
         """Full target gradient times genuinely retained coefficient contributions."""

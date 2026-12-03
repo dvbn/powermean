@@ -11,7 +11,7 @@ certification and requested covariance checks for the selected result.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -75,6 +75,11 @@ from powermean.solve.absorbed_certificate_scale import (
     admitted_scale,
     bound_request,
 )
+from powermean.solve.absorbed_convergence import (
+    native_history_converged,
+    replay_joint_point,
+)
+from powermean.solve.absorbed_convergence_records import FEConvergencePoint, FERequestedInference
 from powermean.solve.absorbed_direction import IndexPoint
 from powermean.solve.absorbed_root_records import AbsorbedRootCandidate
 from powermean.solve.assessment import CertificateControls, certificate_controls
@@ -274,6 +279,10 @@ def _check_scale(
     raw_scale: FEScaleResult | None = getattr(cert, "_scale", None)
     k = cert.point.n_slopes
     geom, meas, order = cert.geometry, cert.measures, sample.order_scale
+    if cert.coefficient_unreached:
+        raise ValueError(
+            "an unreached coefficient check belongs to its originating fit"
+        )
     if (
         k == 0
         or geom is None
@@ -346,7 +355,9 @@ def _same_basis_rank(given: object, expected: IndicatorRank) -> bool:
 
 
 def _check_certificate_point_and_basis(
-    cert: FEPointCertificate, history: CandidateHistory, admitted: AdmittedPoint
+    cert: FEPointCertificate | FEConvergencePoint,
+    history: CandidateHistory,
+    admitted: AdmittedPoint,
 ) -> None:
     """Validate ``cert.point`` and ``cert.basis`` against ``history`` and admitted.
 
@@ -394,6 +405,145 @@ def _check_certificate_point_and_basis(
         raise ValueError(UNBOUND)
 
 
+def _replay_convergence(
+    history: CandidateHistory, record: FEConvergencePoint
+) -> FEConvergencePoint:
+    candidate = history.candidate
+    native: str
+    newton_stall = False
+    if not isinstance(
+        candidate, (ProfiledCandidate, IndexCandidate, AbsorbedRootCandidate)
+    ):
+        raise ValueError(UNBOUND)
+    if isinstance(candidate, AbsorbedRootCandidate):
+        if candidate.target_stage is None or candidate.convergence is None:
+            raise ValueError(UNBOUND)
+        stage = candidate.stages[candidate.target_stage]
+        attempt = stage.attempts[stage.retained]
+        native = attempt.native
+        newton_stall = attempt.newton_stall
+        converged = native == "native_stop"
+    else:
+        native = history.reason
+        converged = native_history_converged(history)
+    replayed = replay_joint_point(
+        WholePoint(
+            history.sample, candidate.variance, cast("Any", record.point.record)
+        ),
+        candidate.options,
+        candidate.absorbed,
+        native_reason=native,
+        native_converged=converged,
+        basis=record.basis,
+    )
+    if newton_stall:
+        from powermean.solve.absorbed_convergence import at_newton_stall
+
+        replayed = at_newton_stall(replayed)
+    if record.newton is not None and replayed.check.accepted and replayed.rows is not None:
+        from powermean.solve.joint_newton_check import replay_action
+
+        design = history.sample.design
+        matrix = np.empty((history.sample.count, 0)) if design is None else design.matrix
+        equation = replay_action(
+            record.newton, matrix, record.basis, replayed.rows, candidate.options.tol
+        )
+        replayed = replace(replayed, check=replace(
+            replayed.check, equations=(*replayed.check.equations, equation)
+        ), newton=record.newton)
+    return replayed
+
+
+def _matching_replay(actual: FEConvergencePoint, expected: FEConvergencePoint) -> bool:
+    checks, replay = actual.check, expected.check
+    if (
+        checks.native_reason != replay.native_reason
+        or checks.native_converged != replay.native_converged
+        or len(checks.equations) != len(replay.equations)
+    ):
+        return False
+    for a, b in zip(checks.equations, replay.equations, strict=True):
+        if (a.name, a.units, a.bound, a.reason) != (b.name, b.units, b.bound, b.reason):
+            return False
+        if np.float64(a.residual).tobytes() != np.float64(b.residual).tobytes():
+            return False
+    if any(
+        (a is None) != (b is None)
+        for a, b in (
+            (actual.rows, expected.rows),
+            (actual.effects, expected.effects),
+            (actual.evaluation, expected.evaluation),
+        )
+    ):
+        return False
+    if actual.rows is not None and expected.rows is not None:
+        arow, brow = actual.rows, expected.rows
+        if arow.frequency != brow.frequency or not all(
+            same_bits(a, b)
+            for a, b in (
+                (arow.b, brow.b),
+                (arow.curvature, brow.curvature),
+                (arow.weights, brow.weights),
+            )
+        ):
+            return False
+    if actual.effects is not None and expected.effects is not None:
+        aeff, beff = actual.effects, expected.effects
+        if (
+            aeff.maximum != beff.maximum
+            or len(aeff.means) != len(beff.means)
+            or not all(
+                same_bits(a, b) for a, b in zip(aeff.means, beff.means, strict=True)
+            )
+        ):
+            return False
+    return (
+        actual.evaluation is None
+        or expected.evaluation is None
+        or same_bits(
+            actual.evaluation.fisher_curvature, expected.evaluation.fisher_curvature
+        )
+    )
+
+
+def _check_convergence(
+    record: FEConvergencePoint,
+    history: CandidateHistory,
+    expected_request: CovarianceRequest | None,
+) -> tuple[bool, None, tuple[object, ...] | None]:
+    """Bind a supplied convergence handoff to its original point, rows, and request."""
+    admitted = _admit_selected_point(history)
+    _check_certificate_point_and_basis(record, history, admitted)
+    expected = _replay_convergence(history, record)
+    if expected.check.accepted and record.newton is None:
+        # Every final default endpoint needs the action independently of the
+        # supplied audit's optional fields. Removing both the action and its
+        # equation must not turn the old base replay into sufficient proof.
+        raise ValueError(UNBOUND)
+    if not _matching_replay(record, expected):
+        raise ValueError(UNBOUND)
+    inference = record.inference
+    if inference is None:
+        return False, None, None
+    if (
+        type(inference) is not FERequestedInference
+        or not FERequestedInference._matches_products(inference)
+        or not record.accepted
+        or inference.point is not record.point
+        or inference.rows is not record.rows
+        or inference.basis is not record.basis
+        or not same_bits(inference.reported.gamma, admitted.theta)
+        or history.sample.order_scale is None
+        or inference.order.omega != history.sample.order_scale.omega
+        or not same_bits(inference.order.scale, history.sample.order_scale.scale)
+    ):
+        raise ValueError(UNBOUND)
+    req_id = inference.request.identity()
+    if expected_request is not None and req_id != expected_request.identity():
+        raise ValueError(UNBOUND)
+    return True, None, req_id
+
+
 def _check_certificate(
     audit: CandidateAudit,
     history: CandidateHistory,
@@ -401,6 +551,8 @@ def _check_certificate(
 ) -> tuple[bool, bytes | None, tuple[object, ...] | None]:
     """Validate ``audit.certificate`` against ``history.point`` and sample."""
     cert = audit.certificate
+    if audit.convergence is not None:
+        return _check_convergence(audit.convergence, history, expected_request)
     if history.point is None:
         if cert is not None:
             raise ValueError("audit.certificate must be None when history has no point")
@@ -458,7 +610,12 @@ def _check_initializer(history: CandidateHistory) -> None:
         raise TypeError("the initializer's history must be a CandidateHistory")
     if convex.sample is not history.sample:
         raise ValueError("the initializer did not solve the candidate's sample")
-    checked = _read_history(convex, purpose="root_initializer")
+    purpose: FinalWorkPurpose = (
+        "variance_pilot"
+        if candidate.initializer.kind == "variance_pilot"
+        else "root_initializer"
+    )
+    checked = _read_history(convex, purpose=purpose)
     if checked.point is not None:
         admitted = _admit_selected_point(checked)
         if type(checked.point) is IndexPoint:
@@ -498,6 +655,10 @@ def admit_absorbed_graph(
     sample = _check_sample_integrity(history.sample)
     if prepared is not None:
         check_prepared_matches_sample(prepared, sample)
+    if audit.convergence is not None and (
+        audit.certificate is not None or history.point is None
+    ):
+        raise ValueError(UNBOUND)
     has_scale, w_bytes, req_id = _check_certificate(audit, history, request)
     _check_initializer(history)
     root_work: AdmissionWork | None = None
@@ -531,7 +692,8 @@ def _consume_fit_audit(
     The sample coordinator and certificate/scale providers have made the genuine
     validity and warning/error decisions. Do not replay their history readers,
     sample/basis comparisons or fresh equations to verify our own implementation.
-    That includes the root binding replay (:func:`bind_root`): the receipt records that no binding work ran (``None`` and no
+    That includes the root binding replay (:func:`bind_root`, owner's ruling of 27
+    November): the receipt records that no binding work ran (``None`` and no
     steps); the solve's own work stays on the candidate (``candidate.work``, the
     provenance trace) and its certificate steps on the certificate. Public
     admit_absorbed_graph keeps its original checks, the replay included.
@@ -540,7 +702,11 @@ def _consume_fit_audit(
     sample = history.sample
     scale = None if cert is None else cert._scale
     w_bytes: bytes | None
-    if scale is not None:
+    requested = None if audit.convergence is None else audit.convergence.inference
+    if requested is not None:
+        w_bytes = None
+        request_id = requested.request.identity()
+    elif scale is not None:
         binding = dict(scale.input.binding.items)
         # These tokens were written by the fit's own scale admission.
         _, w_bytes = cast("tuple[object, bytes]", binding["W"])
@@ -556,7 +722,7 @@ def _consume_fit_audit(
         audit,
         history,
         (sample, snapshot),
-        scale is not None,
+        scale is not None or requested is not None,
         w_bytes,
         request_id,
         keep_influence,
@@ -585,10 +751,11 @@ def _capture_admission(
     """Build the same detached finite receipt from already admitted values."""
     sample, snapshot = sample_parts
     cert = audit.certificate
-    pt = history.point if cert is None else cert.point
+    record = cert if cert is not None else audit.convergence
+    pt = history.point if record is None else record.point
     var_name = None if history.variance is None else type(history.variance).__name__
     route: AbsorbedRoute = history.route
-    n_kept = None if cert is None else cert.basis.n_kept
+    n_kept = None if record is None else record.basis.n_kept
     fp = sample_fingerprint(sample.data) if snapshot is None else snapshot.fingerprint
     sp = prepared is not None if same_preparation is None else bool(same_preparation)
     # A linear point without certificate names its fitted index ``index``.

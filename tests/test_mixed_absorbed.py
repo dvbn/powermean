@@ -160,19 +160,29 @@ def test_start_reuses_the_equations_at_an_accepted_trial(
         return original(self, theta, variance)
 
     swept = mixed_absorbed._Mixed._swept_start
+    full_projection = mixed_absorbed._Mixed.gmres
     projected: list[bool] = []
+    rounding_fallbacks: list[float] = []
 
-    def counted_sweep(self, *args):
-        direction = swept(self, *args)
+    def counted_sweep(self, st, opening, tol, rtol):
+        assert tol * tol > mixed_absorbed.ROUNDING_STOP
+        direction = swept(self, st, opening, tol, rtol)
         projected.append(direction is not None)
         return direction
 
+    def counted_projection(self, st, opening, tol, rtol):
+        if "rho" in st and tol * tol <= mixed_absorbed.ROUNDING_STOP:
+            rounding_fallbacks.append(tol)
+        return full_projection(self, st, opening, tol, rtol)
+
     monkeypatch.setattr(mixed_absorbed._Mixed, "state", counted)
     monkeypatch.setattr(mixed_absorbed._Mixed, "_swept_start", counted_sweep)
+    monkeypatch.setattr(mixed_absorbed._Mixed, "gmres", counted_projection)
     panel, formula = _panel(11), "y ~ x1 + x2 | unit + firm"
     result = _fit(panel, formula, cancel="unit", tau=1.5)
-    assert result.provenance.certified
+    assert result.provenance.status == "converged"
     assert any(projected)
+    assert rounding_fallbacks
     assert len(points) > 4
     assert all(previous != current for previous, current in pairwise(points))
 
@@ -289,7 +299,7 @@ def test_actual_mixed_root_can_take_a_checked_absorbed_direction(
 
     monkeypatch.setattr(mixed_absorbed.MixedNewton, "_swept_direction", counted)
     fit = pm.fit(formula, df, cancel="unit", tau=1.5)
-    assert fit.provenance.certified
+    assert fit.provenance.status == "converged"
     assert any(directions)
 
     fallback_calls: list[bool] = []
@@ -339,7 +349,7 @@ def test_fixed_gamma_merit_matches_cholesky_across_line_search(
 
     monkeypatch.setattr(cancelled_merit._GammaAbsorption, "offer", offer)
     fitted = _fit(df, formula, **options)
-    assert fitted.provenance.certified
+    assert fitted.provenance.status == "converged"
     _same(fitted, factored)
     assert len(offers) >= 2
     work = {step.name: step.completed for step in fitted._fe.envelope.work.counts}
@@ -370,12 +380,12 @@ def test_convex_gamma_attempts_use_absorption_before_factoring(
     options = {"cancel": "unit", "tau": tau}
     fitted = _fit(df, formula, **options)
     work = {step.name: step.completed for step in fitted._fe.envelope.work.counts}
-    assert fitted.provenance.certified
+    assert fitted.provenance.status == "converged"
     assert work["gamma_absorbed_direction"] > 0
     assert work.get("gamma_positive_support", 0) == int(has_zeros)
     assert "gamma_attempt_hessian" not in work
     if tau != 2.0:
-        assert fitted._fe.envelope.initializer.certified
+        assert fitted._fe.envelope.initializer.admitted
 
     monkeypatch.setattr(
         cancelled_loss.CancelledLinearLoss, "gamma_step", lambda *_: None
@@ -437,7 +447,7 @@ def test_mixed_operator_certificate_reuses_checked_actions(
         monkeypatch.setattr(cancelled_certificate, "signed_certificate", record_signed)
     else:
         options["tau"] = 2.0
-    use = _fit(df, formula, **options)
+    use = _fit(df, formula, certification="full", **options)
     certificate = use._fe.envelope.certificate
     work = {part.name: part.completed for part in use._fe.envelope.work.counts}
     assert use.provenance.certified
@@ -452,7 +462,7 @@ def test_mixed_operator_certificate_reuses_checked_actions(
 
     offer = "signed_certificate" if family == "signed" else "operator_certificate"
     monkeypatch.setattr(cancelled_certificate, offer, lambda *_: None)
-    factors = _fit(df, formula, **options)
+    factors = _fit(df, formula, certification="full", **options)
     factored = factors._fe.envelope.certificate
     assert factored.measures.conditioning_method == "factor_estimate"
     assert factored.measures.rcond >= certificate.measures.rcond
@@ -488,7 +498,7 @@ def test_mixed_ppml_reuses_the_checked_symmetric_solution(
         return solve(self, score, original, action=action, trial_action=trial_action)
 
     monkeypatch.setattr(GammaInverse, "solve", observe)
-    fitted = pm.fit(formula, df, cancel="unit", tau=1.0)
+    fitted = pm.fit(formula, df, certification="full", cancel="unit", tau=1.0)
     assert fitted.provenance.certified
     assert ("symmetric", "jac_vec") in calls
     assert ("symmetric", "jac_t_vec") in calls
@@ -496,7 +506,7 @@ def test_mixed_ppml_reuses_the_checked_symmetric_solution(
 
     reject_symmetric = True
     calls.clear()
-    fallback = pm.fit(formula, df, cancel="unit", tau=1.0)
+    fallback = pm.fit(formula, df, certification="full", cancel="unit", tau=1.0)
     assert fallback.provenance.certified
     assert ("general", "jac_vec") in calls
     assert ("symmetric", "symmetrized") in calls
@@ -526,13 +536,13 @@ def test_observed_certificate_preconditioner_retains_group_fallback(
     monkeypatch.setattr(
         cancelled_gamma_certificate, "checked_certificate_actions", check
     )
-    fitted = _fit(panel, formula, cancel="unit", **options)
+    fitted = _fit(panel, formula, certification="full", cancel="unit", **options)
     assert fitted.provenance.certified
     assert weighted_attempts == [True]
 
     reject_weighted = True
     weighted_attempts.clear()
-    fallback = _fit(panel, formula, cancel="unit", **options)
+    fallback = _fit(panel, formula, certification="full", cancel="unit", **options)
     assert fallback.provenance.certified
     assert weighted_attempts == [True, False]
     assert (

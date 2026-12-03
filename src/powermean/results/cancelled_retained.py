@@ -10,8 +10,9 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from powermean import messages
 from powermean.data.raw import Column
-from powermean.errors import SpecificationError
+from powermean.errors import ConvergenceError, SpecificationError
 from powermean.fe._cancel_storage import BuilderRecord, FloatStorage
 from powermean.fe.admission_incidence import QuotientRank
 from powermean.fe.admission_records import AdmissionWork, EvidenceValue, WorkLog
@@ -29,6 +30,7 @@ from powermean.results.cancelled_provenance import (
 )
 from powermean.results.owned import _owned_attempt, owned_array
 from powermean.results.wz_bias import WZBias
+from powermean.solve.cancelled_certificate import saturated_geometry
 from powermean.solve.cancelled_existence import Existence
 from powermean.solve.cancelled_operator import AttemptBounds
 from powermean.solve.cancelled_records import (
@@ -41,6 +43,7 @@ from powermean.solve.cancelled_records import (
     RouteKind,
     Tau1SolveResult,
 )
+from powermean.solve.convergence import ConvergenceCheck
 from powermean.solve.newton_retry import Attempts
 from powermean.solve.newton_trace import Timing
 from powermean.solve.options import SolverOptions
@@ -50,6 +53,7 @@ from powermean.systems.cancelled import CancelledAccounting
 from powermean.systems.identified import IdentifiedState
 
 if TYPE_CHECKING:
+    from powermean.inference.ssc import ResolvedConvention
     from powermean.results.retained_hc_records import RetainedHC
     from powermean.results.retained_inference import InferenceRequest, RetainedInference
 
@@ -143,6 +147,8 @@ class RetainedCancelledEnvelope(BuilderRecord):
         "_attempts",
         "_capture",
         "_certificate",
+        "_evaluated",
+        "_failure",
         "_full_scales",
         "_hc",
         "_history",
@@ -165,12 +171,14 @@ class RetainedCancelledEnvelope(BuilderRecord):
         "cancelled_index",
         "cancelled_name",
         "continuation_used",
+        "convergence",
         "executed_variance",
         "existence",
         "geometry",
         "keep_influence",
         "merit_metric",
         "options",
+        "precision_uncertainty",
         "quotient",
         "retained_names",
         "root_selection",
@@ -180,6 +188,7 @@ class RetainedCancelledEnvelope(BuilderRecord):
         "slope_names_full",
         "status",
         "timing",
+        "unusable_slopes",
         "variance",
         "work",
     )
@@ -216,7 +225,12 @@ class RetainedCancelledEnvelope(BuilderRecord):
     _point: FloatStorage
     _order: OrderScale
     _user_labels: Column
-    _certificate: CancelledCertificate
+    _certificate: CancelledCertificate | None
+    convergence: ConvergenceCheck | None
+    _failure: str
+    unusable_slopes: tuple[str, ...]
+    _evaluated: bool
+    precision_uncertainty: float | None
     _history: tuple[CancelledCertificate, ...]
     _attempts: Attempts | None
     _request: InferenceRequest
@@ -230,6 +244,18 @@ class RetainedCancelledEnvelope(BuilderRecord):
     # solve.cancelled_existence): "finite_root", "no_finite_root" or "undecided";
     # None where the test did not run.
     existence: Existence | None
+
+    @property
+    def iterations(self) -> int | None:
+        """Accepted outer steps across attempts, including root initialization."""
+        if self._tau1_result is not None:
+            return self._tau1_result.iterations
+        if self._attempts is not None:
+            return sum(attempt.iterations for attempt in self._attempts.attempts)
+        if self._initializer is None and not self._root_stages:
+            return None
+        opening = 0 if self._initializer is None else self._initializer.iterations
+        return opening + sum(stage.iterations for stage in self._root_stages)
 
     @property
     def root_options(self) -> RootOptions | None:
@@ -257,6 +283,8 @@ class RetainedCancelledEnvelope(BuilderRecord):
     @property
     def has_evaluated_point(self) -> bool:
         """Whether the retained solve has an evaluated point for reporting."""
+        if self.convergence is not None and not self._evaluated:
+            return False
         trace = self._tau1_result
         if trace is None:
             return True
@@ -297,16 +325,76 @@ class RetainedCancelledEnvelope(BuilderRecord):
 
     @property
     def accepted(self) -> bool:
-        """Whether fresh final certification, including initial inference, passed."""
+        """Whether the selected policy admitted the point and its requested output."""
+        if self.convergence is not None:
+            return self.status == "converged" and self.convergence.accepted
+        return self.certified
+
+    @property
+    def certified(self) -> bool:
+        """Whether an actual full certificate passed at this endpoint."""
         return (
-            self.status in ("verified", "verified_secondary")
+            self._certificate is not None
             and self._certificate.accepted
+            and self.status in ("verified", "verified_secondary")
+        )
+
+    @property
+    def uncorrected_label(self) -> str:
+        """Describe the retained uncorrected root for an admitted fit."""
+        if self.certified:
+            return "certified uncorrected root"
+        return "converged uncorrected root"
+
+    @property
+    def saturated(self) -> bool:
+        """Whether all available degrees of freedom were used."""
+        return saturated_geometry(self.geometry)
+
+    @property
+    def identified_point(self) -> FloatArray:
+        """An immutable-storage view of the actual identified coefficients."""
+        return self._point.view()
+
+    def convergence_error(self) -> ConvergenceError:
+        """The native, replay or requested-inference failure of this result."""
+        if self.unusable_slopes:
+            return ConvergenceError(
+                "convergence.unusable_covariance",
+                {"coefficients": messages.format_keys(self.unusable_slopes)},
+                status=self.status,
+                last_state=self,
+                certificate=self.certificate,
+            )
+        check = self.convergence
+        assert check is not None
+        if check.accepted:
+            identifier = "convergence.inference_failed"
+            reason = self._failure
+        elif check.native_converged:
+            identifier = "convergence.equation_check_failed"
+            reason = check.message
+        else:
+            identifier = "convergence.not_converged"
+            reason = check.native_reason
+        if self._failure and self._failure not in reason:
+            reason = f"{reason} ({self._failure})"
+        return ConvergenceError(
+            identifier,
+            {"reason": reason},
+            status=self.status,
+            last_state=self,
+            certificate=None,
         )
 
     @property
     def level(self) -> str | None:
         """The retained original-equation certificate's strict/secondary level."""
-        return self._certificate.level if self.accepted else None
+        return (
+            self._certificate.level
+            if self._certificate is not None and self.accepted
+            else None
+        )
 
     @property
     def coverage(self) -> None:
@@ -314,14 +402,22 @@ class RetainedCancelledEnvelope(BuilderRecord):
         return None
 
     @property
-    def certificate(self) -> CancelledCertificate:
+    def certificate(self) -> CancelledCertificate | None:
         """Fresh diagnostic metadata detached from the retained certificate."""
-        return detached_certificate(self._certificate)
+        return (
+            None
+            if self._certificate is None
+            else detached_certificate(self._certificate)
+        )
 
     @property
     def score_metric(self) -> str:
         """The metric of the retained certificate's scaled score, without a copy."""
-        return self._certificate.measures.score_metric
+        return (
+            "none"
+            if self._certificate is None
+            else self._certificate.measures.score_metric
+        )
 
     @property
     def history(self) -> tuple[CancelledCertificate, ...]:
@@ -341,6 +437,13 @@ class RetainedCancelledEnvelope(BuilderRecord):
     def request(self) -> InferenceRequest:
         """The fit-time request, detached including cluster array metadata."""
         return copy.deepcopy(self._request)
+
+    @property
+    def initial_convention(self) -> ResolvedConvention | None:
+        """The actual fitted convention, including a fit requesting only named HC."""
+        if self._initial is not None:
+            return self._initial.applied.convention
+        return None if self._hc is None else self._hc.applied.convention
 
     @property
     def initial_scale(self) -> RetainedInference | None:
@@ -414,15 +517,17 @@ class RetainedCancelledEnvelope(BuilderRecord):
 
     def se(self) -> FloatArray:
         """Direct initial standard errors, only for a certified point."""
-        if not self.accepted or self._initial is None:
-            raise ValueError("inference is withheld for an uncertified cancelled fit")
-        return owned_array(self._initial.standard_errors)
+        scale = self._initial if self._initial is not None else self._hc
+        if not self.accepted or scale is None:
+            raise ValueError("inference is withheld for an unsuccessful cancelled fit")
+        return owned_array(scale.standard_errors)
 
     def vcov(self) -> FloatArray:
         """Initial reported covariance, or its recorded range refusal."""
-        if not self.accepted or self._initial is None:
-            raise ValueError("inference is withheld for an uncertified cancelled fit")
-        return self._initial.require_reported_covariance()
+        scale = self._initial if self._initial is not None else self._hc
+        if not self.accepted or scale is None:
+            raise ValueError("inference is withheld for an unsuccessful cancelled fit")
+        return scale.require_reported_covariance()
 
     def require_influence(self, request: str) -> None:
         """Refuse alternate requests after deliberate influence discard."""

@@ -101,7 +101,7 @@ def _calls(monkeypatch, module, name):
 def test_certified_fit_runs_no_existence_analysis(monkeypatch):
     analyses = _calls(monkeypatch, sample, "analyze_recession")
     deferred = _calls(monkeypatch, sample, "overlap_first")
-    result = _fit(_panel(12, 4, 0.16, 7))
+    result = _fit(_panel(12, 4, 0.16, 7), certification="full")
     assert result.provenance.certified
     assert not analyses
     assert not deferred
@@ -116,11 +116,14 @@ def test_analysis_before_the_solve_changes_no_number(monkeypatch):
         fe_dispatch, "_light_screen", lambda _deferred: {"kind": "forced"}
     )
     second = _fit(df, **ASKED)
-    assert first.provenance.certified
-    assert second.provenance.certified
+    for fit in (first, second):
+        assert fit.success, fit.provenance.status
+        assert fit.provenance.status == "converged"
+        assert fit.certificate is None
     record = second.provenance.to_dict()["existence"]
     assert record["order"] == "screen_flagged"
-    assert record["established_by"] == "certified_solution"
+    assert record["established_by"] == record["analysis"]
+    assert record["full_certification"] == "not_requested"
     assert record["analysis_verdict"] == "exists"
     for a, b in ((first.coef(), second.coef()), (first.vcov(), second.vcov())):
         assert np.array_equal(np.asarray(a), np.asarray(b))
@@ -154,7 +157,9 @@ def test_negative_zero_row_offset_certifies_without_exact_analysis(monkeypatch, 
     df = df.assign(o=np.where(df["y"].to_numpy() == 0, offset, 0.0))
     programs = _calls(monkeypatch, sample, "analyze_recession")
     result = _fit(df, offset="o")
-    assert result.provenance.certified
+    assert result.success, result.provenance.status
+    assert result.provenance.status == "converged"
+    assert result.certificate is None
     assert not programs
 
 
@@ -384,12 +389,12 @@ def test_a_slow_opening_that_contracts_is_not_stopped(monkeypatch, seed):
     1,000 sweeps is continued and the fit certifies (at 0a235bd: ``alarm``), with
     the bits of the same fit without any opening bound."""
     result = _chain_fit(seed)
-    assert result.provenance.status == "verified"
+    assert result.provenance.status == "converged"
     assert len(np.asarray(result.sample.positions)) == 1170
     monkeypatch.setattr(profiled_loss, "DIVERGENCE_SWEEPS", 10**9)
     monkeypatch.setattr(absorbed_certificate_history, "DIVERGENCE_SWEEPS", 10**9)
     unbounded = _chain_fit(seed)
-    assert unbounded.provenance.status == "verified"
+    assert unbounded.provenance.status == "converged"
     assert np.array_equal(np.asarray(result.coef()), np.asarray(unbounded.coef()))
     assert np.array_equal(np.asarray(result.vcov()), np.asarray(unbounded.vcov()))
 

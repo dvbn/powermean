@@ -36,7 +36,8 @@ from powermean.solve.reported import CoefficientCheck
 from powermean.solve.status import NATIVE_STATUS, Status
 
 if TYPE_CHECKING:
-    from powermean.solve.cancelled_certificate import CertifiedCancelledPoint
+    from powermean.solve.cancelled_certificate import CancelledEndpoint
+    from powermean.solve.convergence import ConvergenceCheck
     from powermean.solve.newton_absorbed import IndexCandidate
     from powermean.solve.newton_profiled import ProfiledCandidate
 
@@ -277,7 +278,7 @@ class RootInitializerRecord:
     status, certificate, attempts and counts.
     """
 
-    kind: Literal["gamma_tau2", "user_start", "zero_start"]
+    kind: Literal["gamma_tau2", "user_start", "zero_start", "variance_pilot"]
     certified: bool
     status: Status | None
     _point: FloatStorage
@@ -285,6 +286,14 @@ class RootInitializerRecord:
     attempts: Attempts | None
     iterations: int = 0
     evaluations: int = 0
+
+    convergence: ConvergenceCheck | None = None
+    variance: CancelledFamily | None = None
+
+    @property
+    def admitted(self) -> bool:
+        """Whether the chosen policy admitted this starting fit."""
+        return self.certified if self.convergence is None else self.convergence.accepted
 
     @property
     def point(self) -> FloatArray:
@@ -305,6 +314,7 @@ class RootAttemptRecord:
     initial_merit: float
     final_merit: float
     message: str
+    newton_stall: bool = False
 
     @property
     def opening(self) -> FloatArray:
@@ -324,7 +334,7 @@ class RootStageRecord:
     variance: CancelledFamily
     attempts: tuple[RootAttemptRecord, ...]
     retained: int
-    certified: CertifiedCancelledPoint
+    certified: CancelledEndpoint
     status: Status
     iterations: int = 0
     evaluations: int = 0
@@ -334,7 +344,7 @@ class RootStageRecord:
 class RootSolveResult:
     """Complete outcome and provenance of the general root-Newton solver."""
 
-    certified: CertifiedCancelledPoint
+    certified: CancelledEndpoint
     history: tuple[CancelledCertificate, ...]
     status: Status
     merit_metric: MeritMetric
@@ -347,6 +357,7 @@ class RootSolveResult:
     total_evaluations: int
     root_iterations: int = 0
     root_evaluations: int = 0
+    precision_points: tuple[FloatStorage, ...] = ()
 
     @property
     def root_options(self) -> RootOptions:
@@ -362,7 +373,7 @@ class RootSolveResult:
         return None if lower is None else lower.view()
 
     @property
-    def final(self) -> CertifiedCancelledPoint:
+    def final(self) -> CancelledEndpoint:
         """Alias for ``certified`` matching the route result interface."""
         return self.certified
 
@@ -371,7 +382,7 @@ class RootSolveResult:
 class Tau1SolveResult:
     """Outcome of the exact tau=1 / NB2(0) joint-absorbed cancellation route."""
 
-    certified: CertifiedCancelledPoint
+    certified: CancelledEndpoint
     history: tuple[CancelledCertificate, ...]
     status: Status
     iterations: int
@@ -383,7 +394,7 @@ class Tau1SolveResult:
     origin_failure: object | None = None
 
     @property
-    def final(self) -> CertifiedCancelledPoint:
+    def final(self) -> CancelledEndpoint:
         """Alias for ``certified`` matching the root-Newton result interface."""
         return self.certified
 

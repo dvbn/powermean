@@ -1,10 +1,15 @@
 """Small owned BBP reporting records, separate from the uncorrected root state."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from powermean.fe._cancel_storage import FloatStorage
 from powermean.model.variance import FloatArray
+
+if TYPE_CHECKING:
+    from powermean.inference.correction.selector import CellCovariance
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,18 +20,20 @@ class BiasPoint:
     bias: FloatStorage
     corrected: FloatStorage
     effects: FloatStorage
+    evaluation_point: str
 
 
 @dataclass(frozen=True, slots=True)
 class CancelledBias:
-    """Requested sampling domain and conditional correction at the certified root."""
+    """Requested sampling domain and conditional correction at the admitted root."""
 
     request: str
     method: Literal["short_group", "cell"]
     sampling_name: str
-    n_units: int
+    n_units: int | None
     point: BiasPoint | None
     workspace: tuple[tuple[str, int], ...] = ()
+    cell_covariance: CellCovariance | None = None
 
     @property
     def label(self) -> str:
@@ -53,11 +60,12 @@ class CancelledBias:
             "sampling_name": self.sampling_name,
             "n_units": self.n_units,
             "status": "applied" if self.point is not None else "withheld_uncertified",
-            "evaluation_point": (
-                "certified_uncorrected_root" if self.point is not None else None
-            ),
+            "evaluation_point": None if self.point is None else self.point.evaluation_point,
             "covariance_point": "uncorrected_root" if self.point is not None else None,
-            "covariance": "original_requested_first_order",
+            "covariance": (
+                "matched_cell_available" if self.cell_covariance is not None
+                else "original_requested_first_order"
+            ),
             "workspace": dict(self.workspace),
             "evaluations_begun": int(self.point is not None),
             "evaluations_completed": int(self.point is not None),

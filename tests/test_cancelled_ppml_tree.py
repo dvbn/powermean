@@ -124,20 +124,24 @@ def test_mixed_ppml_uses_one_weighted_inverse_for_proof_and_checked_actions(
     monkeypatch.setattr(
         cancelled_gamma_certificate, "checked_certificate_actions", checked
     )
-    offered = fit(formula, panel, cancel="unit", tau=1.0)
+    offered = fit(formula, panel, certification="full", cancel="unit", tau=1.0)
     assert offered.provenance.certified
     assert len(used_proof) == 1
     assert used_check == used_proof
     assert isinstance(offered._fe, CancelledResultBackend)
-    offered_measures = offered._fe.envelope.certificate.measures
+    offered_certificate = offered._fe.envelope.certificate
+    assert offered_certificate is not None
+    offered_measures = offered_certificate.measures
     assert offered_measures.conditioning_method == "operator_lower_bound"
 
     monkeypatch.setattr(
         cancelled_signed_certificate, "positive_ppml_bound", lambda *_: (0.0, None)
     )
-    factored = fit(formula, panel, cancel="unit", tau=1.0)
+    factored = fit(formula, panel, certification="full", cancel="unit", tau=1.0)
     assert isinstance(factored._fe, CancelledResultBackend)
-    factored_measures = factored._fe.envelope.certificate.measures
+    factored_certificate = factored._fe.envelope.certificate
+    assert factored_certificate is not None
+    factored_measures = factored_certificate.measures
     assert factored_measures.conditioning_method == "factor_estimate"
     assert offered.provenance.status == factored.provenance.status
     np.testing.assert_allclose(

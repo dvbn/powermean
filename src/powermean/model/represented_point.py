@@ -18,7 +18,7 @@ from powermean.model.log_partial import (
 )
 from powermean.model.rows import RowEvaluation, original_log_rows
 from powermean.model.variance import FloatArray, NB2Variance, PowerVariance, _finite_result
-from powermean.systems.joint import JointEvaluation, JointSystem
+from powermean.systems.joint import JointEvaluation, JointReplay, JointSystem
 
 Coordinates = tuple[Fraction, ...]
 
@@ -207,7 +207,7 @@ def _response_difference(z: FloatArray, log_z: FloatArray, gap: FloatArray) -> F
 
 
 def response_residuals(
-    sample: OrderSample, evaluation: JointEvaluation, point: RepresentedPoint,
+    sample: OrderSample, evaluation: JointEvaluation | JointReplay, point: RepresentedPoint,
     variance: PowerVariance | NB2Variance,
 ) -> FloatArray:
     """Evaluate response residuals in their sample positions without variance weights."""

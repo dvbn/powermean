@@ -375,7 +375,9 @@ def _dense_transpose(factor: Factor, rhs: FloatArray) -> FloatArray:
     return found
 
 
-def sparse_factorize(matrix: SparseMatrix, rcond_min: float) -> SparseFactor | None:
+def sparse_factorize(
+    matrix: SparseMatrix, rcond_min: float, *, _estimate: bool = True
+) -> SparseFactor | None:
     """The sparse ordinary factor of ``matrix``, or None where it declines."""
     if not np.isfinite(matrix.data).all():
         return None
@@ -401,6 +403,11 @@ def sparse_factorize(matrix: SparseMatrix, rcond_min: float) -> SparseFactor | N
     del lower, upper
     one_norm = _one_norm(scaled)
     size = matrix.shape[0]
+    if not _estimate:
+        return SparseFactor(
+            _NO_LU, scale, float("nan"), matrix, scaled, superlu,
+            one_norm, _inf_norm(scaled),
+        )
     estimate = inverse_norm(superlu, Calls(), size)
     if not (math.isfinite(estimate) and estimate > 0 and one_norm > 0):
         return None
@@ -417,6 +424,19 @@ def sparse_factorize(matrix: SparseMatrix, rcond_min: float) -> SparseFactor | N
         one_norm,
         _inf_norm(scaled),
     )
+
+
+def qualify_sparse(factor: SparseFactor, rcond_min: float) -> SparseFactor | None:
+    """Apply the original inference cutoff to an already formed current factor."""
+    from dataclasses import replace
+
+    estimate = inverse_norm(factor.superlu, Calls(), factor.matrix.shape[0])
+    if not (math.isfinite(estimate) and estimate > 0 and factor.one_norm > 0):
+        return None
+    rcond = (1.0 / estimate) / factor.one_norm
+    if not (math.isfinite(rcond) and rcond > rcond_min):
+        return None
+    return replace(factor, rcond=float(rcond))
 
 
 def transpose_solve(factor: Factor, rhs: FloatArray) -> FloatArray | None:

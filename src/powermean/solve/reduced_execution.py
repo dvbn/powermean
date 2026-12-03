@@ -421,7 +421,7 @@ class ReducedExecution:
             )
 
     def _direct_step(
-        self, current: JointFactor, b: FloatArray
+        self, current: JointFactor | FinalFactor, b: FloatArray
     ) -> tuple[FloatArray, FloatArray]:
         """Apply the existing ordinary solve with its original range handling."""
         try:

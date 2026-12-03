@@ -46,13 +46,20 @@ from __future__ import annotations
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
 import pandas as pd
 
 from powermean.errors import SpecificationError
 from powermean.results.etable_options import EtableOptions, refuse
+from powermean.solve.gppml_variance import (
+    VARIANCE_QUADRATIC_BOUNDARY,
+    VARIANCE_UNIDENTIFIED,
+)
+
+if TYPE_CHECKING:
+    from powermean.results.citations import Reference
 
 COLUMNS = ["estimate", "std_error", "p_value", "conf_low", "conf_high"]
 VERIFIED = "verified"
@@ -73,11 +80,16 @@ class _Sample(Protocol):
 
 
 class _Provenance(Protocol):
-    """The two records that ``etable`` reads from the provenance of a result."""
+    """The retained result metadata that the report reads."""
 
     @property
     def estimator(self) -> Mapping[str, object]:
         """The estimator: mean order, working variance, fixed-effect formulation."""
+        ...
+
+    @property
+    def references(self) -> tuple[Reference, ...]:
+        """The papers cited by the fitted result."""
         ...
 
     @property
@@ -149,6 +161,7 @@ class Model:
     convention: str
     reference: str
     projection: Mapping[str, object]
+    references: tuple[str, ...]
 
 
 def index_text(value: object) -> str:
@@ -157,7 +170,28 @@ def index_text(value: object) -> str:
     return str(int(number)) if number == int(number) else repr(number)
 
 
-def _estimator(record: Mapping[str, object]) -> tuple[str, float]:
+def parameter_text(value: object) -> str:
+    """Round a working-variance parameter for display only."""
+    return f"{float(cast('float', value)):.4g}"
+
+
+def adaptive_variance_text(stage: Mapping[str, object]) -> str:
+    """The fitted power or the two original NB2 variance coefficients."""
+    if stage.get("family") == "power":
+        return f"τ = {parameter_text(stage['tau'])}"
+    if stage.get("variance_status") == VARIANCE_QUADRATIC_BOUNDARY:
+        alpha = parameter_text(stage["quadratic_scale"])
+        return f"0·m + {alpha}·m², Gamma endpoint"
+    scale = cast("float", stage["scale"])
+    kappa = cast("float", stage["kappa"])
+    alpha = parameter_text(scale * kappa)
+    endpoint = ", PPML endpoint" if kappa == 0 else ""
+    return f"{parameter_text(scale)}·m + {alpha}·m²{endpoint}"
+
+
+def estimator_label(
+    record: Mapping[str, object], stage: Mapping[str, object] | None = None,
+) -> tuple[str, float]:
     """The short name of the estimator and its mean order."""
     omega = float(cast("float", cast("Mapping[str, object]", record["mean"])["omega"]))
     if record.get("method") in ("Jochmans GMM1", "Jochmans GMM2"):
@@ -165,17 +199,20 @@ def _estimator(record: Mapping[str, object]) -> tuple[str, float]:
     variance = cast("Mapping[str, object]", record["variance"])
     if omega == 0:
         return "log OLS", omega
+    if stage is not None and stage.get("variance_converged"):
+        family = "NB2" if stage.get("family") == "nb2" else "power"
+        return f"G-PPML ({family})", omega
     if "kappa" in variance:
-        return f"NB2, kappa = {index_text(variance['kappa'])}", omega
+        return f"NB2 (κ = {parameter_text(variance['kappa'])})", omega
     tau = float(cast("float", variance["tau"]))
     if omega == 1 and tau in (1.0, 2.0):
         return ("PPML" if tau == 1.0 else "GPML"), omega
-    return f"tau = {index_text(tau)}", omega
+    return f"τ = {parameter_text(tau)}", omega
 
 
-def _effects(record: Mapping[str, object]) -> dict[str, str]:
+def effect_roles(record: Mapping[str, object]) -> dict[str, str]:
     """``{term: "Estimated" | "Cancelled"}`` for the fixed-effect terms of a result."""
-    formulation = cast("Mapping[str, object]", record["fixed_effects"])
+    formulation = cast("Mapping[str, object]", record.get("fixed_effects") or {})
     if "differenced" in formulation:
         return dict.fromkeys(
             cast("Sequence[str]", formulation["differenced"]), "Differenced"
@@ -185,27 +222,54 @@ def _effects(record: Mapping[str, object]) -> dict[str, str]:
     return {b: "Cancelled" if b == cancelled else "Estimated" for b in blocks}
 
 
-def _covariance(record: Mapping[str, object]) -> tuple[str, str]:
-    """The printed covariance and its cluster counts.
+def covariance_psd_note(record: Mapping[str, object]) -> str | None:
+    """Describe an applied eigenvalue adjustment on the active covariance."""
+    diagnostics = cast("tuple[str, ...]", record.get("diagnostics") or ())
+    if "covariance.psd_adjusted" not in diagnostics:
+        return None
+    rule = "fixest" if record.get("psd") == "fixest" else "CGM"
+    return f"Multiway covariance eigenvalues were adjusted under the {rule} rule."
 
-    The record of a result without fixed effects names its kind under ``"kind"``
-    and its clusters under ``"clusters"``; that of a fixed-effects result under
-    ``"method"`` and ``"G"``.  Both are read.
-    """
+
+def covariance_label(record: Mapping[str, object]) -> tuple[str, str]:
+    """The active standard-error method and cluster counts."""
     cluster = record.get("cluster")
-    method = record.get("method")
-    if cluster:
-        counts = (
-            record.get("cluster_counts") or record.get("clusters") or record.get("G")
+    method = record.get("method") or record.get("kind")
+    if method == "cell projection":
+        convention = (
+            "Stata normalization" if record.get("convention") == "stata"
+            else "Jochmans 2017"
         )
+        return f"Robust (independent observations, {convention})", ""
+    if cluster:
+        counts = record.get("cluster_counts") or record.get("clusters") or record.get("G")
         if isinstance(counts, Sequence) and not isinstance(counts, str):
-            printed = ", ".join(f"{int(count):,d}" for count in counts)
-        else:
-            printed = "" if counts is None else f"{int(cast('int', counts)):,d}"
-        return f"cluster: {cluster}", printed
+            dimensions = (
+                cluster.split(" + ") if isinstance(cluster, str)
+                else cast("Sequence[str]", cluster)
+            )
+            shown = ", ".join(
+                f"{key}: {value:,d}" for key, value in zip(dimensions, counts, strict=True)
+            )
+            label = "Two-way clustered" if len(dimensions) == 2 else "Multiway clustered"
+            form = record.get("multiway")
+            if form is not None:
+                label += f" ({str(form).upper()})"
+            printed = ", ".join(f"{value:,d}" for value in counts)
+            return f"{label} ({shown})", printed
+        printed = "" if counts is None else f"{int(cast('int', counts)):,d}"
+        details = [str(cluster)]
+        if printed:
+            details.append(f"{printed} clusters")
+        if record.get("adjustment") == "wz":
+            details.append("WZ-adjusted")
+        label = "Clustered"
+        if method in ("cell", "cell_raw"):
+            label = "BBP cell-clustered" if method == "cell" else "Raw cell-clustered"
+        return f"{label} ({', '.join(details)})", printed
     if isinstance(method, str) and method.upper().startswith("HC"):
         return method, ""
-    return str(record.get("kind") or method or "robust"), ""
+    return ("Robust" if method in (None, "robust") else str(method)), ""
 
 
 def _detached(value: object) -> object:
@@ -285,6 +349,8 @@ def _inference_labels(record: Mapping[Hashable | None, object]) -> tuple[str, st
     df = record.get("reference_df")
     if reference == "t" and df is not None:
         reference += f" (df = {index_text(df)})"
+    if record.get("kind") == "cell projection":
+        convention = "Stata" if convention == "stata" else "Jochmans (2017)"
     return convention, reference
 
 
@@ -301,19 +367,47 @@ _REFUSALS = {
 }
 
 
+def _adaptive_labels(
+    estimator: str, status: str, covariance: str,
+    stage: Mapping[str, object], record: Mapping[str, object],
+) -> tuple[str, str]:
+    """Label the mean stage and active G-PPML standard errors."""
+    if stage.get("variance_converged"):
+        estimator += f" ({adaptive_variance_text(stage)})"
+    elif stage.get("variance_status") == VARIANCE_UNIDENTIFIED and status in (
+        "verified", "converged"
+    ):
+        estimator += " (G-PPML pilot)"
+    shape = record.get("variance_covariance", stage.get("variance_covariance"))
+    if record and shape == "estimated_shape":
+        covariance += " · adjusted for estimated shape"
+    elif record and shape == "fixed_shape" and stage.get("variance_converged"):
+        covariance += " · fixed shape"
+    return estimator, covariance
+
+
 def model_of(result: FittedResult, options: EtableOptions) -> Model:
     """Read one result through its public interface (module docstring)."""
     provenance = result.provenance
-    estimator, omega = _estimator(provenance.estimator)
+    stage = getattr(provenance, "gppml", None)
+    estimator, omega = estimator_label(provenance.estimator, stage)
     status = str(provenance.status)
+    active = provenance
+    record: dict[str, object] = {}
     terms = pd.DataFrame(
         columns=COLUMNS, index=pd.Index([], name="term"), dtype="float64"
     )
     correction = covariance = clusters = ""
     convention = reference = "unavailable"
     projection: dict[str, object] = {}
-    if not provenance.certified:
-        status = f"not certified ({status})"
+    linear_complete = (
+        status == "verified"
+        and getattr(provenance, "solver", None) == "linear absorbed least squares"
+    )
+    if not provenance.certified and status != "converged" and not linear_complete:
+        policy = getattr(provenance, "options", {}).get("certification", "full")
+        label = "not converged" if policy == "convergence" else "not certified"
+        status = f"{label} ({status})"
     else:
         viewed, refusal = result, ""
         if options.vcov is not None:
@@ -329,17 +423,24 @@ def model_of(result: FittedResult, options: EtableOptions) -> Model:
             covariance = f"refused ({refusal})"
         else:
             terms, correction = _terms(viewed, options)
-            record = dict(viewed.provenance.covariance or {})
-            covariance, clusters = _covariance(record)
+            active = viewed.provenance
+            record = dict(active.covariance or {})
+            covariance, clusters = (
+                covariance_label(record) if record else ("Unavailable", "")
+            )
             projection = cast("dict[str, object]", _detached(terms.attrs))
             projection["covariance"] = _detached(record)
             attrs = cast("Mapping[Hashable | None, object]", record)
             convention, reference = _inference_labels({**attrs, **terms.attrs})
+    if stage is not None:
+        estimator, covariance = _adaptive_labels(
+            estimator, status, covariance, stage, record
+        )
     return Model(
         terms=terms,
         estimator=estimator,
         omega=omega,
-        effects=_effects(provenance.estimator),
+        effects=effect_roles(provenance.estimator),
         correction=correction,
         covariance=covariance,
         clusters=clusters,
@@ -349,4 +450,5 @@ def model_of(result: FittedResult, options: EtableOptions) -> Model:
         convention=convention,
         reference=reference,
         projection=projection,
+        references=tuple(ref.key for ref in getattr(active, "references", ())),
     )

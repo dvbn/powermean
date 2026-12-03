@@ -15,6 +15,8 @@ from powermean.errors import SpecificationError
 from powermean.results import citations, prediction
 from powermean.results.fe_helpers import two_sided_p
 from powermean.results.prediction import Prediction, PredictionOptions, prediction_kind
+from powermean.results.summary import _iterations, render
+from powermean.results.table_frame import cite_frame
 from powermean.results.two_way_prediction import TwoWayPrediction
 from powermean.solve.jochmans import FloatArray, LocalRoot
 
@@ -83,6 +85,7 @@ class JochmansResult:
     dimensions: tuple[int, int]
     fixed_effects: tuple[str, str]
     _prediction: TwoWayPrediction
+    _outcome: str
 
     @property
     def provenance(self) -> _Provenance:
@@ -148,7 +151,9 @@ class JochmansResult:
         self,
         data: pd.DataFrame | None = None,
         *,
-        type: Literal["power_mean", "residual"] = "power_mean",
+        type: Literal[
+            "power_mean", "expected_outcome", "raw_outcome", "residual"
+        ] = "power_mean",
     ) -> pd.Series[float]: ...
 
     @overload
@@ -195,6 +200,10 @@ class JochmansResult:
             series = prediction.residual_series(
                 q, stored.y, labels, 1.0, boundary=boundary
             )
+        elif kind == "raw_outcome":
+            series = prediction.raw_outcome_series(
+                q, labels, boundary=boundary, counterfactual=data is not None
+            )
         else:
             series = prediction.fitted_series(
                 q, labels, 1.0, boundary=boundary, counterfactual=data is not None
@@ -217,7 +226,8 @@ class JochmansResult:
         """Full slope covariance under the active or requested convention."""
         view = self if spec is None else self.with_vcov(spec)
         names = self._names()
-        return pd.DataFrame(view._paper * view._factor, index=names, columns=names)
+        table = pd.DataFrame(view._paper * view._factor, index=names, columns=names)
+        return cite_frame(table)
 
     def with_vcov(self, spec: object) -> JochmansResult:
         """Return a reporting view with 'paper' or 'stata' normalization."""
@@ -233,7 +243,7 @@ class JochmansResult:
         with np.errstate(over="ignore"):
             z = self._beta / se
             radius = quantile * se
-            return pd.DataFrame(
+            table = pd.DataFrame(
                 {
                     "term": list(self.sample.column_names),
                     "estimate": self._beta.copy(),
@@ -245,15 +255,17 @@ class JochmansResult:
                     "inference": "ok",
                 }
             )
+        return cite_frame(table)
 
     def confint(self, level: float = 0.95) -> pd.DataFrame:
         """Normal-reference intervals by slope name."""
         table = self.tidy(level)
-        return pd.DataFrame(
+        interval = pd.DataFrame(
             table[["conf_low", "conf_high"]].to_numpy(),
             index=self._names(),
             columns=["lower", "upper"],
         )
+        return cite_frame(interval)
 
     def effects(self, *, level: float = 0.95) -> pd.DataFrame:
         """Report exp(b) - 1 for a unit change in each design column."""
@@ -270,24 +282,15 @@ class JochmansResult:
         return table
 
     def summary(self, level: float = 0.95) -> str:
-        """Summarize the selected root, sample and normal-reference inference."""
-        table = self.tidy(level).drop(columns="inference")
-        nr, nc = self.dimensions
-        return "\n".join(
-            (
-                f"Jochmans {self.method.upper()} exponential regression",
-                f"Formula: {self.formula}",
-                f"Sample: {self.layout} {nr} x {nc}, "
-                f"{self.sample.count} observed cells ({self.sample.zeros} zeros)",
-                f"Std. errors: cell projection ({self._convention}), normal reference",
-                f"Solution: local root, "
-                f"relative moment {self.certificate.relative_moment:.1e}, "
-                f"scaled correction {self.certificate.correction:.1e}",
-                "",
-                table.to_string(index=False, float_format=lambda value: f"{value:.5g}"),
-                "",
-                *(reference.text() for reference in self.provenance.references),
-            )
+        """Format the selected solution with its retained inference."""
+        table = self.tidy(level)
+        return render(
+            self.provenance,
+            self.sample,
+            table,
+            level,
+            outcome=self._outcome,
+            convergence=f"yes ({_iterations(self.certificate.iterations)})",
         )
 
 

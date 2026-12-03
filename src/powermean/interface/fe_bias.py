@@ -1,11 +1,7 @@
 """Compose distinct BBP sampling and published WZ coefficient corrections.
 
-The existing normal cancelled domain has unit multipliers and observed one-way
-inference. Cell integration here covers declared clusters made of complete
-cancelled groups. Crossing/multiway cell pairing and joint-cell fitting remain
-open mappings, not asserted sampling schemes: a covariance request of that kind
-does not declare the correction's sampling, which stays the cancelled groups
-(ruling 82). No correction work runs for False.
+Explicit cell correction binds the scientific sampling once on final rows.
+Short-group correction and its sampling declarations follow their own rules.
 WZ uses the certified uncorrected PPML root and its own reserved analytical
 operator on present directed pair-date cells. Version 0.1 admits one country set
 with each retained pair present at every observed date or absent altogether.
@@ -13,26 +9,44 @@ A pair-cancelled fit hands the same point's covariance
 information to its coefficient (owner D1/D2); nothing is cached across fits.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 
+from powermean.data.inference_requests import ClusterRequest
+from powermean.data.request_values import OMITTED, Omitted
 from powermean.data.sample_fe_state import same_bits
 from powermean.errors import SpecificationError
 from powermean.fe._cancel_storage import FloatStorage, IndexArray, IndexStorage
 from powermean.fe.geometry_checks import GeometryInputs
-from powermean.formula.frame import Design
+from powermean.formula.frame import Design, literal_intercept_column
+from powermean.inference.absorbed_rank import AbsorbedCount
 from powermean.inference.convention import ClusterCodes, IntegerArray
 from powermean.inference.correction.budget import BiasBounds, enforce
-from powermean.inference.correction.cell import CellBiasResult, bbp_cell_correction
-from powermean.inference.correction.pairs import cluster_cell_pairs
-from powermean.inference.correction.selector import BiasEvalOptions
+from powermean.inference.correction.cell import (
+    CellFitPoint,
+    CellFitReport,
+    _cell_correction,
+)
+from powermean.inference.correction.grouped_pairs import (
+    GroupedCellPairs,
+    grouped_cell_pairs,
+)
+from powermean.inference.correction.joint import evaluate_joint_bias
+from powermean.inference.correction.pairs import CellPairs, cluster_cell_pairs
+from powermean.inference.correction.selector import BiasEvalOptions, CellCovariance
 from powermean.inference.correction.short_group import (
     ShortGroupBiasResult,
     ShortGroupFitPoint,
     ShortGroupReport,
     _short_group_correction,
+)
+from powermean.inference.ssc import (
+    AppliedConvention,
+    apply_convention,
+    resolve_convention,
 )
 from powermean.inference.wz_binding import (
     WZCells,
@@ -50,6 +64,7 @@ from powermean.inference.wz_covariance import (
     ppml,
 )
 from powermean.inference.wz_operator import Information
+from powermean.inference.wz_resources import joint_bounds
 from powermean.interface.fe_bias_options import BiasRequest
 from powermean.model.order_scale import OrderScale
 from powermean.model.variance import (
@@ -60,16 +75,25 @@ from powermean.model.variance import (
 )
 from powermean.results.cancelled_bias import BiasPoint, CancelledBias
 from powermean.results.cancelled_retained import RetainedCancelledEnvelope
-from powermean.results.retained_inference import InferenceRequest
+from powermean.results.joint_bias import JointBias, JointBiasPoint
+from powermean.results.retained_hc_records import RetainedHC
+from powermean.results.retained_inference import InferenceRequest, RetainedInference
 from powermean.results.wz_bias import WZBias, WZBiasPoint
 from powermean.solve.absorbed_certificate import FEPointCertificate
 from powermean.solve.absorbed_certificate_point import admit_point
-from powermean.solve.cancelled_certificate import CertifiedCancelledPoint
+from powermean.solve.absorbed_convergence_records import FEConvergencePoint
+from powermean.solve.cancelled_certificate import (
+    CancelledEndpoint,
+    CertifiedCancelledPoint,
+)
 from powermean.solve.cancelled_operator import AttemptBounds
-from powermean.solve.cancelled_records import CancelledCertificate
 from powermean.solve.profiled_trigger import WholePoint
 from powermean.systems.admitted import CapturedFit
 from powermean.systems.identified import _admitted_check
+
+if TYPE_CHECKING:
+    from powermean.interface.options import Specification
+    from powermean.interface.retained_metadata import BoundDependence
 
 
 def unavailable(case: str) -> SpecificationError:
@@ -97,20 +121,8 @@ def coefficient_ppml(omega: float, variance: object, *, weights: bool = False) -
 
 
 def wz_formula_intercept(design: Design) -> int | None:
-    """Read the literal intercept's original position from the fitted spec once.
-
-    Formulaic distinguishes its literal ``1`` factor from a lookup of a data
-    column named Intercept. This reads structured fitted terms only, never rows
-    or formula text; the scalar travels with the existing fit-owned WZ source.
-    """
-    for term, columns in design.spec.term_slices.items():
-        if (
-            len(term.factors) == 1
-            and term.factors[0].eval_method.value == "literal"
-            and term.factors[0].expr == "1"
-        ):
-            return int(columns.start)
-    return None
+    """Read the formula intercept for the fit-owned WZ source."""
+    return literal_intercept_column(design)
 
 
 def _self_pairs(cells: WZCells) -> bool:
@@ -195,6 +207,140 @@ class BiasSampling:
     name: str
     codes: IndexStorage
     n_units: int
+
+
+@dataclass(frozen=True, slots=True)
+class CellSampling:
+    """One scientific declaration over already owned final-row cluster codes."""
+
+    clusters: tuple[ClusterCodes, ...]
+    n_rows: int
+    request: Literal["cell"] = "cell"
+    method: Literal["cell"] = "cell"
+
+    @property
+    def name(self) -> str:
+        """The declaration's descriptive sampling name."""
+        return "+".join(cluster.name for cluster in self.clusters) or "independent_rows"
+
+    @property
+    def n_units(self) -> int | None:
+        """The one-way count, where the sampling declaration is a partition."""
+        if not self.clusters:
+            return self.n_rows
+        if len(self.clusters) == 1:
+            return int(self.clusters[0].codes.max(initial=-1)) + 1
+        return None
+
+    @property
+    def partitions(self) -> tuple[IndexArray, ...]:
+        """The scientific dimensions in original fitted-row order."""
+        return tuple(cast("IndexArray", cluster.codes) for cluster in self.clusters)
+
+
+def use_cell_inference(spec: "Specification", sampling: CellSampling) -> bool:
+    """Identify fit-time requests for the matched covariance before default selection."""
+    if spec.bread != "observed":
+        return False
+    if not spec.explicit_vcov:
+        return True
+    requested = spec.fe_vcov
+    if isinstance(requested, ClusterRequest):
+        return (
+            requested.dimensions == tuple(c.name for c in sampling.clusters)
+            and requested.psd in (OMITTED, "none")
+            and requested.multiway != "ddg"
+            and requested.adjustment != "wz"
+        )
+    return requested == "robust" and not sampling.clusters
+
+
+def retain_cell_inference(
+    covariance: CellCovariance,
+    sampling: CellSampling,
+    order: OrderScale,
+    initial: RetainedInference | RetainedHC,
+    spec: "Specification",
+    *,
+    matched: bool,
+    counts: Callable[[InferenceRequest], tuple[AppliedConvention, AbsorbedCount | None]],
+) -> tuple[RetainedInference, RetainedInference | None]:
+    """Expose raw C.5 and apply a requested common scalar to the selected block."""
+    clusters = sampling.clusters
+    raw_request = InferenceRequest(
+        "cluster" if clusters else "robust",
+        clusters,
+        "none",
+        psd="none" if len(clusters) == 2 else OMITTED,
+    )
+    if isinstance(initial, RetainedInference) and tuple(
+        c.name for c in initial.request.clusters
+    ) == tuple(c.name for c in clusters):
+        absorbed = initial.absorbed
+        applied = apply_convention(
+            resolve_convention("none"), initial.applied.counts, kind=raw_request.kind,
+        )
+    else:
+        applied, absorbed = counts(raw_request)
+
+    def retain(
+        value: CellCovariance, request: InferenceRequest, convention: AppliedConvention,
+        cell: Literal["raw", "scaled"],
+    ) -> RetainedInference:
+        return RetainedInference(
+            request, convention, absorbed, "observed", None,
+            value.working.view(), value.errors.view(), value.reported.view(), None,
+            initial.gamma, True, convention.counts.count, sampling.n_rows,
+            sampling.n_rows, psd="none" if len(clusters) == 2 else None, cell=cell,
+        )
+
+    raw = retain(covariance, raw_request, applied, "raw")
+    if not matched:
+        return raw, None
+    if isinstance(spec.ssc, Omitted) or spec.ssc == "none":
+        return raw, raw
+    adjusted_request = InferenceRequest(
+        raw_request.kind, clusters, spec.ssc, psd=raw_request.psd,
+    )
+    adjusted = apply_convention(
+        resolve_convention(spec.ssc), applied.counts, kind=raw_request.kind,
+    )
+    if adjusted.factor is None:
+        return raw, None
+    factor = adjusted.factor.value
+    if factor != 1:
+        with np.errstate(over="raise", invalid="raise"):
+            working = factor * covariance.working.view()
+        covariance = CellCovariance.from_working(working, order)
+    return raw, retain(covariance, adjusted_request, adjusted, "scaled")
+
+
+def joint_bias_sampling(
+    request: Literal["auto", "cell", "short_group"],
+    group: str | None,
+    dependence: "BoundDependence",
+) -> BiasSampling:
+    """Bind the correction's sampling groups to the unchanged joint fit sample."""
+    if group is None:
+        if request != "cell":
+            raise unsupported_bias("joint short-group correction requires bias_group")
+        return BiasSampling(
+            request, "cell", "independent_rows",
+            IndexStorage.store(np.arange(dependence.count, dtype=np.intp)),
+            dependence.count,
+        )
+    if group not in dependence.retained_names:
+        raise unsupported_bias(f"bias_group {group!r} was not retained at preparation")
+    if dependence.columns[group].sample_missing_count:
+        raise unsupported_bias(
+            f"bias_group {group!r} has missing values on fitted rows"
+        )
+    codes = np.asarray(dependence.cluster_codes(group).codes, dtype=np.intp)
+    units = int(codes.max()) + 1 if codes.size else 0
+    method: Literal["cell", "short_group"] = (
+        "cell" if request == "cell" else "short_group"
+    )
+    return BiasSampling(request, method, group, IndexStorage.store(codes), units)
 
 
 def _units_by_rows(
@@ -311,27 +457,26 @@ def _same_float_rows(values: FloatArray, captured: FloatArray) -> bool:
     )
 
 
-def _matching_short_group(
-    point: ShortGroupFitPoint | None,
+def _matching_bias_point[T: (ShortGroupFitPoint, CellFitPoint)](
+    point: T | None,
     envelope: RetainedCancelledEnvelope,
-    certificate: CancelledCertificate,
     inputs: BiasFitInputs,
-) -> ShortGroupFitPoint | None:
+) -> T | None:
     """Bind the selected artifacts to the same built-in variance family inputs."""
     variance = inputs.variance
     if (
         point is None
         or type(variance) not in (PowerVariance, NB2Variance)
-        or type(certificate.variance) is not type(variance)
-        or certificate.variance != variance
-        or certificate.controls.rcond_min != inputs.rcond_min
+        or type(envelope.executed_variance) is not type(variance)
+        or envelope.executed_variance != variance
+        or envelope.options.rcond_min != inputs.rcond_min
     ):
         return None
     capture, state = point.capture, point.state
     if (
         state.design is not envelope.geometry
         or capture.obs_weights is not None
-        or not same_bits(state.theta, certificate.gamma)
+        or not same_bits(state.theta, envelope.identified_point)
         or not _same_float_rows(inputs.z, capture.z)
         or not _same_float_rows(inputs.offset, capture.centered_offset)
         or state.geometry_check
@@ -341,14 +486,70 @@ def _matching_short_group(
     return point
 
 
+def _evaluation_point(certified: bool) -> str:
+    """Label the admission actually used for the correction's original root."""
+    return "certified_uncorrected_root" if certified else "converged_uncorrected_root"
+
+
+def apply_joint_bias(
+    certificate: FEPointCertificate | FEConvergencePoint | None,
+    sampling: BiasSampling | CellSampling,
+    *,
+    rcond_min: float,
+    max_dense_bytes: int | None,
+) -> JointBias:
+    """Report corrected slopes without altering the root, covariance, or effects."""
+    units = sampling.n_units
+    record = (sampling.request, sampling.method, sampling.name, units)
+    if certificate is None or not certificate.accepted:
+        return JointBias(*record)
+    order = certificate.point.sample.order_scale
+    if order is None or certificate.saturated:
+        return JointBias(
+            *record, error="joint BBP needs a nonsaturated fit with identified slopes"
+        )
+    limits = joint_bounds(max_dense_bytes)
+    try:
+        bounds = BiasBounds(limits.max_bytes, limits.max_work)
+        union = None
+        if isinstance(sampling, CellSampling):
+            codes = sampling.partitions
+            if units is None:
+                union = grouped_cell_pairs(codes, sampling.n_rows, bounds=bounds)
+            unit_codes = codes[0] if codes else np.arange(sampling.n_rows, dtype=np.intp)
+        else:
+            unit_codes, units = sampling.codes.view(), sampling.n_units
+        bias, covariance, workspace = evaluate_joint_bias(
+            certificate, unit_codes, 0 if units is None else units,
+            cell=sampling.method == "cell", rcond_min=rcond_min,
+            bounds=bounds, factor_allowance=max_dense_bytes, union=union,
+        )
+        uncorrected = order.coefficients(certificate.point.theta)
+        reported = order.coefficients(bias)
+        cell_covariance = (
+            None if covariance is None else CellCovariance.from_working(covariance, order)
+        )
+        with np.errstate(over="raise", invalid="raise"):
+            corrected = uncorrected - reported
+    except (ArithmeticError, ValueError, MemoryError, np.linalg.LinAlgError) as error:
+        return JointBias(*record, error=f"joint BBP correction: {error}")
+    point = JointBiasPoint(
+        FloatStorage.store(uncorrected), FloatStorage.store(reported),
+        FloatStorage.store(corrected),
+        _evaluation_point(isinstance(certificate, FEPointCertificate)),
+    )
+    return JointBias(*record, point=point, workspace=workspace, cell_covariance=cell_covariance)
+
+
 def apply_cancelled_bias(
     envelope: RetainedCancelledEnvelope,
-    sampling: BiasSampling | None,
+    sampling: BiasSampling | CellSampling | None,
     inputs: BiasFitInputs,
     *,
     fit_point: ShortGroupFitPoint | None = None,
+    cell_point: CellFitPoint | None = None,
 ) -> CancelledBias | None:
-    """Evaluate once at the certified uncorrected point, without refitting or SSC V."""
+    """Evaluate once at the admitted uncorrected point, without refitting or SSC V."""
     if sampling is None:
         return None
     if not envelope.accepted:
@@ -374,8 +575,7 @@ def apply_cancelled_bias(
         inputs.bounds.max_bytes - capture_bytes,
         inputs.bounds.max_work_units - capture_work,
     )
-    certificate = envelope.certificate
-    theta = certificate.gamma
+    theta = envelope.identified_point
     # The fit's one geometry check stands for its own geometry and inputs; a
     # fit that kept no capture leaves the kernel to check afresh.
     capture = envelope._capture
@@ -386,8 +586,8 @@ def apply_cancelled_bias(
         rcond_min=inputs.rcond_min,
         admitted=None if capture is None else capture.admission,
     )
-    result: ShortGroupBiasResult | ShortGroupReport | CellBiasResult
-    if sampling.method == "short_group":
+    result: ShortGroupBiasResult | ShortGroupReport | CellFitReport
+    if isinstance(sampling, BiasSampling) and sampling.method == "short_group":
         result = _short_group_correction(
             envelope.geometry,
             inputs.z,
@@ -395,12 +595,16 @@ def apply_cancelled_bias(
             inputs=inputs.design,
             variance=inputs.variance,
             options=options,
-            fit_point=_matching_short_group(fit_point, envelope, certificate, inputs),
+            fit_point=_matching_bias_point(fit_point, envelope, inputs),
         )
         pairs = 0
     else:
-        cell_pairs = cluster_cell_pairs(sampling.codes.view(), bounds=kernel_bounds)
-        result = bbp_cell_correction(
+        cell_pairs: GroupedCellPairs | CellPairs
+        if isinstance(sampling, CellSampling):
+            cell_pairs = grouped_cell_pairs(sampling.partitions, n, bounds=kernel_bounds)
+        else:
+            cell_pairs = cluster_cell_pairs(sampling.codes.view(), bounds=kernel_bounds)
+        found = _cell_correction(
             envelope.geometry,
             inputs.z,
             theta,
@@ -408,7 +612,11 @@ def apply_cancelled_bias(
             pairs=cell_pairs,
             variance=inputs.variance,
             options=options,
+            public_fit=True,
+            fit_point=_matching_bias_point(cell_point, envelope, inputs),
         )
+        assert isinstance(found, CellFitReport)
+        result = found
         pairs = cell_pairs.n_pairs
     full = envelope.geometry.normalized_full(theta - result.bias_theta)
     effects = full[envelope.geometry.n_slopes_full :]
@@ -422,6 +630,7 @@ def apply_cancelled_bias(
         FloatStorage.store(result.bias),
         FloatStorage.store(result.corrected),
         FloatStorage.store(reported_effects),
+        _evaluation_point(envelope.certified),
     )
     return CancelledBias(
         sampling.request,
@@ -437,12 +646,16 @@ def apply_cancelled_bias(
             ("ordered_pairs", pairs),
             ("max_bytes", inputs.bounds.max_bytes),
             ("max_work_units", inputs.bounds.max_work_units),
+            *(result.reuse if isinstance(result, CellFitReport) else ()),
+        ),
+        cell_covariance=(
+            result.covariance if isinstance(result, CellFitReport) else None
         ),
     )
 
 
 def _wz_triplet(
-    result: CoefficientBias, theta: FloatArray, order: OrderScale, name: str
+    result: CoefficientBias, theta: FloatArray, order: OrderScale, name: str, *, certified: bool
 ) -> WZBias:
     """Map slope bias once and subtract it from the original reported root."""
     uncorrected, bias = (
@@ -459,19 +672,20 @@ def _wz_triplet(
             FloatStorage.store(uncorrected),
             FloatStorage.store(bias),
             FloatStorage.store(corrected),
+            _evaluation_point(certified),
         ),
         result,
     )
 
 
 def apply_joint_wz_bias(
-    certificate: FEPointCertificate | None,
+    certificate: FEPointCertificate | FEConvergencePoint | None,
     controls: WZControls,
     cluster: ClusterCodes,
     *,
     shared: Information | None = None,
 ) -> WZBias:
-    """Use the same certified joint point before optional inference discard."""
+    """Use the same admitted joint point before optional inference discard."""
     if certificate is None or not certificate.accepted:
         return WZBias(cluster.name, None)
     point = certificate.point
@@ -501,8 +715,14 @@ def apply_joint_wz_bias(
         )
         or sample.data.row_labels != source.row_labels
         or not same_bits(sample.positions, source.grouping.positions)
-        or certificate.geometry is None
-        or certificate.geometry.point is not point
+        or (
+            (
+                certificate.inference is None
+                or certificate.inference.point is not point
+            )
+            if isinstance(certificate, FEConvergencePoint)
+            else certificate.geometry is None or certificate.geometry.point is not point
+        )
     ):
         raise unavailable(
             "WZ coefficients require the original unconditioned joint root"
@@ -516,8 +736,12 @@ def apply_joint_wz_bias(
     bind_request(source, cluster)
     # Fresh point/base/index ownership without another solve or certification.
     assert isinstance(point.variance, PowerVariance)
-    fresh = admit_point(
-        WholePoint(sample, point.variance, point.record), controls.absorbed
+    fresh = (
+        point
+        if isinstance(certificate, FEConvergencePoint)
+        else admit_point(
+            WholePoint(sample, point.variance, point.record), controls.absorbed
+        )
     )
     if any(
         not same_bits(a, b)
@@ -545,11 +769,14 @@ def apply_joint_wz_bias(
     result = evaluate(
         rows, controls.options, controls.bounds, plan=coordinates.plan, shared=shared
     )
-    return _wz_triplet(result, fresh.theta, order, cluster.name)
+    return _wz_triplet(
+        result, fresh.theta, order, cluster.name,
+        certified=isinstance(certificate, FEPointCertificate),
+    )
 
 
 def apply_cancelled_wz_bias(
-    final: CertifiedCancelledPoint,
+    final: CancelledEndpoint,
     capture: CapturedFit,
     order: OrderScale,
     controls: WZControls,
@@ -563,10 +790,10 @@ def apply_cancelled_wz_bias(
     the coefficient reuses it only for freshly captured rows with the identical
     binding digest (the same accepted point), else forms its own.
     """
-    certificate, state = final.certificate, final.state
-    if not certificate.accepted or state is None:
+    state = final.state
+    if not final.accepted or state is None:
         return WZBias(cluster.name, None)
-    coefficient_ppml(order.omega, certificate.variance)
+    coefficient_ppml(order.omega, final.variance)
     geometry = capture.admission.geometry
     n, k = geometry.structure.n_rows, geometry.n_slopes_full
     panel = layout(
@@ -574,9 +801,9 @@ def apply_cancelled_wz_bias(
     )
     if state.design is not geometry or geometry.n_slopes_identified != k:
         raise unavailable("all current original WZ slopes must remain identified")
-    if not same_bits(certificate.gamma, state.theta):
+    if not same_bits(final.point, state.theta):
         raise unavailable("current cancelled point differs from its certificate")
-    fresh = capture.equations(certificate.gamma, variance=certificate.variance)
+    fresh = capture.equations(final.point, variance=final.variance)
     if not same_bits(fresh.rows().q, state.rows().q):
         raise unavailable("current cancelled rows differ from the original root")
     rows, coordinates = controls.cancelled_rows(
@@ -586,8 +813,11 @@ def apply_cancelled_wz_bias(
         route="pair_cancelled_coefficient_current",
         panel=panel,
     )
-    full = geometry.expand(certificate.gamma)
+    full = geometry.expand(final.point)
     result = evaluate(
         rows, controls.options, controls.bounds, plan=coordinates.plan, shared=shared
     )
-    return _wz_triplet(result, full[:k], order, cluster.name)
+    return _wz_triplet(
+        result, full[:k], order, cluster.name,
+        certified=isinstance(final, CertifiedCancelledPoint),
+    )

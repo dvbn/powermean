@@ -80,13 +80,16 @@ class SlopeFactor:
         prepared: PreparedWeights,
         *,
         symmetric: bool = False,
+        gram: FloatArray | None = None,
     ) -> None:
-        weighted = checked_product(prepared.weights[:, None], residual)
-        with np.errstate(over="raise", invalid="raise", divide="raise"):
-            gram = residual.T @ weighted
-            if symmetric:
-                gram = 0.5 * (gram + gram.T)
-            self.factor = np.linalg.cholesky(gram)
+        if gram is None:
+            weighted = checked_product(prepared.weights[:, None], residual)
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                gram = residual.T @ weighted
+                if symmetric:
+                    gram = 0.5 * (gram + gram.T)
+        self.gram = gram
+        self.factor = np.linalg.cholesky(gram)
 
     def solve(self, right: FloatArray) -> FloatArray:
         """Apply the retained small factor without rebuilding it."""
@@ -135,15 +138,18 @@ class WeightedJointMetric:
         effects: Sequence[FloatArray],
         *,
         symmetric: bool = False,
+        gram: FloatArray | None = None,
     ) -> None:
         """Retain one checked slope projection and factor for all later actions."""
         if self._bound:
             raise ValueError("the weighted point already has its slope projection")
-        small = (
-            SlopeFactor(residual, self.prepared, symmetric=symmetric)
-            if self.design.shape[1]
-            else None
-        )
+        small = None
+        if self.design.shape[1]:
+            small = (
+                SlopeFactor(residual, self.prepared, symmetric=symmetric)
+                if gram is None
+                else SlopeFactor(residual, self.prepared, symmetric=symmetric, gram=gram)
+            )
         self.residual, self.effects, self.small = residual, tuple(effects), small
         self._bound = True
 

@@ -99,6 +99,7 @@ from powermean.solve.absorbed_rhs import RHSResult
 from powermean.solve.absorbed_start import LocalInitializer
 from powermean.solve.assessment import Assessment, CertificateControls
 from powermean.solve.assessment import certificate_controls as controls_of
+from powermean.solve.group_mean_start import group_mean_state
 from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.newton_convex import (
     NewtonProblem,
@@ -366,6 +367,7 @@ class _Context:
     variance: Family
     options: SolverOptions
     index: IndexContext
+    group_mean_opening: bool = False
 
 
 class _Assessments:
@@ -414,6 +416,7 @@ def _check(
     callables: tuple[object, object],
     *,
     assess: IndexAssessor | None,
+    native_result_admission: bool = False,
 ) -> None:
     """The preconditions of :func:`solve`, each refused with a built-in error."""
     if type(sample) is not FESample:
@@ -429,7 +432,9 @@ def _check(
         raise ValueError("this is the fitted-index organization, not 'profiled'")
     if sample.omega == 0:
         raise ValueError("omega = 0 is the linear path, not a Newton solve")
-    if options.retry == 1 and assess is None:
+    if native_result_admission and assess is not None:
+        raise ValueError("native result admission does not use a full assessor")
+    if options.retry == 1 and assess is None and not native_result_admission:
         raise ValueError("retry=1 needs an independent assessment of the whole point")
 
 
@@ -556,6 +561,10 @@ def _attempt(
         coefficients = origin.slopes
     else:
         coefficients = np.zeros(problem.n_slopes)
+    if origin is None and attempt == 0 and context.group_mean_opening:
+        seed = group_mean_state(problem)
+        if seed is not None:
+            origin = IndexStart(coefficients, seed)
     evaluator = IndexEvaluator(context.index, attempt=attempt, origin=origin)
     iteration = run_index_attempt(
         newton.provider,
@@ -648,6 +657,7 @@ def solve(
     admit: Admission,
     assess: IndexAssessor | None = None,
     start: IndexStart | None = None,
+    _group_mean_opening: bool = False,
 ) -> IndexCandidate:
     """Solve the joint problem of ``sample`` in the fitted index: a candidate, a trace.
 
@@ -689,7 +699,15 @@ def solve(
     """
     _check(sample, options, absorbed, (trigger, admit), assess=assess)
     call = _IndexCall(
-        sample, variance, options, absorbed, trigger, admit, assess, start
+        sample,
+        variance,
+        options,
+        absorbed,
+        trigger,
+        admit,
+        assess,
+        start,
+        group_mean_opening=_group_mean_opening,
     )
     return _run_index(call, _problem(sample, variance))
 
@@ -706,6 +724,8 @@ class _IndexCall:
     admit: Admission
     assess: IndexAssessor | None
     start: IndexStart | None
+    group_mean_opening: bool = False
+    native_result_admission: bool = False
 
 
 def _solve_numeric(call: _IndexCall, problem: ProfiledProblem) -> IndexCandidate:
@@ -716,6 +736,7 @@ def _solve_numeric(call: _IndexCall, problem: ProfiledProblem) -> IndexCandidate
         call.absorbed,
         (call.trigger, call.admit),
         assess=call.assess,
+        native_result_admission=call.native_result_admission,
     )
     return _run_index(call, problem)
 
@@ -753,7 +774,7 @@ def _run_index(call: _IndexCall, problem: ProfiledProblem) -> IndexCandidate:
         budget,
         options.gradient_tol,
     )
-    context = _Context(sample, variance, options, index)
+    context = _Context(sample, variance, options, index, call.group_mean_opening)
     assessments = None if assess is None else _Assessments(assess, context)
     arrays = NewtonProblem(problem.design, problem.z, problem.weights)
     outcome = _attempts(context, _Newton(provider, arrays), start, assessments)

@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.3.0
+
+- Set `solver="iols"` on an eligible unweighted joint fixed-effect fit with a
+  fixed power or NB2 working variance. Newton remains the default.
+
+- Estimate a power working variance with `pm.GPPML()` or an NB2 working
+  variance with `pm.GPPML(family="nb2")`. Read pilot and variance
+  diagnostics and stage timings in `fit.provenance.gppml`. Read the
+  returned fit's status in `fit.provenance.status`.
+- Eligible joint G-PPML fits can opt in to variance-estimation uncertainty
+  with `adjust_variance=True`. By default, inference holds the fitted
+  working variance fixed.
+- Effects-only G-PPML can return the fitted pilot with an unidentified
+  variance. NB2 variance iterations continue from a nonzero boundary point
+  and use Gamma for the final fit when the converged variance is proportional
+  to the squared mean.
+- Fixed `pm.NB2(0)` uses Poisson score units for convergence and retains the
+  requested NB2 variance in the fit record.
+- `bias_correction="cell"` uses a common sampling declaration on eligible
+  joint, cancelled and mixed fits. Supply one or two named cluster dimensions,
+  or omit the label for conditional row independence. The default covariance
+  is the matched raw C.5 result, also available via `with_vcov("cell_raw")`.
+- When upgrading from 0.2.0, name the cancelled block with `cluster=` if
+  it remains the sampling unit for a cell correction. In 0.2.0 it was the
+  default without a sampling declaration. The new row-independence default
+  can change both corrected coefficients and intervals.
+- Eligible joint fixed-effect fits support `bias_correction="short_group"`
+  with independent short histories declared through `bias_group`.
+- Fixed-effect prediction uses the reported slopes. Nonlinear fits offer an
+  original-response calibration through `predict(type="expected_outcome")`
+  and reuse compatible fitted or recovered indexes. `"raw_outcome"` is an
+  alias. Log-OLS prediction uses the exponentiated linear fit.
+- Jochmans predictions with replacement covariates preserve the fitted
+  fixed-effect index on the retained rows.
+- Formatted Powermean tables and result-frame exports cite Benatia et al.
+  (2026). Numeric values and CSV data retain their existing format.
+- Reduce repeated work in absorbed fits and post-fit computations by reusing
+  compatible intermediate results.
+
 ## 0.2.0
 
 - Fixed-effect Newton fits use absorption in the joint and mixed solve.
@@ -59,8 +98,7 @@
 
 ## 0.1.0a1
 
-First no-fixed-effects alpha for source and CI testing. This is not a stable
-release or a package-index upload.
+First no-fixed-effects alpha for source and CI testing.
 
 - Regression models without fixed effects: `fit`, `ppml`, `gpml`, `logols`, and
   `prepare` for several fits on one prepared sample.

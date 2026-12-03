@@ -35,11 +35,14 @@ once, before the solve, at the caller's line.
 from __future__ import annotations
 
 import warnings
+from dataclasses import replace
+from functools import partial
 
 import numpy as np
 
 from powermean.data.sample_fe_state import FESample
 from powermean.errors import CoverageWarning
+from powermean.inference.absorbed import AbsorbedScale
 from powermean.interface.sample import (
     SampleOutcome,
     admitted_outcome,
@@ -51,13 +54,19 @@ from powermean.solve import newton_absorbed, newton_profiled
 from powermean.solve.absorbed_certificate import CandidateAudit, audit_root_candidate
 from powermean.solve.absorbed_certificate_history import index_history, profiled_history
 from powermean.solve.absorbed_certificate_scale import FEScaleProvider
-from powermean.solve.absorbed_root import ConvexFit, ConvexRunner, solve_absorbed_root
+from powermean.solve.absorbed_root import (
+    _OWNED_TERMINAL_COVARIANCE,
+    ConvexFit,
+    ConvexRunner,
+    solve_absorbed_root,
+)
 from powermean.solve.cancelled_records import RootOptions
 from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.newton_absorbed import IndexCandidate
 from powermean.solve.newton_profiled import ProfiledCandidate
 from powermean.solve.options import SolverOptions, root_initializer_options
 from powermean.solve.profiled_trigger import TriggerRequest
+from powermean.solve.convergence import Certification
 
 
 class SameSampleTrigger:
@@ -147,10 +156,15 @@ def convex_runner(
 
 
 _CONVEX_RUNNER = convex_runner
+_ROOT_SOLVER = solve_absorbed_root
 
 
 def coverage_warning(
-    sample: FESample, variance: PowerVariance, *, stacklevel: int
+    sample: FESample,
+    variance: PowerVariance,
+    *,
+    stacklevel: int,
+    certification: Certification = "full",
 ) -> None:
     """The ``CoverageWarning`` of an equation whose finite root BBP leaves open.
 
@@ -162,10 +176,15 @@ def coverage_warning(
     if variance.tau > 2.0 and not zeros:
         return
     rows = "with zero outcomes" if zeros else "without zero outcomes"
+    admission = (
+        "the certificate decides"
+        if certification == "full"
+        else "the solver checks its convergence rule"
+    )
     case = (
         f"The joint fit with absorbed fixed effects at tau = {variance.tau!r} {rows}, "
-        "whose existence of a finite root is not characterized (rank checks only; "
-        "the certificate decides),"
+        "whose existence of a finite root is not characterized "
+        f"(rank checks only; {admission}),"
     )
     warnings.warn(
         CoverageWarning("coverage.outside_bbp", {"case": case}),
@@ -184,6 +203,9 @@ def root_audit(  # noqa: PLR0913 -- explicit same-sample initializer at this bou
     outcome: SampleOutcome,
     start: FloatArray | None,
     owned_convex: ConvexRunner | None = None,
+    _terminal_covariance: object = None,
+    certification: Certification = "full",
+    variance_pilot: ConvexFit | None = None,
 ) -> CandidateAudit:
     """Solve the joint FE equation outside ``[1, 2]`` and audit its candidate.
 
@@ -191,14 +213,29 @@ def root_audit(  # noqa: PLR0913 -- explicit same-sample initializer at this bou
     solve; :func:`~powermean.solve.absorbed_certificate.audit_root_candidate`.
     """
     convex = None
-    if start is None:
+    if start is None and variance_pilot is None:
         if owned_convex is not None and convex_runner is _CONVEX_RUNNER:
             convex = convex_runner(
                 sample, options, absorbed, scale, outcome, owned=owned_convex
             )
         else:
             convex = convex_runner(sample, options, absorbed, scale, outcome)
-    candidate = solve_absorbed_root(
+    solve = solve_absorbed_root
+    if variance_pilot is not None:
+        solve = partial(solve, _variance_pilot=variance_pilot)
+    if (
+        _terminal_covariance is _OWNED_TERMINAL_COVARIANCE
+        and start is None
+        and owned_convex is not None
+        and convex_runner is _CONVEX_RUNNER
+        and solve is _ROOT_SOLVER
+        and type(scale) is AbsorbedScale
+        and scale.request.kind == "robust"
+        and scale.preflight is not None
+        and scale.preflight.psd is None
+    ):
+        solve = partial(solve, _terminal_covariance=_OWNED_TERMINAL_COVARIANCE)
+    candidate = solve(
         sample,
         variance,
         options,
@@ -207,5 +244,24 @@ def root_audit(  # noqa: PLR0913 -- explicit same-sample initializer at this bou
         scale=scale,
         convex=convex,
         start=start,
+        certification=certification,
     )
+    if certification == "convergence":
+        from powermean.inference.absorbed_convergence import apply_inference, apply_newton_check
+        from powermean.solve.absorbed_certificate_history import root_history
+        from powermean.solve.assessment import certificate_controls
+
+        record = candidate.convergence
+        if record is not None:
+            record = apply_newton_check(record, candidate.options.tol, scale=scale)
+            seed = candidate._expected_slope_seed
+            if seed is not None:
+                candidate = replace(candidate, _expected_slope_seed=None)
+            record = apply_inference(record, scale, expected_slope_seed=seed)
+        return CandidateAudit(
+            root_history(candidate),
+            certificate_controls(candidate.options),
+            None,
+            convergence=record,
+        )
     return audit_root_candidate(candidate)

@@ -18,6 +18,7 @@ from powermean.errors import SpecificationError
 from powermean.fe.certificate_basis import CertificateBasis, owned_basis
 from powermean.inference.absorbed_block_hc import BlockPreflight, block_preflight
 from powermean.inference.absorbed_code_tuples import CachedCodeTuples
+from powermean.inference.absorbed_convergence_input import RequestedInput
 from powermean.inference.absorbed_rank import (
     AbsorbedCount,
     absorbed_count,
@@ -393,7 +394,9 @@ def _preflight(
 
 
 def default_details(
-    pre: AbsorbedPreflight, scale_input: FEScaleInput, covariance: Covariance
+    pre: AbsorbedPreflight,
+    scale_input: FEScaleInput | RequestedInput,
+    covariance: Covariance,
 ) -> FEScaleDetails:
     """Reuse structural records without changing legacy covariance arithmetic."""
     rep_cov: FloatArray | None = None
@@ -418,7 +421,9 @@ def default_details(
     )
 
 
-def _preflight_matches(pre: AbsorbedPreflight, scale_input: FEScaleInput) -> bool:
+def _preflight_matches(
+    pre: AbsorbedPreflight, scale_input: FEScaleInput | RequestedInput
+) -> bool:
     """Verify that ``pre`` matches ``scale_input`` by exact value and byte bindings."""
     geometry = scale_input.geometry
     sample = geometry.point.sample

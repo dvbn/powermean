@@ -93,9 +93,9 @@ use the typed record or explicitly request `"numpy"`. The
 [installation guide](../iols_installation.md#select-the-implementation-deliberately)
 explains this distinction.
 
-IOLS refuses settings outside its no-FE scope, listed in
-[numerical methods](../methods/numerical-methods.md#iols-an-optional-no-fe-solver).
-It does not select `tau` and does not change the Newton default.
+See [numerical methods](../methods/numerical-methods.md#iols-an-optional-no-fe-solver)
+for the no-FE IOLS domain. Supply the working variance separately. Newton
+remains the default.
 
 ## Experimental absorption options
 
@@ -122,7 +122,6 @@ Ordinary joint and cancelled fits use the package's default sample and numerical
 controls. To customize them, use `SampleRequest` for a joint fit or
 `CancelledFitControls` for a cancelled fit. The
 [advanced FE options](experimental-fixed-effects.md) describes these records.
-FE fits use Newton; `solver="iols"` is refused with fixed effects.
 
 Larger budgets are not a remedy for nonidentification, separation or a wrong
 model. A numerical threshold does not establish coefficient parity, coverage or
@@ -130,6 +129,25 @@ a universal error bound. Preserve the actual failure and review its cause.
 
 Use [Troubleshooting](../help/troubleshooting.md) to distinguish an unavailable
 request, a sample problem and an unsuccessful numerical solve.
+
+## Joint FE IOLS
+
+Set `solver="iols"` for an unweighted joint additive fixed-effect fit with a
+fixed power or NB2 working variance. Newton is the default. For nonlinear
+joint IOLS, select `certification="convergence"`, the default.
+
+Pass an `IolsOptions` record or a mapping. The mapping also accepts
+`tol`, `gradient_tol`, `basis_backend` and `sample_request`. Omit
+`iols_backend` or explicitly set it to `"numpy"`. For a returned
+nonlinear solution, read the actual solver in `fit.provenance.solver`
+and the map-evaluation count in `fit.provenance.trace["map_evaluations"]`.
+Joint FE at `omega=0`
+uses the direct linear solve and its own options.
+
+Joint FE IOLS refuses cancelled and mixed fits, coefficient bias corrections,
+the WZ covariance adjustment, nonlinear full certification, other Newton
+solver controls, and the explicit no-FE C++ IOLS backend. G-PPML uses Newton
+at nonzero order.
 
 <!-- guide-navigation:start -->
 [Previous: Numerical methods](../methods/numerical-methods.md) · [Guide index](../README.md) · [Next: Advanced fixed effects](experimental-fixed-effects.md)

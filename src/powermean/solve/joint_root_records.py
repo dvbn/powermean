@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 
 if TYPE_CHECKING:
+    from powermean.systems.joint import JointReplay, JointSystem
     from powermean.fe._cancel_storage import FloatStorage
     from powermean.fe.admission_records import AdmissionWork
     from powermean.model.variance import FloatArray, PowerVariance
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
         RootOptions,
     )
     from powermean.solve.certificate import Certificate, GateName, Level, ScoreMetric
+    from powermean.solve.convergence import ConvergenceCheck
     from powermean.solve.newton_trace import NativeReason, NewtonCandidate, Timing
     from powermean.solve.options import SolverOptions
     from powermean.solve.starts import Start
@@ -131,10 +133,11 @@ class JointRootStage:
     variance: PowerVariance
     attempts: tuple[RootAttemptRecord, ...]
     retained: int
-    summary: StageSummary
+    summary: StageSummary | None
     status: Status
     iterations: int
     evaluations: int
+    convergence: ConvergenceCheck | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -234,8 +237,11 @@ class JointRootCandidate:
     work: AdmissionWork
     timing: Timing
     path_end: str = ""
+    # Present only between the native solve and its checked owned-row handoff.
+    _native_system: JointSystem | None = field(default=None, repr=False, compare=False)
     # Only solve_joint_root records these before handoff. A reconstructed candidate
     # has no producer evidence and must reproduce every scalar on fresh evaluation.
+    _native_endpoint: JointReplay | None = field(default=None, init=False, repr=False)
     _condition_estimates: Mapping[str | StageSummary, RootConditionEstimate] = field(
         init=False, repr=False, default_factory=lambda: MappingProxyType({})
     )

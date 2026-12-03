@@ -1,6 +1,6 @@
 """The exact positive-support rank does not depend on the order of the FE terms.
 
-the
+PERFB item 3 (the formula-order cliff, advisor 19#issuecomment-7227696559): the
 support check anchored only the first block, and only when that block kept every
 level.  With ``ot + dt + pair`` the anchored loop ran past its budget and the
 check fell back to the full elimination of every distinct row (75% of a 20,250-row
@@ -141,7 +141,7 @@ def test_a_root_fit_anchors_the_largest_block_in_either_order(
     with pytest.MonkeyPatch.context() as patch:
         # The full elimination of every distinct row: the exact rank by definition.
         patch.setattr(cb, "_anchored_support", lambda *_a: None, raising=False)
-        reference = pm.fit(formula, data.frame, omega=1.0, tau=2.5, cluster="pair")
+        reference = pm.fit(formula, data.frame, omega=1.0, tau=2.5, cluster="pair", certification="full")
     checks: list[SupportCheck] = []
     work: list[str] = []
     inside = [False]
@@ -175,7 +175,7 @@ def test_a_root_fit_anchors_the_largest_block_in_either_order(
     monkeypatch.setattr(cb, "_positive_support", check)
     monkeypatch.setattr(cb, "eliminate", eliminate)
     monkeypatch.setattr(cb, "_operational_rows", operational_rows)
-    fit = pm.fit(formula, data.frame, omega=1.0, tau=2.5, cluster="pair")
+    fit = pm.fit(formula, data.frame, omega=1.0, tau=2.5, cluster="pair", certification="full")
     assert fit.provenance.certified
     partial = sum(c.eliminated for c in checks)
     assert partial  # a partial support was checked

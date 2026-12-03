@@ -41,6 +41,18 @@ zero or silently dropping them changes the evidence. A larger sample alone
 also does not validate a covariance formula: short panels and growing numbers
 of effects require the relevant information and dependence conditions.
 
+## Compare a multistage fit
+
+For an adaptive G-PPML comparison, record the pilot family and retained
+rows, working-scale residuals, variance moments and the working variance
+used by the reported mean fit. Record a Gamma endpoint or an unidentified
+variance with a reported pilot when either occurs. A Stata replay at the
+selected power checks the final fixed-variance fit. Match the covariance
+bread, dependence and small-sample adjustment for an SE comparison.
+Validation of the full adaptive estimator also needs a matched pilot and
+variance stage. Record whether the reported covariance treats the working
+variance as fixed.
+
 ## Compare runtime on matched tasks
 
 For PPML, use `omega=1`, `tau=1` in Powermean and match the other package's
@@ -48,7 +60,10 @@ rows, regressors, effects and uncertainty calculation. State elapsed time,
 threads, repetitions and the timing boundary. A complete fit includes
 preparation, solving, final numerical assessment, covariance and storing the
 result. Compare cold fits with cold fits and prepared fits with prepared fits.
-Report unsuccessful fits and their timings separately.
+For an end-to-end workflow, also report the first prediction and extraction
+costs. Separate cached calls and distinguish fit-window from workflow-window
+peak process RSS. Keep successful fit records when prediction or inference
+extraction fails, and report the failed operation separately.
 
 Use the full analysis elapsed time to compare user workflows. [Coming from
 ppmlhdfe](from-ppmlhdfe.md) explains how to align the inputs and settings.

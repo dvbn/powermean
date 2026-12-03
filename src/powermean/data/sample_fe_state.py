@@ -593,7 +593,7 @@ def _final_owned_sample(
     )
     design = (
         prepared_design
-        if prepared_design is not None and active.size == data.nparams
+        if active.size and prepared_design is not None and active.size == data.nparams
         else scaled(data, active)
     )
     result = object.__new__(FESample)

@@ -119,8 +119,9 @@ def test_implicit_intercept_rich_admission_reuses_live_opening() -> None:
             solver_options={"absorbed_options": {"basis_backend": "cpp"}},
         )
 
-    assert compiled.provenance.certified
-    assert compiled.provenance.status == "verified"
+    assert compiled.success
+    assert compiled.certificate is None
+    assert compiled.provenance.status == "converged"
     assert len(trace.bindings) == 1
     execution, had_sample = trace.bindings[0]
     assert had_sample
@@ -161,7 +162,8 @@ def test_implicit_intercept_rich_admission_reuses_live_opening() -> None:
             solver_options={"absorbed_options": {"basis_backend": "python"}},
         )
 
-    assert reference.provenance.certified
+    assert reference.success
+    assert reference.certificate is None
     assert reference.provenance.status == compiled.provenance.status
     assert sample.fingerprint == reference.sample.fingerprint
     assert [(item.category, str(item.message)) for item in compiled_warnings] == [

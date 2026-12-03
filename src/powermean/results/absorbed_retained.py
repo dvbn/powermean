@@ -27,12 +27,14 @@ from powermean.results.absorbed_attempts import (
     RetainedProfiledFinal,
     RetainedProfiledIteration,
 )
+from powermean.results.absorbed_convergence import RetainedFEConvergence
 from powermean.results.absorbed_geometry import (
     ExpectedInformationInputs,
     RetainedBasisSnapshot,
     RetainedRowsSnapshot,
     reconstruct_expected_information,
 )
+from powermean.results.absorbed_geometry_records import _OperationalBasisSnapshot
 from powermean.results.absorbed_history import (
     AbsorbedRoute,
     RetainedHistorySnapshot,
@@ -200,6 +202,7 @@ class _ProfiledAttemptData(NamedTuple):
     final: _ProfiledFinalData | None
     alarm: RetainedAlarm | None
     assessment: Assessment | None
+    native_converged: bool
 
     def materialize(self) -> RetainedProfiledAttempt:
         """Create a canonical attempt on an actual history request."""
@@ -213,6 +216,7 @@ class _ProfiledAttemptData(NamedTuple):
             None if self.final is None else self.final.materialize(),
             self.alarm,
             self.assessment,
+            self.native_converged,
         )
 
 
@@ -238,6 +242,7 @@ class RetainedAbsorbedEnvelope:
     _slope_map: FloatArray | None = None
     root: RetainedRootSnapshot | None = None
     _linear_saturated: bool = False
+    convergence: RetainedFEConvergence | None = None
 
     def __getattribute__(self, name: str) -> object:
         """Realize canonical rich views only at their existing access boundary."""
@@ -275,6 +280,10 @@ class RetainedAbsorbedEnvelope:
             None if self._order is None else owned_order_scale(self._order),
         )
         if not self.keep_influence:
+            if self.convergence is not None:
+                object.__setattr__(
+                    self, "convergence", self.convergence.without_influence()
+                )
             object.__setattr__(self, "_observed_influence", None)
             object.__setattr__(self, "_slope_map", None)
             object.__setattr__(
@@ -318,7 +327,9 @@ class RetainedAbsorbedEnvelope:
 
     @property
     def accepted(self) -> bool:
-        """Return True when the selected point is certified at strict or secondary."""
+        """Whether the selected point meets its requested validation policy."""
+        if self.convergence is not None:
+            return self.convergence.accepted
         certificate = RetainedAbsorbedEnvelope._certificate_data(self)
         if certificate is not None:
             return certificate.accepted
@@ -390,6 +401,7 @@ class RetainedAbsorbedEnvelope:
             RetainedAbsorbedEnvelope._certificate_data(self) is not None
             or self.certificate is not None
             or self._linear_complete()
+            or (self.convergence is not None and self.convergence.accepted)
         ):
             return owned_array(np.empty(0, dtype=np.float64))
         if self.initial_scale is not None:
@@ -404,6 +416,7 @@ class RetainedAbsorbedEnvelope:
             RetainedAbsorbedEnvelope._certificate_data(self) is not None
             or self.certificate is not None
             or self._linear_complete()
+            or (self.convergence is not None and self.convergence.accepted)
         ):
             return owned_array(np.empty((0, 0), dtype=np.float64))
         if self.initial_scale is not None:
@@ -422,6 +435,16 @@ class RetainedAbsorbedEnvelope:
     def observed_influence(self) -> FloatArray | None:
         """Return a fresh owned copy of ``(n, K)`` observed influence rows."""
         self.require_influence("influence")
+        if (
+            self._observed_influence is None
+            and self.convergence is not None
+            and (
+                self.convergence.accepted
+                and not self.empty
+                and not self.convergence.saturated
+            )
+        ):
+            return self.convergence.influence_rows(self, "observed")[0]
         return _optional(self._observed_influence)
 
     def influence(self) -> FloatArray | None:
@@ -437,6 +460,8 @@ class RetainedAbsorbedEnvelope:
     def scores(self) -> FloatArray | None:
         """Return a fresh owned copy of the raw weighted score vector ``b``."""
         self.require_influence("scores")
+        if self.convergence is not None and self.convergence.rows is not None:
+            return self.convergence.rows.b
         if self.certificate is not None and self.certificate.rows is not None:
             return self.certificate.rows.b
         if (
@@ -451,6 +476,25 @@ class RetainedAbsorbedEnvelope:
     def expected_inputs(self) -> ExpectedInformationInputs | None:
         """Return lossless same-point inputs for expected information assembly."""
         self.require_influence("expected_information")
+        current = self.convergence
+        if (
+            current is not None
+            and current.rows is not None
+            and current.basis is not None
+            and self.selected_point is not None
+            and self.sample.design is not None
+        ):
+            basis = current.basis
+            return ExpectedInformationInputs(
+                self.sample,
+                self.selected_point,
+                basis.materialize()
+                if isinstance(basis, _OperationalBasisSnapshot)
+                else basis,
+                current.rows,
+                order=self.order,
+                design=self.sample.design.matrix,
+            )
         certificate = self.certificate
         if (
             self.selected_point is None

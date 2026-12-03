@@ -10,7 +10,7 @@ Start with the [first fit](../README.md#a-first-fit), then follow the same three
 
 - [Install Powermean](install.md) from PyPI or a local distribution.
 - [Three worked examples](quick-tour.md): fit a conditional mean, compare joint and cancelled gravity models, and estimate effects under staggered adoption.
-- [Fit one mean three ways](methods/model.md). Use twelve observations to see what PPML, Gamma PML and other working variances estimate. Then choose a power mean, log OLS or an NB2 variance for your outcome.
+- [Choose a conditional mean and working variance](methods/model.md). Compare fixed power and NB2 variances, or [estimate the variance with G-PPML](methods/model.md#estimate-the-working-variance-with-g-ppml).
 - [Prepare your data and formula](help/prepare-data.md). Specify regressors and interactions, restrict the sample, and account for exposure, offsets or observation weights.
 - [Compare estimation samples](examples/compare-samples.md). Find which input rows each fit used, why rows were excluded and how the outcome distribution changed.
 
@@ -39,7 +39,7 @@ Start with the [first fit](../README.md#a-first-fit), then follow the same three
 - [Difference out two fixed effects](methods/jochmans.md). Check the extra assumption behind GMM1 and GMM2 before using a complete panel or directed pairs.
 - [Correct coefficient bias](methods/bias-correction.md). Compare the short-panel adjustments of Benatia et al. (2026) and the three-way PPML correction of Weidner and Zylkin (2021).
 - [Adjust pair covariance in gravity](methods/covariance-refinements.md). See how the covariance adjustment changes an interval for the agreement effect.
-- [Compare with Stata ppmlhdfe](from-ppmlhdfe.md) on the same observations and specification.
+- [Compare with Stata](from-ppmlhdfe.md). Match the specification, sample and inference for PPML or a fixed-power G-PPML comparison.
 - [Run the example scripts](examples/README.md) to reproduce the applications.
 
 ## Reference and help

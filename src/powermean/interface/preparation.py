@@ -114,7 +114,9 @@ class PreparedProblem:
         FEBread,
         bool,
         str | Literal[True] | None,
-    ] = ("robust", OMITTED, "observed", False, None)
+        str | None,
+        bool,
+    ] = ("robust", OMITTED, "observed", False, None, None, False)
     bias_correction: BiasRequest = None
     explicit_cancel: bool = False
     explicit_bias_correction: bool = False
@@ -200,10 +202,8 @@ def _working_copy(
 def _check_parts(formula: str, *, solver: Solver = "newton") -> bool:
     """Refuse instruments and detect the implemented FE route."""
     parts = parse_formula(formula)
-    if solver == "iols" and parts.fixed_effects:
-        refuse_iols("fixed effects")
     if parts.instruments is not None:
-        if solver == "iols":
+        if solver == "iols" and not parts.fixed_effects:
             refuse_iols("instruments (i2SLS)")
         raise SpecificationError(
             "specification.unimplemented",
@@ -396,7 +396,7 @@ def prepare_problem(
     """
     frame_data = _check_inputs(formula, data)
     has_fe = _check_parts(formula, solver=solver)
-    if solver == "iols":
+    if solver == "iols" and not has_fe:
         if preparation.weights is not None:
             refuse_iols("weights")
         if preparation.offset is not None or preparation.exposure is not None:
@@ -425,10 +425,12 @@ def prepare_problem(
         preparation.fe_vcov if isinstance(preparation.fe_vcov, ClusterRequest) else None
     )
     fe_parts = parse_formula(formula)
+    bias_groups = () if preparation.bias_group is None else (preparation.bias_group,)
     fe_retain_names = tuple(
         dict.fromkeys(
             (
                 *preparation.retain.names,
+                *bias_groups,
                 *(name for term in fe_parts.fixed_effects for name in term),
                 *("^".join(term) for term in fe_parts.fixed_effects),
             )
@@ -489,6 +491,8 @@ def prepare_problem(
             preparation.bread,
             preparation.explicit_vcov,
             preparation.cancel,
+            preparation.bias_group,
+            preparation.explicit_cluster,
         ),
         bias_correction=preparation.bias_correction,
         explicit_cancel=preparation.explicit_cancel,

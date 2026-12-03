@@ -1,12 +1,14 @@
 """Continuation recovery must preserve both the reference point and covariance."""
 
 import warnings
+import sys
 from decimal import Decimal, localcontext
 from typing import cast
 
 import numpy as np
 import pandas as pd
 import pytest
+from fe_route_panels import arithmetic_effect_mean
 
 import powermean as pm
 from powermean.errors import ConvergenceError
@@ -67,7 +69,7 @@ def test_controlled_deep_path_retains_reference_accuracy(
         fit = pm.fit(
             "y ~ 0 + x | g",
             data,
-            tau=0.5,
+            tau=0.5, certification="full",
             cancel="g",
             cluster="g",
             ssc="none",
@@ -90,7 +92,7 @@ def test_controlled_deep_path_retains_reference_accuracy(
         getattr(note.message, "identifier", None) == "numerical.recovered_se_precision"
         for note in caught
     )
-    np.testing.assert_allclose(fit.predict(), means, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(arithmetic_effect_mean(fit, data), means, rtol=1e-7, atol=1e-7)
 
 
 def test_successful_default_keeps_the_existing_selected_root() -> None:
@@ -106,11 +108,65 @@ def test_successful_default_keeps_the_existing_selected_root() -> None:
         fit = pm.fit(
             "y ~ 0 + x | g", data, tau=1.5, cancel="g", cluster="g", ssc="none"
         )
-    assert fit.provenance.certified
+    assert fit.provenance.status == "converged"
     trace = cast("dict[str, object]", fit.provenance.to_dict()["trace"])
     assert not trace["continuation_used"]
     np.testing.assert_allclose(fit.coef(), [7.642066513080865], rtol=1e-7, atol=0.0)
     np.testing.assert_allclose(fit.se(), [1.9383230940302736], rtol=1e-7, atol=0.0)
+
+
+@pytest.mark.parametrize("exponent", [18, 26, 30, 34, 36])
+@pytest.mark.parametrize("retry", [0, 1])
+def test_default_refuses_a_non_small_or_unresolved_tail_step(exponent, retry):
+    from powermean.interface import cancelled_fit
+
+    checked = False
+    action_code = cancelled_fit.check_newton.__code__
+    solve_codes = {
+        cancelled_fit.solve_cancelled_root.__code__,
+        cancelled_fit.run_cancelled_attempts.__code__,
+        cancelled_fit.solve_cancelled_tau1.__code__,
+    }
+
+    def observe(frame, event, value):
+        nonlocal checked
+        if event == "return" and frame.f_code is action_code:
+            checked = True
+        elif event == "call" and frame.f_code in solve_codes:
+            assert not checked, "a failed final Newton check started another solve"
+
+    previous = sys.getprofile()
+    try:
+        sys.setprofile(observe)
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            fit = pm.fit(
+                "y ~ 0 + x | g", _data(exponent), tau=.5, cancel="g", cluster="g",
+                ssc="none", solver_options={"retry": retry}, on_failure="return",
+            )
+    finally:
+        sys.setprofile(previous)
+    assert checked
+    assert not fit.success and fit.provenance.status == "equation_check_failed"
+    assert fit.certificate is None
+    np.testing.assert_array_equal(fit.sample.positions, np.arange(8))
+    check = fit.provenance.convergence
+    assert check["native_converged"]
+    step, = [x for x in check["equations"] if x["name"] == "one more Newton step"]
+    assert step["bound"] == 1e-8
+    if np.isfinite(step["residual"]):
+        envelope = fit._fe.envelope
+        state = envelope._capture.equations(envelope.identified_point, variance=PowerVariance(.5))
+        identity = np.eye(state.score.size)
+        matrix = np.column_stack([state.jac_vec(column) for column in identity])
+        delta = np.linalg.solve(matrix, state.score)
+        expected = np.sqrt(np.mean(state.design.matvec(delta)**2))
+        assert step["residual"] == pytest.approx(expected, rel=1e-8)
+        assert step["residual"] > step["bound"]
+    else:
+        assert "unavailable" in step["reason"]
+    with pytest.raises(ConvergenceError):
+        fit.se()
 
 
 def _spent(fit: Result) -> tuple[int, int]:
@@ -139,7 +195,7 @@ def test_recovery_respects_shared_allowances_and_returned_accuracy(
     with warnings.catch_warnings(record=True):
         warnings.simplefilter("always")
         full = pm.fit(
-            "y ~ 0 + x | g", data, tau=0.5, cancel="g", cluster="g", ssc="none"
+            "y ~ 0 + x | g", data, tau=0.5, certification="full", cancel="g", cluster="g", ssc="none"
         )
         index = 0 if kind == "max_iter" else 1
         limit = _spent(full)[index] - shortfall
@@ -147,7 +203,7 @@ def test_recovery_respects_shared_allowances_and_returned_accuracy(
         limited = pm.fit(
             "y ~ 0 + x | g",
             data,
-            tau=0.5,
+            tau=0.5, certification="full",
             cancel="g",
             cluster="g",
             ssc="none",
@@ -155,7 +211,7 @@ def test_recovery_respects_shared_allowances_and_returned_accuracy(
             on_failure="return",
         )
     assert _spent(limited)[index] <= limit
-    if limited.provenance.certified:
+    if limited.success:
         # Same R25 weak-root exception; the shared budget adds no polishing work.
         np.testing.assert_allclose(
             limited.se(), [np.sqrt(covariance)], rtol=1e-4, atol=0.0
@@ -192,7 +248,7 @@ def test_explicit_never_policy_keeps_continuation_disabled() -> None:
             solver_options={"root_options": {"continuation": "never"}},
             on_failure="return",
         )
-    assert not fit.provenance.certified
+    assert not fit.success
     trace = cast("dict[str, object]", fit.provenance.to_dict()["trace"])
     assert not trace["continuation_used"]
     envelope = cast("CancelledResultBackend", fit._fe).envelope
@@ -221,7 +277,7 @@ def test_controlled_deep_mixed_path_matches_the_exact_root(
         fit = pm.fit(
             "y ~ 0 + x + z + w | g + h",
             data,
-            tau=0.5,
+            tau=0.5, certification="full",
             cancel="g",
             cluster="g",
             ssc="none",
@@ -246,7 +302,7 @@ def test_controlled_deep_mixed_path_matches_the_exact_root(
         atol=0.0,
     )
     np.testing.assert_allclose(
-        fit.predict(), np.tile(means, len(pieces)), rtol=1e-7, atol=1e-7
+        arithmetic_effect_mean(fit, data), np.tile(means, len(pieces)), rtol=1e-7, atol=1e-7
     )
 
 
@@ -265,7 +321,7 @@ def test_default_cap_withholds_deep_weak_targets(exponent: int, retry: int) -> N
             solver_options={"retry": retry},
             on_failure="return",
         )
-    assert not fit.provenance.certified
+    assert not fit.success
     np.testing.assert_array_equal(fit.sample.positions, np.arange(8))
     envelope = cast("CancelledResultBackend", fit._fe).envelope
     assert (

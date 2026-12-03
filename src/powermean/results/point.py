@@ -64,12 +64,14 @@ from powermean.data.specs import Inference
 from powermean.errors import SpecificationError
 from powermean.inference.contributions import (
     Influence,
+    expected_joint_influence,
     joint_influence,
     linear_influence,
 )
 from powermean.inference.convention import Covariance
 from powermean.inference.hc import (
     HCPreflight,
+    _joint_composition,
     LinearSolve,
     hc_preflight,
     joint_hc,
@@ -98,8 +100,10 @@ from powermean.results.saturated import SaturatedCovariance, saturated_covarianc
 from powermean.solve.certificate import Certificate
 from powermean.solve.linear import LinearCandidate
 from powermean.solve.linear_certificate import LinearCertificate
+from powermean.solve.linear_evaluation import LinearEvaluation
+from powermean.inference.fit_scale import unusable_errors
 from powermean.solve.reported import saturated_rows
-from powermean.systems.joint import JointEvaluation, JointSystem
+from powermean.systems.joint import JointEvaluation, JointReplay, JointSystem
 
 
 @dataclass(frozen=True, eq=False)
@@ -121,6 +125,17 @@ class Point:
     convention: Covariance | None
     default: CovarianceRecord | SaturatedCovariance | None
     errors: FloatArray | None = None
+
+
+    def unusable_errors(self) -> tuple[int, ...]:
+        """Fit-time SE failures, excluding documented saturated and undefined HC requests."""
+        record = self.default
+        if record is None or isinstance(record, SaturatedCovariance):
+            return ()
+        return unusable_errors(
+            record.standard_errors,
+            undefined=record.kind == "hc" and covariance.UNIT_LEVERAGE in record.diagnostics,
+        )
 
 
 def frequency_of(sample: OrderSample) -> bool:
@@ -167,11 +182,17 @@ def _saturated_point(
     theta = certificate.gamma
     if not certificate.accepted:
         return Point(theta, influence, None, None)
+    return _saturated_at(theta, inference, influence, stacklevel=5)
+
+
+def _saturated_at(
+    theta: FloatArray, inference: Inference, influence: Influence | None, *, stacklevel: int = 4
+) -> Point:
     clusters = inference.clusters
     cluster = clusters.dimensions if clusters is not None else inference.cluster
     method = inference.method or ("robust" if cluster is None else "cluster")
     default = saturated_covariance(
-        method, cluster, inference.bread, theta.size, theta.size, stacklevel=4
+        method, cluster, inference.bread, theta.size, theta.size, stacklevel=stacklevel
     )
     return Point(theta, influence, None, default)
 
@@ -515,3 +536,65 @@ def linear_certified_point(
         found, sample.order_scale, inference.bread
     )
     return Point(certificate.gamma, influence, convention, default)
+
+
+def replay_point(
+    sample: OrderSample,
+    inference: Inference,
+    evaluation: JointReplay | LinearEvaluation,
+    *,
+    system: JointSystem | None = None,
+    solved: LinearSolve | None = None,
+    keep_influence: bool,
+) -> Point:
+    """Serve requested inference on the independent evaluation of an admitted point."""
+    frequency = frequency_of(sample)
+    theta = evaluation.gamma
+
+    def influence_at_point() -> Influence:
+        if isinstance(evaluation, LinearEvaluation):
+            return fresh_linear_influence(evaluation, frequency=frequency)
+        provider = expected_joint_influence if inference.bread == "expected" else joint_influence
+        return provider(evaluation, frequency=frequency, system=system)
+
+    if _saturated_sample(sample):
+        influence = None
+        if keep_influence:
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                try:
+                    influence = influence_at_point()
+                except (ValueError, np.linalg.LinAlgError):
+                    pass
+        return _saturated_at(theta, inference, influence)
+    method = inference.method
+    if method is not None:
+        retained_action: list[Influence] = []
+        if isinstance(evaluation, LinearEvaluation):
+            if solved is None:
+                raise refuse("a named HC covariance of the linear path needs its solve")
+            found = linear_hc(solved, method, fit_convention(inference), order=sample.order_scale)
+        else:
+            if system is None:
+                raise refuse("joint HC requires the owner of the evaluated rows")
+            # The binding site constructed this evaluation directly on the owned
+            # sample. Public joint_hc still authenticates independent callers.
+            matrix, weights = system.active_design, system.active_weights
+            preflight = hc_preflight(matrix, weights, method, fit_convention(inference), frequency=frequency)
+            found = _joint_composition(
+                matrix, weights, evaluation, preflight.applied,
+                frequency=frequency, bread=inference.bread, order=sample.order_scale,
+                retain_action=retained_action if keep_influence else None,
+            )
+        convention, default = covariance.hc_default(found, sample.order_scale, inference.bread)
+        influence = retained_action[0] if retained_action else (
+            influence_at_point() if keep_influence else None
+        )
+        return Point(theta, influence, convention, default)
+    influence = influence_at_point()
+    if engine_request(inference):
+        # fit_record receives the action for the selected bread directly here.
+        # Its full-certificate callers still supply their observed action plus
+        # the evaluation when the requested action must be built separately.
+        return _typed_point(theta, sample, inference, influence)
+    convention, default = default_covariance(sample, inference, influence)
+    return Point(theta, influence, convention, default)

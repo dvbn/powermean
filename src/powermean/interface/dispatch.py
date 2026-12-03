@@ -86,8 +86,11 @@ not convergence failures and are never swallowed.
 from __future__ import annotations
 
 import warnings
+from collections.abc import Mapping
 from dataclasses import replace
+from functools import partial
 from importlib import import_module
+from time import perf_counter
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -98,6 +101,7 @@ from powermean.data.collinearity_records import CollinearityProblem
 from powermean.data.computation import Computation, _snapshot
 from powermean.data.retained import OrderSample, without_columns
 from powermean.errors import (
+    ConvergenceError,
     CoverageWarning,
     ExistenceError,
     IdentificationError,
@@ -112,7 +116,7 @@ from powermean.interface.preparation import PreparedProblem
 from powermean.model.variance import FloatArray, NB2Variance, PowerVariance
 from powermean.results.handoff import (
     Handoff,
-    bind,
+    bind_dispatched as bind,
     linear_equation,
     linear_problem_of,
     linear_solve_of,
@@ -134,10 +138,15 @@ from powermean.results.point import (
 from powermean.results.result import Result, not_certified
 from powermean.solve.cancelled_records import RootOptions
 from powermean.solve.certificate import outside_convex
+from powermean.solve.gppml_variance import VARIANCE_QUADRATIC_BOUNDARY, GPPMLPlan, cvmrtest
 from powermean.solve.iols.candidate import refuse_iols, solve_iols
 from powermean.solve.iols.normalization import IolsScaleFailure, IolsScaleFloorError
 from powermean.solve.iols.options import IolsOptions
 from powermean.solve.joint_root import solve_joint_root
+from powermean.solve.joint_root_records import JointRootCandidate
+from powermean.solve.newton_convex import solve as solve_convex
+from powermean.solve.newton_trace import NewtonCandidate
+from powermean.solve.original_newton import refine_original
 from powermean.solve.linear_status import conclude_linear
 from powermean.solve.no_point import StartFailure
 from powermean.solve.reported import ReportedScaleProvider
@@ -245,7 +254,7 @@ def _root_conclusion(
     specification: Specification,
     provider: ReportedScaleProvider | None,
     frequency: bool,
-) -> Conclusion | StartFailure:
+) -> Conclusion | JointRootCandidate | StartFailure:
     """The joint root solve outside ``[1, 2]``, from the caller's start or the rule."""
     requested = specification.start
     start: Start | None = None
@@ -259,6 +268,7 @@ def _root_conclusion(
         intercept=intercept_column(sample),
         reported=provider,
         frequency=frequency,
+        native_admission=specification.certification == "convergence",
     )
 
 
@@ -269,6 +279,7 @@ def _power_handoff(
     computation: Computation,
     *,
     preflight: HCPreflight | None = None,
+    warm_opening: bool = False,
 ) -> Handoff:
     """The handoff of a fit of nonzero order: the solve and its fresh conclusion.
 
@@ -277,9 +288,11 @@ def _power_handoff(
     """
     system = system_of(specification.estimator, sample)
     frequency = frequency_of(sample)
+    full = specification.certification == "full"
     provider = joint_provider(
         sample, specification.inference, system, preflight=preflight
-    )
+    ) if full else None
+    native = None
     conclusion: Conclusion | None = None
     failure: StartFailure | IolsScaleFailure | None = None
     if specification.solver == "iols":
@@ -296,19 +309,34 @@ def _power_handoff(
         except IolsScaleFloorError as error:
             failure = error.failure.with_slope_name(sample.data.column_names)
         else:
-            conclusion = conclude(
-                system, iols_candidate, reported=provider, frequency=frequency
-            )
+            if full:
+                conclusion = conclude(
+                    system, iols_candidate, reported=provider, frequency=frequency
+                )
+            else:
+                native = iols_candidate
     elif outside_convex(system.variance):
         found = _root_conclusion(system, sample, specification, provider, frequency)
         if isinstance(found, StartFailure):
             failure = found
+        elif isinstance(found, JointRootCandidate):
+            native = found
         else:
             conclusion = found
     else:
         start = _start(system, sample, specification)
         if isinstance(start, StartFailure):
             failure = start
+        elif not full:
+            refine = partial(
+                refine_original, system, sample, options=specification.options,
+                reported=None, frequency=frequency, native_admission=True,
+            )
+            native = solve_convex(
+                system, start, specification.options, assess=None,
+                _refine_original=refine, _native_admission=True,
+                _warm_opening=warm_opening,
+            )
         else:
             conclusion = solve_convex_conclusion(
                 system,
@@ -317,6 +345,7 @@ def _power_handoff(
                 specification.options,
                 reported=provider,
                 frequency=frequency,
+                _warm_opening=warm_opening,
             )
     return Handoff(
         specification.estimator,
@@ -325,6 +354,8 @@ def _power_handoff(
         specification.inference,
         computation,
         conclusion=conclusion,
+        native_candidate=native,
+        certification=specification.certification,
         keep_influence=specification.keep_influence,
         failure=failure,
         requested_start=specification.start,
@@ -348,9 +379,16 @@ def _linear_handoff(
     if specification.start is not None:
         mapped_start(sample, specification.start)
     working, chart = linear_equation(sample, problem.frame.columns.offset is not None)
-    linear = linear_problem_of(working, chart)
     solved = linear_solve_of(working, chart)
     candidate = solved.candidate
+    if specification.certification == "convergence":
+        return Handoff(
+            specification.estimator, problem.frame, sample, specification.inference, computation,
+            linear=candidate, linear_solve=solved, certification="convergence",
+            keep_influence=specification.keep_influence, requested_start=specification.start,
+            offset_design=problem.offset_design,
+        )
+    linear = linear_problem_of(working, chart)
     frequency = frequency_of(sample)
     provider = linear_provider(working, specification.inference, solved)
     # A preliminary rounded equation can have zero variance even though the
@@ -418,7 +456,7 @@ def _report(result: Result, specification: Specification, stacklevel: int) -> Re
             ),
             stacklevel=stacklevel + 2,
         )
-    if status in CERTIFIED:
+    if status in CERTIFIED or status == "converged":
         omega = specification.estimator.mean.omega
         if 0 < abs(omega) <= _SMALL_MEAN_ORDER:
             warnings.warn(
@@ -458,7 +496,11 @@ def _report(result: Result, specification: Specification, stacklevel: int) -> Re
 
 
 def fit_prepared(
-    problem: PreparedProblem, specification: Specification, *, stacklevel: int = 1
+    problem: PreparedProblem,
+    specification: Specification,
+    *,
+    stacklevel: int = 1,
+    _gppml_plan: GPPMLPlan | None = None,
 ) -> Result:
     """Fit a prepared problem under one specification (module docstring).
 
@@ -512,14 +554,21 @@ def fit_prepared(
         )
     estimator = specification.estimator
     if problem.has_fixed_effects:
-        if specification.solver == "iols":
-            refuse_iols("fixed effects")
         fit_fe = (
             fit_fe_prepared
             if TYPE_CHECKING
             else import_module("powermean.interface.fe_dispatch").fit_fe_prepared
         )
-        fitted = fit_fe(problem, specification, stacklevel=stacklevel)
+        fitted = (
+            fit_fe(problem, specification, stacklevel=stacklevel)
+            if _gppml_plan is None
+            else fit_fe(
+                problem,
+                specification,
+                stacklevel=stacklevel,
+                _gppml_plan=_gppml_plan,
+            )
+        )
         return _report(fitted, specification, stacklevel)
     if specification.solver == "iols":
         if problem.frame.columns.weights is not None:
@@ -530,6 +579,10 @@ def fit_prepared(
         ):
             refuse_iols("an offset or exposure is given")
     sample = problem.sample(estimator.mean.omega)
+    if _gppml_plan is not None:
+        return _ordinary_gppml(
+            problem, sample, specification, _gppml_plan, stacklevel
+        )
     if estimator.route == "linear":
         sample = _identified(sample, stacklevel)
         computation = _computation(sample, specification)
@@ -547,6 +600,10 @@ def _ordinary_power_handoff(
     sample: OrderSample,
     specification: Specification,
     stacklevel: int,
+    *,
+    pilot_only: bool = False,
+    admitted_sample: bool = False,
+    pilot_start: Mapping[str, float] | None = None,
 ) -> Handoff:
     """Admit the characterized sample and invoke the same ordinary solver once."""
     estimator = specification.estimator
@@ -562,7 +619,7 @@ def _ordinary_power_handoff(
         isinstance(variance, PowerVariance) and 1 <= variance.tau < 2
     )
     exact = specification.sample_analysis == "exact"
-    screen = None if exact else _light_screen(sample)
+    screen = None if exact or admitted_sample else _light_screen(sample)
     flags = screen is not None
     base = problem.frame.base
     if cone and exact:
@@ -589,8 +646,13 @@ def _ordinary_power_handoff(
     refused = gamma is not None or (
         support is not None and (support.exhausted is not None or support.unresolved)
     )
-    if not refused and (support is None or not support.full_rank):
+    if (
+        not refused
+        and not admitted_sample
+        and (support is None or not support.full_rank)
+    ):
         sample = _identified(sample, stacklevel)
+    specification = _ordinary_pilot_start(specification, sample, pilot_start)
     computation = _computation(sample, specification)
     steps = () if support is None else support.steps
     record = (
@@ -615,19 +677,126 @@ def _ordinary_power_handoff(
             requested_start=specification.start,
             offset_design=problem.offset_design,
             support=steps,
+            certification=specification.certification,
             recession=gamma,
             sample_analysis=record,
         )
-    preflight = fit_preflight(sample, specification.inference)
+    preflight = None if pilot_only else fit_preflight(sample, specification.inference)
     _coverage(sample, specification, stacklevel)
     handoff = _power_handoff(
-        problem, sample, specification, computation, preflight=preflight
+        problem, sample, specification, computation, preflight=preflight,
+        warm_opening=pilot_start is not None and isinstance(variance, NB2Variance),
     )
     if screens:
         return replace(handoff, light=screens, sample_analysis=record)
     if steps:
         return replace(handoff, support=steps, sample_analysis=record)
     return replace(handoff, sample_analysis=record)
+
+
+def _ordinary_pilot_start(
+    specification: Specification,
+    sample: OrderSample,
+    pilot_start: Mapping[str, float] | None,
+) -> Specification:
+    """Map reported pilot slopes after the target identifies its columns."""
+    if pilot_start is None:
+        return specification
+    values = [pilot_start.get(name, 0.0) for name in sample.data.column_names]
+    return replace(specification, start=np.asarray(values))
+
+
+def _ordinary_gppml(
+    problem: PreparedProblem,
+    sample: OrderSample,
+    specification: Specification,
+    plan: GPPMLPlan,
+    stacklevel: int,
+) -> Result:
+    """One native pilot and a fixed-variance handoff on the same prepared inputs."""
+    started = perf_counter()
+    pilot = _ordinary_power_handoff(
+        problem,
+        sample,
+        replace(specification, certification="convergence"),
+        stacklevel + 2,
+        pilot_only=True,
+    )
+    candidate = pilot.native_candidate
+    if (
+        not isinstance(candidate, NewtonCandidate)
+        or candidate.attempts[candidate.retained].reason != "native_stop"
+    ):
+        failed = Result(bind(pilot))
+        failed._record_gppml({
+            "family": plan.family,
+            "pilot_tau": pilot.estimator.variance.tau,
+            "pilot_status": failed.provenance.status,
+            **plan.parameter(None),
+            "variance_converged": False,
+        })
+        return _report(failed, specification, stacklevel + 1)
+    variance_start = perf_counter()
+    system = system_of(pilot.estimator, pilot.sample)
+    index = system._index(candidate.coefficients)
+    raw = pilot.sample.data.design[system.units.identifiers]
+    intercept = intercept_column(pilot.sample)
+    instruments = raw if intercept is None else np.delete(raw, intercept, axis=1)
+    replicas = system.active_weights if frequency_of(pilot.sample) else None
+    record = {
+        "family": plan.family,
+        "pilot_tau": pilot.estimator.variance.tau,
+        "pilot_rows": len(pilot.sample.positions),
+        "pilot_effective_n": pilot.sample.effective_n,
+        "pilot_iterations": candidate.iterations,
+        "pilot_status": "native_stop",
+    }
+    try:
+        with np.errstate(over="raise", invalid="raise", under="ignore"):
+            means = np.exp(index)
+        estimated, moments = plan.estimate(
+            system.active_z, means, instruments, cvmrtest, record, frequency=replicas
+        )
+    except ConvergenceError as failure:
+        if specification.on_failure == "raise":
+            raise
+        failed = Result(
+            replace(
+                bind(pilot, variance_failure=failure.status),
+                certification=specification.certification,
+            )
+        )
+        assert isinstance(failure.last_state, Mapping)
+        failed._record_gppml(failure.last_state)
+        return failed
+    final_start = perf_counter()
+    target = plan.resolve(estimated)
+    light = pilot.sample_analysis == "light" and target.sample_analysis == "light"
+    reuse_sample = light or moments.get("status") == VARIANCE_QUADRATIC_BOUNDARY
+    slopes = pilot.sample.order_scale.coefficients(candidate.coefficients)
+    start = dict(zip(pilot.sample.data.column_names, slopes.tolist(), strict=True))
+    final = _ordinary_power_handoff(
+        problem,
+        pilot.sample if reuse_sample else sample,
+        target,
+        stacklevel + 2,
+        admitted_sample=reuse_sample,
+        pilot_start=start,
+    )
+    result = Result(bind(final))
+    result._record_gppml(
+        {
+            **record,
+            **plan.parameter(moments),
+            "scale": moments["h"],
+            "variance_steps": moments["steps"],
+            "variance_converged": moments["converged"],
+            "pilot_seconds": variance_start - started,
+            "variance_seconds": final_start - variance_start,
+            "final_seconds": perf_counter() - final_start,
+        }
+    )
+    return _report(result, target, stacklevel + 1)
 
 
 def _light_screen(sample: OrderSample) -> LightScreen | None:
@@ -710,9 +879,11 @@ def _coverage(
     if variance.tau > 2.0 and not zeros:
         return
     rows = "with zero outcomes" if zeros else "without zero outcomes"
+    resolution = ("rank checks only; the certificate decides" if specification.certification == "full"
+                  else "rank checks only; the solver checks its convergence rule")
     case = (
         f"The joint fit at tau = {variance.tau!r} {rows}, whose existence of a "
-        "finite root is not characterized (rank checks only; the certificate decides),"
+        f"finite root is not characterized ({resolution}),"
     )
     warnings.warn(
         CoverageWarning("coverage.outside_bbp", {"case": case}),

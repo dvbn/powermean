@@ -58,10 +58,9 @@ PSD step reads the legacy frame with the private reporting constant, whose eigen
 decisions are decided by rounding on some designs), and any refusal go to the exact
 route, which answers as before.  The result (:class:`LightLogBackend`) answers
 coefficients, standard errors, covariances, in-sample predictions, tables, the summary,
-the provenance and ``with_vcov`` from these records. The exact route's result of the
-same call, formed once on first use, serves ``fixef``, ``influence``, the sample
-grouping, a post-fit request without retained influence, and prediction near a
-float64 representability boundary.
+the provenance and ``with_vcov`` from these records. Both policies use the fitted
+linear index for predictions and residuals. The exact route's result of the same call,
+formed on first use, serves deferred sample fields and full-mode individual effects.
 """
 
 from __future__ import annotations
@@ -70,7 +69,7 @@ import copy
 import sys
 import warnings
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from math import sumprod
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Unpack, cast
@@ -79,21 +78,32 @@ import numpy as np
 import pandas as pd
 import within
 
+from powermean import messages
 from powermean._prepare.owned import _owned_index
 from powermean.data import retained as _retained_rows
 from powermean.data.accounting import counts_of
-from powermean.data.collinearity import PIVOT_TOL, _within_levels, relative_pivots
+from powermean.data.collinearity import (
+    ACTIVE_RATIO,
+    PIVOT_MARGIN,
+    PIVOT_RELATIVE,
+    PIVOT_TOL,
+    _within_levels,
+    relative_pivots,
+)
 from powermean.data.collinearity_numeric import EPSILON, reversible
 from powermean.data.collinearity_records import ABSORBED, COLLINEAR
 from powermean.data.fingerprint import sample_fingerprint
 from powermean.data.inference_conventions import ConventionValues
 from powermean.data.inference_requests import ClusterRequest, HCMethod, HCRequest
 from powermean.data.inputs import RegressionData
-from powermean.data.raw import Column
+from powermean.data.raw import Column, _object_column
 from powermean.data.request_values import OMITTED, Omitted
 from powermean.data.specs import FixedEffectFormulation
 from powermean.effects.targets import ReportingContext, ReportingPoint
-from powermean.errors import ConvergenceError
+from powermean.errors import ConvergenceError, SpecificationError
+from powermean.fe.connectivity import Components, _indicator_rank_prepared, components
+from powermean.fe.groups import Block, Grouping
+from powermean.fe.primitive_codes import first_rows
 from powermean.inference.absorbed_constant import ConstantRow
 from powermean.inference.absorbed_linear import (
     Coordinates,
@@ -113,6 +123,7 @@ from powermean.inference.absorbed_rank import AbsorbedCount
 from powermean.inference.bread import BREADS
 from powermean.inference.contributions import statistical_count
 from powermean.inference.convention import ClusterCodes, _active_codes
+from powermean.inference.fit_scale import unusable_errors
 from powermean.inference.ssc import (
     AppliedConvention,
     RequestKind,
@@ -123,14 +134,14 @@ from powermean.inference.ssc import (
     owned_factor,
     resolve_convention,
 )
+from powermean.inference.wz_binding import unavailable as wz_unavailable
 from powermean.interface.cancelled_selection import default_diagnostic
 from powermean.interface.fe_joint_result import (
-    ABSORBED_COUNT_NOTES,
     AbsorbedResultBackend,
+    _canonical_effects,
 )
+from powermean.interface.fe_linear import linear_equation_check
 from powermean.interface.fe_result_backends import (
-    _fe_summary_lines,
-    _joint_block_lines,
     _parse_vcov_spec_for_absorbed,
     _target_reporting_context,
     _tidy_frame,
@@ -141,7 +152,7 @@ from powermean.interface.retained_binding import _bind_owned_metadata_parts
 from powermean.interface.retained_metadata import BoundDependence
 from powermean.interface.sample_records import SampleRequest
 from powermean.model.order_scale import OrderScale
-from powermean.results import citations, naming
+from powermean.results import citations, naming, prediction
 from powermean.results.fe_helpers import (
     normal_quantile,
 )
@@ -165,11 +176,20 @@ from powermean.results.retained_inference import (
     InferenceRequest,
     Reporting,
     RetainedInference,
+    _active_cluster_codes,
     _computed_inference,
     _resolved_psd,
+    _warn,
+    psd_note,
 )
-from powermean.results.summary import WIDTH, _table
 from powermean.solve.absorbed_certificate_scale import CovarianceRequest
+from powermean.solve.absorbed_direction import (
+    _move_normalization_anchor,
+    _normalize_with_plan,
+    _plan_normalization,
+)
+from powermean.solve.convergence import ConvergenceCheck
+from powermean.solve.linear_newton_check import check as check_linear_newton
 from powermean.solve.m1_options import AbsorbedOptions
 
 if TYPE_CHECKING:
@@ -184,19 +204,7 @@ FRESH_TOL = 2e-11
 _NORMAL_LOG_MIN = float(np.log(np.finfo(np.float64).tiny))
 _NORMAL_LOG_MAX = float(np.log(np.finfo(np.float64).max))
 _PREDICTION_MARGIN = 1e-10
-"""Use the exact route within the agreed log-index tolerance of the normal range."""
-
-ACTIVE_RATIO = 1e-5
-"""A clearly active column: within norm at least this share of its uncentered norm.
-
-The additional relative-policy margin below must also pass; borderline columns
-decline to the exact route rather than being decided by this margin."""
-
-PIVOT_MARGIN = 1e3
-"""A clearly kept column: pivot at least this multiple of the pivot rule's tolerance."""
-
-PIVOT_RELATIVE = 1e-8
-"""A clearly kept column: pivot at least this share of its within squared norm."""
+"""Use the shared range checks near the limits of the normal range."""
 
 OMIT_SQUARED_NORM = 1e8
 """A clearly omitted column: pivot at most the rule's tolerance over the margin, and a
@@ -384,6 +392,15 @@ class _Units:
         self.nobs = count
 
 
+@dataclass(frozen=True, eq=False)
+class _LightEffects:
+    """Already checked normalized effects in their actual producer level order."""
+
+    grouping: Grouping
+    parts: Components
+    values: tuple[np.ndarray, ...]
+
+
 class LightCore:
     """Working inference arrays and reported beta, shared by fit/post-fit requests.
 
@@ -399,9 +416,11 @@ class LightCore:
         columns: np.ndarray,
         scales: np.ndarray,
         beta: np.ndarray,
-        rows: np.ndarray,
+        rows: np.ndarray | None,
         residual: np.ndarray,
-        log_response: np.ndarray,
+        fitted_index: np.ndarray,
+        check: ConvergenceCheck | None,
+        effects: _LightEffects | None,
         blocks: tuple[tuple[str, np.ndarray], ...],
         fingerprint: Callable[[], str],
     ) -> None:
@@ -414,9 +433,11 @@ class LightCore:
         # These are discarded after the initial inference when the fit requests it.
         self.rows: np.ndarray | None = rows
         self.residual: np.ndarray | None = residual
-        # The within residual accounts for both slopes and effects. Reuse the
-        # private log response buffer for the fitted index.
-        self.fitted_index = np.subtract(log_response, residual, out=log_response)
+        self.fitted_index = fitted_index
+        self.check = check
+        self.effects = effects
+        self.effect_labels: dict[int, Column] = {}
+        self.reporting_effects: tuple[np.ndarray, ...] | None = None
         self.fitted_index.flags.writeable = False
         self.blocks = blocks
         self.count = int(matrix.shape[0])
@@ -448,10 +469,14 @@ class LightCore:
     ) -> RetainedInference:
         """A robust or clustered request (``retained_inference`` on these arrays)."""
         units = _Units(self.count)
-        codes = tuple(
-            (c.name, _active_codes(c, units))  # type: ignore[arg-type]
-            for c in request.clusters
-        )
+        if request.adjustment == "none":
+            # Keep the exact accessor's validation for this explicit request.
+            codes = _active_cluster_codes(request, units)  # type: ignore[arg-type]
+        else:
+            codes = tuple(
+                (c.name, _active_codes(c, units))  # type: ignore[arg-type]
+                for c in request.clusters
+            )
         found = request.inherited if request.inherited is not None else inherited
         resolved = resolve_convention(request.ssc, found)
         applied, absorbed = _counts(
@@ -720,7 +745,52 @@ def _fresh(values: np.ndarray, blocks: list[np.ndarray]) -> bool:
     return n > 0
 
 
-def _light_core(problem: Any) -> tuple[LightCore, dict[str, Any]]:
+def _check_linear_endpoint(
+    found: Any, codes: list[np.ndarray], positions: np.ndarray, kept: list[int], beta: np.ndarray,
+    base: np.ndarray, columns: np.ndarray, residual: np.ndarray, index: np.ndarray, tolerance: float,
+    *, _projection: list | None = None, _effects: list[_LightEffects] | None = None,
+) -> ConvergenceCheck:
+    """Reconstruct the fitted index under the original component normalization."""
+    layout = found.layout
+    alpha = np.asarray(found.x)
+    blocks = []
+    effects = []
+    column_effects = []
+    means = []
+    for i, code in enumerate(codes):
+        ordered, labels = pd.factorize(code, sort=False)
+        counts = np.bincount(ordered)
+        blocks.append(Block(str(i), ordered, counts, Column(labels)))
+        # The batch layout numbers intercept-only blocks contiguously in term
+        # order. The codes fed to within are dense and start at zero.
+        start = layout.index(i, 0, 0)
+        part = alpha[start:start + len(labels)][labels]
+        column_effects.append(part[:, [1 + k for k in kept]])
+        effects.append(part[:, 0] - part[:, [1 + k for k in kept]] @ beta)
+        means.append(np.max(np.abs(np.bincount(ordered, residual) / counts)))
+    grouping = Grouping(tuple(blocks), positions)
+    if _projection is not None:
+        _projection.append((grouping, tuple(column_effects)))
+    try:
+        parts = components(grouping.blocks)
+        plan = _plan_normalization(grouping, parts=parts)
+        normalized = _normalize_with_plan(plan, tuple(effects)).effects
+        if _effects is not None:
+            _effects.append(_LightEffects(grouping, parts, normalized))
+        raw, rebuilt = base.copy(), base.copy()
+        with np.errstate(over="ignore", invalid="ignore"):
+            for block, before, after in zip(blocks, effects, normalized, strict=True):
+                raw += before[block.codes]
+                rebuilt += after[block.codes]
+            gap = np.max([np.max(np.abs(raw - index)), np.max(np.abs(rebuilt - index))])
+    except FloatingPointError:
+        gap = float("inf")
+    with np.errstate(over="ignore", invalid="ignore"):
+        slope_sums = columns.T @ residual
+    return linear_equation_check(slope_sums, float(np.max(means)), float(gap), tolerance)
+
+
+def _light_core(problem: Any, spec: Any) -> tuple[LightCore, dict[str, Any]]:
     """The rows, the demeaned columns, the decision and the slopes, or ``_Exact``."""
     frame = problem.frame
     base = frame.base
@@ -823,13 +893,45 @@ def _light_core(problem: Any) -> tuple[LightCore, dict[str, Any]]:
     else:
         beta = np.linalg.lstsq(wx, wt, rcond=None)[0]
     residual = wt - wx @ beta
-    rows, _ = within_influence(wx, np.ones(count), residual)
+    check = None
+    diagnostic = None
+    retained_effects: list[_LightEffects] = []
+    if spec.certification == "convergence":
+        fitted_index = t - residual
+        residual = t - fitted_index
+        endpoint_projection = []
+        check = _check_linear_endpoint(
+            found, codes, positions, kept, beta, x @ (beta / raw_norms[kept]), columns,
+            residual, fitted_index, spec.fe_solver_options.absorbed_options.absorb_tol_final,
+            _projection=endpoint_projection,
+            _effects=retained_effects,
+        )
+        if check.accepted:
+            grouping, column_effects = endpoint_projection[0]
+            diagnostic = check_linear_newton(
+                x, wx, column_effects, grouping, np.ones(count), residual,
+                spec.options.tol,
+                max_sweeps=spec.fe_solver_options.absorbed_options.absorb_max_sweeps,
+                column_norms=raw_norms[kept],
+                level_totals=tuple(b.counts.astype(np.float64) for b in grouping.blocks),
+            )
+            check = replace(check, equations=(*check.equations, diagnostic.equation))
+    else:
+        fitted_index = np.subtract(t, residual, out=t)
+    rows = None
+    if check is None or check.accepted:
+        rows, _ = within_influence(
+            wx, np.ones(count), residual,
+            gram=None if diagnostic is None else diagnostic.gram,
+            factor=None if diagnostic is None else diagnostic.factor,
+        )
     # Undo only unit-norm normalization here.  Covariance diagnostics and HC read
     # the same power-of-two frame as the exact route, not the reported units.
     # LightCore's OrderScale owns the remaining reporting conversion.
     with np.errstate(over="raise", invalid="raise", divide="raise"):
         beta = beta / raw_norms[kept]
-        rows = rows / raw_norms[kept]
+        if rows is not None:
+            rows = rows / raw_norms[kept]
     names = tuple(all_names[j] for j in active)
     blocks = tuple(
         ("^".join(term), c) for term, c in zip(effects.terms, codes, strict=True)
@@ -849,7 +951,9 @@ def _light_core(problem: Any) -> tuple[LightCore, dict[str, Any]]:
         beta=beta,
         rows=rows,
         residual=residual,
-        log_response=t,
+        fitted_index=fitted_index,
+        check=check,
+        effects=retained_effects[0] if retained_effects and check is not None and check.accepted else None,
         blocks=blocks,
         fingerprint=fingerprint,
     )
@@ -876,7 +980,7 @@ def light_fit(
     if _eligible(problem, spec) is not None:
         return None
     try:
-        core, facts = _light_core(problem)
+        core, facts = _light_core(problem, spec)
         positions = facts["positions"]
         bound: list[BoundDependence] = []
 
@@ -911,11 +1015,10 @@ def light_fit(
                 return _fit_hc(core, request, keep)
             return _fit_inference(core, request)
 
-        initial, held = _held(covariance)
+        initial, held = (None, []) if core.check is not None and not core.check.accepted else _held(covariance)
         if not keep:
             # keep_influence=False: the rows are discarded once the fit's covariance
-            # is formed, as on the exact route; a post-fit request that needs them
-            # is answered (refused) by the exact route.
+            # is formed. Only covariance requests the saved record can answer remain.
             core.rows = None
             core.residual = None
     except Exception:
@@ -1080,8 +1183,7 @@ class LightLogBackend:
     """The result backend of a light fixed-effect log-OLS fit (module docstring)."""
 
     organization = "linear"
-    status = "verified"
-    certified = True
+    certified = False
     _bias = None
 
     def _indefinite_root(self) -> bool:
@@ -1099,13 +1201,24 @@ class LightLogBackend:
         spec: Any,
         core: LightCore,
         facts: dict[str, Any],
-        initial: RetainedInference | RetainedHC,
+        initial: RetainedInference | RetainedHC | None,
         keep_influence: bool,
         dependence: Callable[[], BoundDependence],
         exact: Callable[[], Result],
     ) -> None:
         self._problem = problem
         self._spec = spec
+        self.certified = spec.certification == "full" and core.check is None
+        self.status = "verified" if core.check is None else core.check.status
+        self.unusable: tuple[str, ...] = ()
+        if core.check is not None and initial is not None:
+            positions = unusable_errors(initial.standard_errors, undefined=isinstance(initial, RetainedHC) and bool(initial.hc.undefined))
+            self.unusable = tuple(core.names[i] for i in positions)
+            if self.unusable:
+                self.status = "solver_error"
+        self.success = self.status in ("verified", "converged")
+        if not self.success:
+            core.effects = None
         self._core = core
         self._facts = facts
         self.initial_inference = initial
@@ -1169,6 +1282,16 @@ class LightLogBackend:
         return pd.Index(list(self._core.names), name="term")
 
     def _withheld(self) -> ConvergenceError:
+        if self.unusable:
+            return ConvergenceError(
+                "convergence.unusable_covariance", {"coefficients": messages.format_keys(self.unusable)},
+                status=self.status, last_state=self.coef(), certificate=None,
+            )
+        if self._core.check is not None and not self._core.check.accepted:
+            return ConvergenceError(
+                "convergence.equation_check_failed", {"reason": self._core.check.message},
+                status=self.status, last_state=self.coef(), certificate=None,
+            )
         return self._exact()._withheld()
 
     def coef(self) -> pd.Series[float]:
@@ -1180,6 +1303,8 @@ class LightLogBackend:
         )
 
     def _reported_inference(self) -> RetainedInference | RetainedHC:
+        if not self.success or self.initial_inference is None:
+            raise self._withheld()
         return (
             self.initial_inference
             if self._inference_override is None
@@ -1201,7 +1326,7 @@ class LightLogBackend:
             np.asarray(self.coef().to_numpy(), dtype=np.float64),
             self._reported_inference(),
             self.estimator.mean.omega,
-            ReportingPoint(self.status, "certified uncorrected root"),
+            ReportingPoint(self.status, "absorbed least-squares estimate"),
         )
 
     # -------------------------------------------------------------- covariances
@@ -1277,9 +1402,92 @@ class LightLogBackend:
                     self._core.count,
                     self._core.count,
                 )
+        self._require_influence(request.label)
         return self._core.hc(request, _resolved(request, inherited), self._keep)
 
+    def _require_influence(self, request: str) -> None:
+        if not self._keep:
+            raise SpecificationError(
+                "specification.influence_discarded", {"request": request}
+            )
+
+    def _discarded_inference(self, request: InferenceRequest) -> RetainedInference:
+        """Replay the equivalent fit-time covariance before refusing a new one."""
+        initial = self.initial_inference
+        for cluster in request.clusters:
+            codes = cluster.codes
+            if not codes.size or int(codes.min()) == int(codes.max()):
+                raise SpecificationError(
+                    "specification.invalid_value",
+                    {
+                        "argument": "cluster",
+                        "value": cluster.name,
+                        "valid": "at least two clusters on the estimation sample",
+                    },
+                )
+        if isinstance(initial, RetainedInference):
+            prior = initial.request
+            # Cluster names bind to the same owned codes on this unchanged sample.
+            if (
+                request.kind == prior.kind
+                and request.bread == prior.bread
+                and request.adjustment == prior.adjustment
+                and request.multiway_path == prior.multiway_path
+                and request.form == prior.form
+                and tuple(c.name for c in request.clusters)
+                == tuple(c.name for c in prior.clusters)
+            ):
+                original = initial.applied
+                resolved = resolve_convention(request.ssc, original.convention)
+                applied = replace(original, convention=resolved)
+                psd = _resolved_psd(request, applied)
+                if (
+                    resolved.values == original.convention.values
+                    and psd == initial.psd
+                    and (psd != "cgm" or applied.sequence == original.sequence)
+                ):
+                    return self._replay_covariance(initial, request, applied)
+        raise SpecificationError(
+            "specification.influence_discarded", {"request": request.label}
+        )
+
+    @staticmethod
+    def _replay_covariance(
+        initial: RetainedInference,
+        request: InferenceRequest,
+        applied: AppliedConvention,
+    ) -> RetainedInference:
+        adjustment = initial.adjustment
+        if adjustment is not None:
+            if adjustment.active:
+                _warn(
+                    "covariance.psd_adjusted", psd_note(adjustment, _LINEAR_REFERENCE)
+                )
+            if adjustment.final_indefinite:
+                _warn(
+                    "covariance.indefinite",
+                    {
+                        "method": "adjusted signed multiway",
+                        "minimum": adjustment.final_minimum,
+                    },
+                )
+        multiway, frame = initial.multiway, initial.frame
+        return replace(
+            initial,
+            request=request,
+            applied=applied,
+            covariance=None,
+            from_initial_cache=True,
+            multiway=None if multiway is None else replace(multiway, applied=applied),
+            frame=(
+                None if frame is None
+                else replace(frame, convention=applied.convention.label)
+            ),
+        )
+
     def _inference(self, spec: object = None) -> Any:
+        if not self.success:
+            raise self._withheld()
         init_bread = self.fit_vcov_spec[2]
         if spec is None and self._inference_override is not None:
             return self._inference_override
@@ -1290,11 +1498,6 @@ class LightLogBackend:
         )
         if self._matches_initial(fe_vcov, ssc_val, bread_val):
             return self.initial_inference
-        if not self._keep or (
-            isinstance(fe_vcov, ClusterRequest)
-            and not isinstance(fe_vcov.adjustment, Omitted)
-        ):
-            return self._exact()._inference(spec)
         if isinstance(fe_vcov, HCRequest):
             hc_req = HCInferenceRequest.from_hc_request(
                 fe_vcov, ssc=ssc_val, bread=bread_val
@@ -1308,7 +1511,15 @@ class LightLogBackend:
         else:
             inf_req = InferenceRequest("robust", (), ssc_val, bread_val)
         if inf_req.adjustment == "wz":
-            return self._exact()._inference(spec)
+            # Binding above takes precedence, as in joint_wz. Linear fits hold
+            # no certificate, so neither bread can reach a WZ calculation.
+            case = (
+                "observed PPML bread required" if inf_req.bread != "observed"
+                else "the current retained joint point and rank are unavailable"
+            )
+            raise wz_unavailable(case)
+        if not self._keep:
+            return self._discarded_inference(inf_req)
         inherited = self._inherited()
         try:
             return _replayed(lambda: self._core.inference(inf_req, inherited))
@@ -1353,34 +1564,159 @@ class LightLogBackend:
     # -------------------------------------------------------------- exact route
 
     def influence(self) -> pd.DataFrame:
-        """The influence rows, from the exact route's result."""
-        return self._exact().influence()
+        """The requested influence rows if the fit kept them."""
+        if not self.success:
+            raise self._withheld()
+        self._require_influence("influence")
+        if self._core.check is None or self._core.rows is None:
+            return self._exact().influence()
+        try:
+            values = self._core.order.influences(self._core.rows)
+        except FloatingPointError as error:
+            raise ConvergenceError(
+                "convergence.not_converged", {"reason": str(error)},
+                status="range", last_state=self.coef(), certificate=None,
+            ) from error
+        return pd.DataFrame(
+            values,
+            index=pd.Index(self._facts["positions"], name="position"), columns=self._names(),
+        )
 
     def influence_rows(self) -> pd.DataFrame:
         """The influence by row, from the exact route's result."""
-        return self._exact().influence_rows()
+        return self.influence()
+
+    def _effect_label(self, number: int) -> Column:
+        """Bind one requested block's names, once in its producer level order."""
+        core = self._core
+        if number not in core.effect_labels:
+            found = core.effects
+            assert found is not None
+            source = self._problem.frame.effects
+            native = vars(source).get("_native_columns")
+            block = found.grouping.blocks[number]
+            term = self.parts.fixed_effects[number]
+            heads = first_rows(block.codes)
+            assert heads is not None  # the endpoint factorized in first-occurrence order
+            positions = found.grouping.positions[heads]
+            if native is not None:
+                runs = vars(source)["_native_runs"]
+                chosen = [_object_column(runs[name].labels(positions)) for name in term]
+            else:
+                chosen = [source.columns[name].take(positions) for name in term]
+            if len(chosen) == 1:
+                core.effect_labels[number] = chosen[0]
+            else:
+                # Interactions use the first representative of each component,
+                # including equality-compatible values such as 1 and True. Each
+                # component's first surviving occurrence is one of these heads.
+                places = []
+                for column in chosen:
+                    seen: dict[object, object] = {}
+                    places.append([seen.setdefault(value, value) for value in column.values.tolist()])
+                core.effect_labels[number] = _object_column(list(zip(*places, strict=True)))
+        return core.effect_labels[number]
 
     def fixef(self) -> dict[str, pd.Series[float]]:
-        """The normalized fixed effects, from the exact route's result."""
-        return self._exact().fixef()
+        """Report the original checked effects in the existing reporting gauge."""
+        if not self.success:
+            raise self._withheld()
+        core = self._core
+        found = core.effects
+        if found is None:
+            return self._exact().fixef()  # explicit full mode's historical accessor
+        if core.reporting_effects is None:
+            values = found.values
+            order = sorted(range(len(values)), key=lambda block: -values[block].size)
+            if order[0]:
+                values = _move_normalization_anchor(found.parts, values, order[0])
+            if _indicator_rank_prepared(found.grouping.blocks, found.parts).exact is None:
+                values = _canonical_effects(found.grouping, found.parts, values, order)
+            core.reporting_effects = values
+        return {
+            name: pd.Series(
+                np.array(values, dtype=np.float64, copy=True),
+                index=pd.Index(labels.values.tolist(), dtype=object, name=name, tupleize_cols=False),
+                name=name,
+            )
+            for (name, _), values, labels in zip(
+                core.blocks, core.reporting_effects,
+                (self._effect_label(i) for i in range(len(core.blocks))), strict=True,
+            )
+        }
 
     def predict(
         self, data: pd.DataFrame | None = None, **options: Unpack[PredictionOptions]
     ) -> Prediction:
-        """Return the fitted power mean on the retained rows."""
+        """Predict from the original fitted index, with the shared range checks."""
         kind = prediction_kind(options)
-        if data is not None or kind != "power_mean":
-            return self._exact().predict(data, **options)
-        index = self._core.fitted_index
-        if not (
+        if not self.success:
+            raise self._withheld()
+        prediction.prediction_data(data, kind)
+        if kind == "fixed_effects":
+            return self.fixef()
+        core = self._core
+        index, labels = core.fitted_index, self.sample.labels
+        if data is not None:
+            index = self._counterfactual_index(
+                data, labels, use_effect_labels=kind == "power_mean"
+            )
+        if kind == "raw_outcome":
+            return prediction.raw_outcome_series(
+                index, labels, counterfactual=data is not None
+            )
+        if kind == "residual":
+            if core.check is not None and core.residual is not None:
+                return prediction.residual_values(core.residual.copy(), labels, 0.0)
+            response = self._problem.frame.base.inputs.y[self._facts["positions"]]
+            return prediction.residual_series(index, np.log(response), labels, 0.0)
+        if core.check is None and data is None and (
             float(index.min()) > _NORMAL_LOG_MIN + _PREDICTION_MARGIN
             and float(index.max()) < _NORMAL_LOG_MAX - _PREDICTION_MARGIN
         ):
-            return self._exact().predict(**options)
-        series = pd.Series(np.exp(index), index=self.sample.labels, name=kind)
-        series.attrs["label"] = naming.prediction_label(0.0)
-        series.attrs["omega"] = 0.0
-        return series
+            series = pd.Series(np.exp(index), index=labels, name=kind)
+            series.attrs.update(label=naming.prediction_label(0.0), omega=0.0)
+            return series
+        return prediction.fitted_series(
+            index, labels, 0.0, counterfactual=data is not None
+        )
+
+    def _counterfactual_index(
+        self, data: pd.DataFrame, labels: pd.Index[Any], *, use_effect_labels: bool,
+    ) -> np.ndarray:
+        """Validate retained membership before replaying the original slope design."""
+        core = self._core
+        found = core.effects
+        if use_effect_labels and found is not None:
+            prediction.check_fitted_groups(
+                data, labels,
+                (
+                    (
+                        term,
+                        self._effect_label(i).values.tolist(),
+                        found.grouping.blocks[i].codes,
+                    )
+                    for i, term in enumerate(self.parts.fixed_effects)
+                    if any(name in data.columns for name in term)
+                ),
+            )
+        else:
+            prediction.check_fitted_rows(data, labels)
+            source = self._problem.frame.effects
+            names = dict.fromkeys(
+                name for term in self.parts.fixed_effects for name in term
+            )
+            for name in names:
+                if name in data:
+                    expected = pd.Index(
+                        _component(source, name)[self._facts["positions"]],
+                        dtype=object, tupleize_cols=False,
+                    )
+                    prediction.check_fitted_membership(data, name, expected)
+        return prediction.counterfactual_index(
+            prediction.replayed_matrix(self.design, data), self.design.columns,
+            self.coef(), core.columns, core.names, q=core.fitted_index, omega=0.0,
+        )
 
     # -------------------------------------------------------------- reports
 
@@ -1404,37 +1740,6 @@ class LightLogBackend:
             found["K"] = int(counts.k_factor)
         return found
 
-    def summary(self, level: float = 0.95) -> str:
-        """The text summary, as the exact route's result prints it."""
-        normal_quantile(level)
-        # The retained provenance counts avoid recounting the light sample rows.
-        effects_line, observations_line, coverage_line = _fe_summary_lines(
-            self.estimator,
-            cast(Mapping[str, int], self.provenance.sample["counts"]),
-            self.sample.nobs,
-            self.provenance.coverage,
-        )
-        lines = [
-            "powermean",
-            "=" * WIDTH,
-            naming.estimator_name(self.estimator),
-            effects_line,
-            observations_line,
-            f"Status: {self.status}; certified: "
-            "not applicable (least squares by absorption holds no certificate)",
-            coverage_line,
-        ]
-        lines.extend(_table(self.tidy(level), level))
-        record = self._reported_inference()
-        clusters = (
-            record.request.clusters if isinstance(record, RetainedInference) else ()
-        )
-        lines.extend(_joint_block_lines(self._core.blocks, clusters))
-        counted = self._absorbed_count(record)
-        if counted is not None:
-            lines.append(ABSORBED_COUNT_NOTES[counted])
-        return "\n".join(lines)
-
     def _build_provenance(self) -> Provenance:
         spec = self._spec
         controls = spec.fe_solver_options
@@ -1444,6 +1749,7 @@ class LightLogBackend:
         )
         options = _frozen(
             {
+                "certification": spec.certification,
                 "sample_request": asdict(request),
                 "solver_options": spec.options.to_dict(),
                 "absorbed": "linear",
@@ -1451,12 +1757,14 @@ class LightLogBackend:
                 "max_dense_bytes": controls.max_dense_bytes,
             }
         )
-        record = self._reported_inference()
-        attrs = {str(k): v for k, v in _vcov_attrs_from_retained(record).items()}
-        attrs.update(self._count_fields(record))
-        counted = self._absorbed_count(record)
-        if counted is not None:
-            attrs["absorbed_count"] = counted
+        record = self._reported_inference() if self.success else None
+        attrs = None
+        if record is not None:
+            attrs = {str(k): v for k, v in _vcov_attrs_from_retained(record).items()}
+            attrs.update(self._count_fields(record))
+            counted = self._absorbed_count(record)
+            if counted is not None:
+                attrs["absorbed_count"] = counted
         view = self.sample
         columns = self._problem.frame.columns
         fields = {
@@ -1488,6 +1796,7 @@ class LightLogBackend:
                 "variables": tuple(self.design.variables),
                 "formulaic": self.design.formulaic_version,
                 "names": core.names,
+                "outcome": self.parts.outcome,
                 "fixed_effects": tuple(
                     "^".join(term) for term in self.parts.fixed_effects
                 ),
@@ -1505,17 +1814,21 @@ class LightLogBackend:
             trace=trace,
             linear=None,
             status=self.status,
-            level="strict",
-            certified=True,
-            degenerate=bool(np.any(record.standard_errors == 0)),
+            level="strict" if self.certified else None,
+            certified=self.certified,
+            degenerate=record is not None and bool(np.any(record.standard_errors == 0)),
             coverage=_frozen({"label": cov_label.label, "basis": cov_label.basis}),
             estimator=_frozen(self.estimator.to_dict()),
             sample=sample_rec,
             formula=formula_rec,
-            covariance=_frozen(attrs),
+            covariance=_frozen(attrs) if attrs is not None else None,
             references=citations.references(self.estimator),
             requested_start=None,
-            failure=None,
+            failure=None if self.success else _frozen({"status": self.status}),
+            convergence=None if core.check is None else _frozen({
+                **asdict(core.check), "accepted": core.check.accepted, "message": core.check.message,
+                **({"unusable_coefficients": self.unusable} if self.unusable else {}),
+            }),
         )
 
 

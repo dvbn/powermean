@@ -207,15 +207,21 @@ def score_unit(z: FloatArray, weights: FloatArray | None, variance: object) -> f
     Under a power variance the averaged score and the Newton decrement are homogeneous
     of degree ``2 - tau`` in the unit of the outcome ``z`` (degree 0 at ``tau = 2``).
     A rule that compares the score with a pure number divides it by this unit first,
-    so that it decides the same whatever the unit.  1 for any other variance, and for
-    a mean that is not positive and finite.
+    so that it decides the same whatever the unit. Exact NB2(0) has the Poisson
+    unit. Positive NB2 and a mean that is not positive and finite use unit one.
     """
-    if type(variance) is not PowerVariance or variance.tau == 2:
+    if type(variance) is PowerVariance:
+        tau = variance.tau
+    elif type(variance) is NB2Variance and variance.kappa == 0.0:
+        tau = 1.0
+    else:
+        return 1.0
+    if tau == 2:
         return 1.0
     mean = _mean(z, weights)
     if not (np.isfinite(mean) and mean > 0):
         return 1.0
-    return float(mean ** (2.0 - variance.tau))
+    return float(mean ** (2.0 - tau))
 
 
 def cancelled_score_unit(z: FloatArray, weights: FloatArray | None) -> float:

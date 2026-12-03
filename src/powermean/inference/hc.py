@@ -144,7 +144,7 @@ from powermean.solve.linear import LinearCandidate, solve
 from powermean.solve.linear import _offset as _linear_offset
 from powermean.solve.linear import _response_and_design as _linear_rows
 from powermean.solve.linear import _weights as _linear_weights
-from powermean.systems.joint import JointEvaluation, JointSystem, SamplingUnits
+from powermean.systems.joint import JointEvaluation, JointReplay, JointSystem, SamplingUnits
 
 LEVERAGE_METHODS: tuple[str, ...] = ("HC2", "HC3", "HC4", "HC4m", "HC5")
 # The constants of the formulas of sandwich's meatHC (Section 3.2), not options.
@@ -780,12 +780,13 @@ def joint_hc(
 def _joint_composition(
     matrix: FloatArray,
     a: FloatArray,
-    fresh: JointEvaluation,
+    fresh: JointEvaluation | JointReplay,
     applied: AppliedConvention,
     *,
     frequency: bool,
     bread: Bread,
     order: OrderScale | None = None,
+    retain_action: list[Influence] | None = None,
 ) -> HCCovariance:
     """The composition of a joint evaluation: an internal helper, not an entry point.
 
@@ -808,6 +809,12 @@ def _joint_composition(
             matrix, fresh, expected=bread == "expected", factors=(q, r)
         )
     del q, r
+    if retain_action is not None:
+        retain_action.append(Influence(
+            gamma=fresh.gamma, jacobian=jacobian, influence_map=mapping,
+            contributions=fresh.contributions, weights=a, units=fresh.units,
+            frequency=frequency, count=applied.counts.count, _direct_rows=rows,
+        ))
     score_map = None
     if rows is None:
         score_map = (fresh.contributions, mapping)

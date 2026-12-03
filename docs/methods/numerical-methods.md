@@ -14,20 +14,32 @@ settings separate from the order, working variance and cancellation choice.
 
 For nonzero order and a power `tau` outside `[1, 2]`, joint and no-FE
 calls compute a selected root. Unless you supply `start`, the procedure
-starts from a certified fit of the nearest convex family member on the same
+starts from a converged fit of the nearest convex family member on the same
 sample. The available root need not be unique, and some combinations have
 narrower existence results. Cancellation uses its own starting rules.
-If continuation runs, earlier certified stages supply starting values. The
+If continuation runs, earlier accepted stages supply starting values. The
 reported result and its certification always use the requested `tau`.
 [Power-variance range](../reference/options.md#full-family-scope-and-the-current-entry-restriction)
 
 ## What the convergence assessment checks
 
-The `certificate` assesses the computed point with diagnostics appropriate
+By default, a fit requires the solver's convergence rule, fresh checks of the
+original equations and one unapplied Newton correction at the returned point.
+The correction's original-row index RMS must meet the primary `tol`; an
+unresolved or large correction refuses the fit. The requested inference runs
+after these checks. Inspect `provenance.convergence` for the measured values,
+units and bounds. A failed required check does not start another root search.
+
+With `certification="full"`, the `certificate` assesses the point with diagnostics appropriate
 to the equation, which can include score residuals, index corrections and
 fixed-effect equations. Inspect the status if the achieved tolerance
 differs from the request. When the assessment fails, inference is withheld.
 Use `on_failure="return"` to inspect the returned state.
+Under full certification, for automatically initialized profiled joint fits above power 2 with robust
+covariance and no PSD adjustment, a terminal runaway can end at a confirmed
+fixed-effect equation failure. When the coefficient check is marked
+`unreached`, the fit reports the convergence failure directly and produces
+no covariance diagnostics at that point.
 [Solver options](../reference/solver-options.md) · [Troubleshooting](../help/troubleshooting.md)
 
 The exact-score completion of Benatia et al. (2026) returns to the original estimating equation
@@ -51,6 +63,20 @@ The [prepared-fit example](../examples/reuse-a-fit.md) solves one equation
 by both Newton and IOLS. IOLS can use a compiled loop or a NumPy implementation.
 The result records the implementation. To inspect or request one, see
 [IOLS installation](../iols_installation.md) and [IOLS controls](../reference/iols_options.md).
+
+## IOLS with joint fixed effects
+
+Use `solver="iols"` to select IOLS on a joint unweighted fixed-effect fit
+with a fixed power or NB2 working variance. For example, a PPML fit with
+two additive fixed effects and observation-level robust inference uses
+
+```python
+fit = pm.fit("y ~ x | firm + year", data, omega=1, tau=1,
+             solver="iols", bread="expected", vcov="robust")
+```
+
+The joint FE route uses its own absorption and stopping checks. See
+[joint FE IOLS controls](../reference/solver-options.md#joint-fe-iols).
 
 <!-- guide-navigation:start -->
 [Previous: Fit options](../reference/options.md) · [Guide index](../README.md) · [Next: Solver options](../reference/solver-options.md)

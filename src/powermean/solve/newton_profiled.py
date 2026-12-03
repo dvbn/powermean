@@ -71,6 +71,7 @@ from powermean.model.variance import FloatArray, NB2Variance, PowerVariance
 from powermean.solve import support, support_gamma
 from powermean.solve.assessment import Assessment, CertificateControls
 from powermean.solve.assessment import certificate_controls as controls_of
+from powermean.solve.group_mean_start import group_mean_state
 from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.newton_convex import (
     IndicationError,
@@ -110,7 +111,7 @@ from powermean.solve.profiled_trigger import (
     TriggerStatus,
     triggered,
 )
-from powermean.solve.reduced_nonlinear import ConditionalPoint
+from powermean.solve.reduced_nonlinear import ConditionalPoint, ConditionalSpace
 from powermean.solve.reduced_nonlinear_loss import ReducedEvaluator
 from powermean.solve.starts import Start
 from powermean.systems.profiled import PointProfile, ProfiledProblem
@@ -191,6 +192,9 @@ class ProfiledAttempt:
     final: FinalWork | None
     alarm: Alarm | None
     assessment: Assessment | None = None
+    # The original convergence bit when an indication interrupted the native
+    # return and this exact endpoint subsequently reached fresh finalization.
+    native_converged: bool = False
 
     @property
     def iterations(self) -> int:
@@ -291,6 +295,9 @@ class _Context:
     budget: Admissions
     final_work_purpose: FinalWorkPurpose = "result"
     existence: Existence | None = None
+    marginal_opening: bool = False
+    group_mean_opening: bool = False
+    native_result_admission: bool = False
 
 
 class _Assessments:
@@ -325,6 +332,7 @@ def _check(
     admit: object,
     *,
     assess: FullAssessor | None,
+    native_result_admission: bool = False,
 ) -> None:
     """The preconditions of :func:`solve`, each refused with a built-in error."""
     if type(sample) is not FESample:
@@ -339,7 +347,9 @@ def _check(
         raise ValueError("this is the profiled organization, not 'index'")
     if sample.omega == 0:
         raise ValueError("omega = 0 is the linear path, not a Newton solve")
-    if options.retry == 1 and assess is None:
+    if native_result_admission and assess is not None:
+        raise ValueError("native result admission does not use a full assessor")
+    if options.retry == 1 and assess is None and not native_result_admission:
         raise ValueError("retry=1 needs an independent assessment of the whole point")
 
 
@@ -418,6 +428,22 @@ class _Newton(NamedTuple):
     problem: NewtonProblem
 
 
+def _conditional_group_mean_opening(space: ConditionalSpace) -> bool:
+    """Use the cold Gamma and NB2 opening when only two smaller blocks remain."""
+    variance = space.problem.variance
+    if type(variance) is PowerVariance and variance.tau != 2.0:
+        return True
+    blocks = space.problem.grouping.blocks
+    if len(blocks) != 3:
+        return True
+    selected = blocks[space.block].n_levels
+    return any(
+        block.n_levels >= selected
+        for index, block in enumerate(blocks)
+        if index != space.block
+    )
+
+
 def _attempt(  # noqa: PLR0913
     context: _Context,
     newton: _Newton,
@@ -430,8 +456,10 @@ def _attempt(  # noqa: PLR0913
     certify_opening: bool = False,
     diverging: ZeroRowAlarm | None = None,
     bound_opening: bool = False,
+    cleared_zero_rows: ZeroRowAlarm | None = None,
+    opening_effects: ProfileState | None = None,
 ) -> ProfiledAttempt:
-    """One attempt from ``theta`` and the effects of ``origin`` (cold without one).
+    """One attempt from ``theta`` and carried or newly initialized effects.
 
     ``diverging`` (R63): the first attempt stopped where the zero rows collapse.
     ``bound_opening``: the opening profile of this attempt (the cold opening of a
@@ -440,13 +468,39 @@ def _attempt(  # noqa: PLR0913
     enough to reach the tolerance within it (``opening_contracts``, D4).
     """
     index = 1 if origin is not None or all_effects_opening else 0
-    warm = None if origin is None else origin.state
+    warm = opening_effects if origin is None else origin.state
     space = context.problem.__dict__.get("_reduced_nonlinear")
+    means = context.group_mean_opening and index == 0
     if space is not None:
-        reduced = ReducedEvaluator(
-            context, newton.point, space, attempt=index, warm=warm
+        conditional_seed = (
+            opening_effects is not None and type(space) is ConditionalSpace
         )
+        reduced = ReducedEvaluator(
+            context,
+            newton.point,
+            space,
+            attempt=index,
+            warm=None if conditional_seed else warm,
+        )
+        if conditional_seed:
+            reduced.group_seed = opening_effects
+        elif (
+            context.marginal_opening
+            and type(space) is ConditionalSpace
+            and index == 0
+            and warm is None
+        ):
+            reduced.marginal_block = space.marginal_block()
+        elif (
+            means
+            and type(space) is ConditionalSpace
+            and _conditional_group_mean_opening(space)
+        ):
+            reduced.group_seed = group_mean_state(
+                context.problem, conditional_block=space.block
+            )
         reduced.strict_stop = strict_stop
+        reduced.cleared_zero_rows = cleared_zero_rows
         reduced.certify_opening = certify_opening
         reduced.existence = context.existence
         reduced.diverging, reduced.bound_opening = diverging, bound_opening
@@ -461,8 +515,11 @@ def _attempt(  # noqa: PLR0913
             budget=context.budget,
         )
         return _finished(reduced, iteration, origin, context.final_work_purpose)
+    if means:
+        warm = group_mean_state(context.problem)
     evaluator = _evaluator(context, index, warm)
     evaluator.strict_stop = strict_stop
+    evaluator.cleared_zero_rows = cleared_zero_rows
     evaluator.certify_opening = certify_opening
     evaluator.existence = context.existence
     evaluator.diverging = diverging
@@ -533,7 +590,10 @@ def _retry_all_effects(
         native_stop = (
             second.iteration is not None
             and second.iteration.native == "native_stop"
-            and second.final.purpose == "root_initializer"
+            and (
+                second.final.purpose in ("root_initializer", "variance_pilot")
+                or context.native_result_admission
+            )
             and second.final.complete
             and second.final.point is not None
             and second.final.equations is not None
@@ -599,6 +659,7 @@ def _attempts(
     *,
     existence: Existence | None = None,
     root_initializer_restart: bool = False,
+    opening_effects: ProfileState | None = None,
 ) -> _Attempts:
     """The first attempt and, if the existing rule allows it, the second.
 
@@ -612,12 +673,19 @@ def _attempts(
     """
     options, budget = context.options, context.budget
     first = _attempt(
-        context, newton, start.coefficients, origin=None, max_iter=options.max_iter
+        context,
+        newton,
+        start.coefficients,
+        origin=None,
+        max_iter=options.max_iter,
+        opening_effects=opening_effects,
     )
     if options.retry == 0:
         assess = None
     if first.reason != "native_stop" and (
-        assess is not None or root_initializer_restart
+        assess is not None
+        or root_initializer_restart
+        or (context.native_result_admission and options.retry == 1)
     ):
         return _retry_all_effects(
             context, newton, start, first, assess, existence=existence
@@ -645,9 +713,14 @@ def _attempts(
     return _Attempts((first, second), 0 if keep_first else 1, initial, no_progress)
 
 
-def _profile_only(context: _Context) -> ProfiledAttempt:
+def _profile_only(
+    context: _Context, opening_effects: ProfileState | None = None
+) -> ProfiledAttempt:
     """The branch without slopes: profile, ZC, fresh final work; no Newton step."""
-    evaluator = _evaluator(context, 0, None)
+    warm = opening_effects
+    if warm is None and context.group_mean_opening:
+        warm = group_mean_state(context.problem)
+    evaluator = _evaluator(context, 0, warm)
     reason: ProfiledReason
     try:
         evaluator.start(np.zeros(0))
@@ -773,12 +846,19 @@ def _polished_attempt(
     ):
         return attempt
     whole = FullPoint(context.sample, context.variance, point)
-    if not policy.strict(whole, controls_of(context.options)):
+    passed = policy.strict(whole, controls_of(context.options))
+    if not passed and not context.native_result_admission:
         return attempt
     context.log.profiles.extend(log.profiles)
     context.log.absorptions.extend(log.absorptions)
     reason: ProfiledReason = "native_stop" if final_alarm is None else "alarm"
-    return replace(attempt, reason=reason, final=final, alarm=final_alarm)
+    return replace(
+        attempt,
+        reason=reason,
+        final=final,
+        alarm=final_alarm,
+        native_converged=context.native_result_admission,
+    )
 
 
 def _two_point_gamma_start(problem: ProfiledProblem) -> FloatArray | None:
@@ -860,19 +940,27 @@ def _resume_zero_row_alarm(
         first.point.theta if proposed is None else proposed,
         origin=first.point,
         max_iter=left,
-        strict_stop=strict_stop,
-        certify_opening=proposed is not None,
+        strict_stop=None if context.native_result_admission else strict_stop,
+        certify_opening=proposed is not None and not context.native_result_admission,
         bound_opening=light,
+        cleared_zero_rows=(
+            record.request.alarm.zero_rows if context.native_result_admission else None
+        ),
     )
     accepted = (
         second.reason == "native_stop"
         and second.final is not None
-        and strict_stop(stopped_point(second))
+        and (
+            second.final.complete
+            if context.native_result_admission
+            else strict_stop(stopped_point(second))
+        )
     )
     # An exact balance proves finite support even when floating-point
     # conditioning prevents certification. Keep the numerical stop in that case.
     return outcome._replace(
-        attempts=(first, second), retained=int(accepted or resolved)
+        attempts=(first, second),
+        retained=int(accepted or (resolved and not context.native_result_admission)),
     )
 
 
@@ -890,6 +978,8 @@ def solve(  # noqa: PLR0913
     _final_work_purpose: FinalWorkPurpose = "result",
     existence: Existence | None = None,
     _root_initializer_restart: bool = False,
+    _group_mean_opening: bool = False,
+    _native_result_admission: bool = False,
 ) -> ProfiledCandidate:
     """Solve the profiled joint problem of ``sample``: a candidate and its trace.
 
@@ -934,7 +1024,15 @@ def solve(  # noqa: PLR0913
     TypeError, ValueError
         A precondition does not hold; nothing is run.
     """
-    _check(sample, options, absorbed, trigger, admit, assess=assess)
+    _check(
+        sample,
+        options,
+        absorbed,
+        trigger,
+        admit,
+        assess=assess,
+        native_result_admission=_native_result_admission,
+    )
     call = _ProfiledCall(
         sample,
         variance,
@@ -948,6 +1046,8 @@ def solve(  # noqa: PLR0913
         _final_work_purpose,
         existence,
         _root_initializer_restart,
+        group_mean_opening=_group_mean_opening,
+        native_result_admission=_native_result_admission,
     )
     return _run_profiled(call, _problem(sample, variance))
 
@@ -968,10 +1068,31 @@ class _ProfiledCall:
     final_work_purpose: FinalWorkPurpose = "result"
     existence: Existence | None = None
     root_initializer_restart: bool = False
+    marginal_opening: bool = False
+    group_mean_opening: bool = False
+    native_result_admission: bool = False
+    opening_effects: ProfileState | None = None
+
+
+def _marginal_opening_family(variance: Family, purpose: FinalWorkPurpose) -> bool:
+    """The PPML mean fit and the two convex root initializers."""
+    return type(variance) is PowerVariance and (
+        variance.tau == 1.0
+        or (purpose == "root_initializer" and variance.tau in (1.0, 2.0))
+    )
 
 
 def _solve_numeric(call: _ProfiledCall, problem: ProfiledProblem) -> ProfiledCandidate:
     """Owned entry; the chosen nonlinear backend is explicitly recorded."""
+    effects = call.opening_effects
+    if effects is not None:
+        if (
+            type(effects) is not ProfileState
+            or effects.grouping is not problem.grouping
+        ):
+            raise ValueError("opening effects must belong to the target grouping")
+        if problem.n_slopes and call.start is None:
+            raise ValueError("opening effects require the matching slope start")
     _check(
         call.sample,
         call.options,
@@ -979,6 +1100,7 @@ def _solve_numeric(call: _ProfiledCall, problem: ProfiledProblem) -> ProfiledCan
         call.trigger,
         call.admit,
         assess=call.assess,
+        native_result_admission=call.native_result_admission,
     )
     return _run_profiled(call, problem)
 
@@ -995,12 +1117,14 @@ def _run_profiled(  # noqa: PLR0912
     )
     trigger, admit, assess, start = call.trigger, call.admit, call.assess, call.start
     purpose = call.final_work_purpose
-    if purpose not in ("result", "root_initializer"):
+    if purpose not in ("result", "root_initializer", "variance_pilot"):
         raise ValueError("unknown profiled final-work purpose")
-    if purpose == "root_initializer" and (
-        options.retry != 0 or assess is not None or call.zero_row_polish is not None
+    if purpose != "result" and (
+        assess is not None
+        or call.zero_row_polish is not None
+        or (purpose == "root_initializer" and options.retry != 0)
     ):
-        raise ValueError("a root initializer requires native-only final work")
+        raise ValueError(f"{purpose} requires native-only final work")
     if start is not None and (
         type(start) is not Start or start.coefficients.shape != (problem.n_slopes,)
     ):
@@ -1011,11 +1135,31 @@ def _run_profiled(  # noqa: PLR0912
     wall, cpu = time.perf_counter(), time.process_time()
     budget = Admissions(options.max_evaluations)
     found = (sample, variance, problem, options, absorbed, WorkLog(), budget)
-    context = _Context(*found, purpose, existence=call.existence)
+    marginal = (
+        call.marginal_opening
+        and start is None
+        and call.opening_effects is None
+        and _marginal_opening_family(variance, purpose)
+    )
+    context = _Context(
+        *found,
+        purpose,
+        existence=call.existence,
+        marginal_opening=marginal,
+        group_mean_opening=(
+            call.group_mean_opening
+            and start is None
+            and call.opening_effects is None
+            and not marginal
+        ),
+        native_result_admission=call.native_result_admission,
+    )
     assessments = None if assess is None else _Assessments(assess, context)
     newton = None
     if provider is None:
-        outcome = _Attempts((_profile_only(context),), 0, None, False)
+        outcome = _Attempts(
+            (_profile_only(context, call.opening_effects),), 0, None, False
+        )
     else:
         if start is None:
             start = Start(np.zeros(problem.n_slopes), "automatic")
@@ -1036,6 +1180,7 @@ def _run_profiled(  # noqa: PLR0912
             start,
             assessments,
             existence=call.existence,
+            opening_effects=call.opening_effects,
             root_initializer_restart=(
                 purpose == "root_initializer" and call.root_initializer_restart
             ),

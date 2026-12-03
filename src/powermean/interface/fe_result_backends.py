@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import importlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from typing import Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from powermean.solve.iols.options import IolsOptions
 import pandas as pd
 
 from powermean import messages
@@ -19,13 +22,12 @@ from powermean.data.inference_requests import (
 )
 from powermean.data.request_values import Omitted
 from powermean.data.retained import OrderSample
-from powermean.data.specs import Estimator, FixedEffectFormulation, Inference
+from powermean.data.specs import Estimator, Inference
 from powermean.effects.targets import ReportingContext, ReportingPoint
 from powermean.errors import SpecificationError
 from powermean.fe.groups import Grouping
 from powermean.formula.frame import Design
 from powermean.formula.grammar import FormulaParts
-from powermean.inference.absorbed_rank import IntegerArray, absorbed_count
 from powermean.inference.convention import ClusterCodes
 from powermean.inference.ssc import ReferenceDistribution
 from powermean.interface.cancelled_selection import CancelledFitControls
@@ -53,6 +55,7 @@ from powermean.results.fe_helpers import (
     two_sided_p,
 )
 from powermean.results.fe_sample import ClosedRows
+from powermean.results.joint_bias import JointBias
 from powermean.results.retained_hc import (
     RetainedHC,
 )
@@ -62,9 +65,13 @@ from powermean.results.retained_inference import (
 from powermean.results.saturated import SaturatedCovariance, saturated_covariance
 from powermean.results.wz_bias import WZBias
 from powermean.solve.cancelled_records import RootOptions
+from powermean.solve.convergence import Certification, ConvergenceCheck
 from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.no_point import StartFailure
 from powermean.solve.options import SolverOptions
+
+if TYPE_CHECKING:
+    from powermean.inference.gppml_covariance import GPPMLCovariance
 
 
 class _StudentT(Protocol):
@@ -94,55 +101,6 @@ def _reference_quantile_and_p(
     quantile = float(student_t.ppf((1.0 + level) / 2.0, reference.df))
     p_values: FloatArray = 2.0 * student_t.sf(np.abs(statistic), reference.df)
     return quantile, p_values
-
-
-def _fe_summary_lines(
-    estimator: Estimator,
-    counts: Mapping[str, int],
-    nobs: int,
-    coverage: Mapping[str, object],
-) -> tuple[str, str, str]:
-    """Format the FE summary's ordered roles and retained scalar accounting."""
-    formulation = cast(FixedEffectFormulation, estimator.fixed_effects)
-    blocks = ", ".join(
-        f"{block} ({'cancelled' if block == formulation.cancelled else 'estimated'})"
-        for block in formulation.blocks
-    )
-    excluded = ", ".join(
-        f"{reason.replace('_', ' ')} {count}"
-        for reason, count in counts.items()
-        if reason != "retained" and count
-    )
-    accounting = excluded if excluded else "none dropped"
-    return (
-        f"Fixed effects: {blocks}",
-        f"Observations: {counts['retained']} of {nobs} input rows ({accounting})",
-        f"Coverage: {coverage['label']} ({coverage['basis']})",
-    )
-
-
-def _joint_block_lines(
-    blocks: Sequence[tuple[str, IntegerArray]], clusters: tuple[ClusterCodes, ...]
-) -> list[str]:
-    """Count the fitted-row incidence graph in formula order for this covariance view.
-
-    The exact aggregate rank used by some corrections has no unique decomposition
-    by block. The report instead uses the graph redundancies of design/03 §2.
-    """
-    found = absorbed_count(blocks, [cluster.codes for cluster in clusters])
-    lines = ["Fixed-effect block counts (fitted rows, active covariance)"]
-    for block in found.blocks:
-        nested = "none" if block.nested_in is None else clusters[block.nested_in].name
-        precision = "exact" if block.exact else "pairwise lower bound"
-        lines.append(
-            f"  {block.name}: levels={block.levels}, redundant={block.redundant} "
-            f"({precision}), nested in={nested}"
-        )
-    if found.nested_adjustment:
-        lines.append("Nested blocks count as fully redundant in these block counts.")
-    if len(clusters) > 1:
-        lines.append("Nesting names the first matching cluster in request order.")
-    return lines
 
 
 def _tidy_frame(
@@ -236,7 +194,7 @@ def _vcov_attrs_from_retained(
 ) -> dict[str, object]:
     """Build the ``DataFrame.attrs`` dictionary for a retained covariance record."""
     if type(record) is SaturatedCovariance:
-        return record.fe_attributes()
+        return {**record.fe_attributes(), "reference": record.reference.kind}
     record = cast("RetainedInference | RetainedHC", record)
     if isinstance(record, RetainedHC):
         return {
@@ -254,23 +212,13 @@ def _vcov_attrs_from_retained(
             "bread": record.request.bread,
             "coordinate": "reported",
             "convention": record.applied.convention.preset,
+            "reference": record.applied.reference.kind,
+            "reference_df": record.applied.reference.df,
         }
     cluster_dims = tuple(c.name for c in record.request.clusters)
-    cluster_attr: str | tuple[str, ...] | None
-    if len(cluster_dims) == 0:
-        cluster_attr = None
-    elif len(cluster_dims) == 1:
-        cluster_attr = cluster_dims[0]
-    else:
-        cluster_attr = cluster_dims
-    cluster_counts = record.applied.counts.clusters
-    g_attr: int | tuple[int, ...] | None
-    if len(cluster_counts) == 0:
-        g_attr = None
-    elif len(cluster_counts) == 1:
-        g_attr = int(cluster_counts[0])
-    else:
-        g_attr = tuple(int(c) for c in cluster_counts)
+    cluster_counts = tuple(int(c) for c in record.applied.counts.clusters)
+    cluster_attr = cluster_dims[0] if len(cluster_dims) == 1 else cluster_dims or None
+    g_attr = cluster_counts[0] if len(cluster_counts) == 1 else cluster_counts or None
     factor_val: float | tuple[float, ...]
     if record.applied.factor is not None:
         factor_val = float(record.applied.factor.value)
@@ -287,7 +235,17 @@ def _vcov_attrs_from_retained(
         "bread": record.bread,
         "coordinate": "reported",
         "convention": record.applied.convention.preset,
+        "reference": record.applied.reference.kind,
+        "reference_df": record.applied.reference.df,
     }
+    if record.multiway is not None:
+        attributes["multiway"] = record.multiway.form
+    if record.cell is not None:
+        attributes.update(
+            method="cell_raw" if record.cell == "raw" else "cell",
+            sampling_labels=cluster_dims,
+            covariance_point="uncorrected root",
+        )
     if record.psd is not None:
         # The treatment of the signed multiway estimate: the rule used (ruling 84).
         attributes["psd"] = record.psd
@@ -297,8 +255,6 @@ def _vcov_attrs_from_retained(
             factor_owner="published_WZ_only",
             coefficient_correction=False,
             covariance_point="uncorrected root",
-            reference=record.applied.reference.kind,
-            reference_df=record.applied.reference.df,
         )
     return attributes
 
@@ -306,10 +262,15 @@ def _vcov_attrs_from_retained(
 def _vcov_frame_from_retained(
     record: RetainedInference | RetainedHC | SaturatedCovariance,
     names: tuple[str, ...],
+    *,
+    covariance: FloatArray | None = None,
 ) -> pd.DataFrame:
     """Convert a ``RetainedInference`` or ``RetainedHC`` into a DataFrame with attrs."""
     idx = pd.Index(list(names), name="term")
-    matrix = np.array(record.require_reported_covariance(), dtype=np.float64, copy=True)
+    matrix = np.array(
+        record.require_reported_covariance() if covariance is None else covariance,
+        dtype=np.float64, copy=True,
+    )
     frame = pd.DataFrame(matrix, index=idx, columns=idx.copy())
     frame.attrs.update(_vcov_attrs_from_retained(record))
     return frame
@@ -321,6 +282,8 @@ def _target_reporting_context(
     record: RetainedInference | RetainedHC | SaturatedCovariance,
     omega: float,
     point: ReportingPoint,
+    *,
+    gppml_covariance: GPPMLCovariance | None = None,
 ) -> ReportingContext:
     """Compose an FE numeric snapshot from its already selected reporting record."""
     metadata = _vcov_attrs_from_retained(record)
@@ -345,10 +308,16 @@ def _target_reporting_context(
             else [asdict(factor) for factor in applied.components]
         ),
     )
+    if gppml_covariance is not None:
+        metadata.update(
+            variance_covariance="estimated_shape",
+            diagnostics=gppml_covariance.diagnostics,
+        )
     return context_snapshot(
         names,
         beta,
-        record.require_reported_covariance(),
+        record.require_reported_covariance() if gppml_covariance is None
+        else gppml_covariance.covariance,
         applied.reference,
         omega,
         point=point,
@@ -498,17 +467,6 @@ def _parse_vcov_spec_for_absorbed(
     )
 
 
-def default_announcement(cancelled: str | None, correction: str | None) -> str:
-    """Describe the fixed effects and bias correction used in this fit."""
-    effects = (
-        "all estimated jointly" if cancelled is None else f"`{cancelled}` cancelled"
-    )
-    bias = (
-        "no bias correction" if correction is None else f"{correction} bias correction"
-    )
-    return f"Fixed effects: {effects}, {bias}."
-
-
 @dataclass(frozen=True)
 class FEView:
     """Owned normal-call reporting and provenance inputs."""
@@ -546,9 +504,9 @@ class AbsorbedState:
     start_failure: StartFailure | None
     status: str
     absorbed_options: AbsorbedOptions
-    organization: Literal["index", "profiled", "linear"]
+    organization: Literal["index", "profiled", "linear", "iols"]
     max_dense_bytes: int | None = None
-    bias_correction: WZBias | None = None
+    bias_correction: JointBias | WZBias | None = None
     operation: str | None = None
     root_options: RootOptions | None = None
     saturated: bool = False
@@ -558,6 +516,13 @@ class AbsorbedState:
     # R61, R68: the pre-solve analysis that ran ("light" or "exact"), for the
     # provenance; ``None`` on log-OLS, which runs neither.
     sample_analysis: str | None = None
+    certification: Certification = "full"
+    linear_check: ConvergenceCheck | None = None
+    cell_raw: RetainedInference | None = None
+    cell_active: RetainedInference | None = None
+    iols_options: IolsOptions | None = None
+    solver_failure: str | None = None
+    gppml_covariance: GPPMLCovariance | None = None
 
 
 @dataclass(frozen=True)
@@ -573,3 +538,5 @@ class CancelledState:
     # With zero outcomes, when the joint sample step removed rows: the order sample
     # before that step and the step's retained outcome, for the sample accounting.
     walked: tuple[OrderSample, RetainedOutcomeSnapshot | ClosedRows] | None = None
+    cell_raw: RetainedInference | None = None
+    cell_active: RetainedInference | None = None

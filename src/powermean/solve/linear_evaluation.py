@@ -196,6 +196,31 @@ class LinearProblem:
             residual: FloatArray = target - self.active_design @ coefficients
         return _immutable(_finite_result(residual, "linear residual"))
 
+    def _normal_equations(self, coefficients: FloatArray) -> tuple[FloatArray, FloatArray]:
+        residual = self.residual(coefficients)
+        return residual, _weighted_moment(self.active_design, self.active_weights, residual)
+
+    def _observed_bread(self) -> FloatArray:
+        weights = self.active_weights
+        return _weighted_product(
+            self.active_design, weights, np.ones(weights.shape), "observed bread"
+        )
+
+    def _inference_evaluation(
+        self, coefficients: FloatArray, residual: FloatArray, moment: FloatArray,
+        *, bread: FloatArray,
+    ) -> LinearEvaluation:
+        design, weights = self.active_design, self.active_weights
+        return LinearEvaluation(
+            gamma=_immutable(coefficients),
+            residual=residual,
+            weights=weights,
+            moment=moment,
+            bread=bread,
+            contributions=_weighted_contributions(design, weights, residual),
+            units=self.units,
+        )
+
     def evaluate(self, b: ArrayLike) -> LinearEvaluation:
         """The residuals, the sums and the contributions at ``b`` (module docstring).
 

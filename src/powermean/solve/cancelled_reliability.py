@@ -10,7 +10,7 @@ arbitrary perturbation of its sum.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 
 import numpy as np
 
@@ -18,6 +18,7 @@ from powermean.model.variance import FloatArray
 from powermean.solve.cancelled_certificate import CertifiedCancelledPoint
 from powermean.solve.cancelled_records import CancelledCertificate
 from powermean.solve.quantities import euclidean_norm
+from powermean.systems.identified import IdentifiedState
 
 
 def relative_se_uncertainty(
@@ -58,10 +59,35 @@ def _estimate(
     hessian, correction = certificate.hessian, certificate.correction
     if state is None or check is None or hessian is None or correction is None:
         return None
-    errors = check.standard_errors
+    neighbors = (
+        (prior.gamma, prior.measures.coefficients.standard_errors)
+        for prior in reversed(history)
+        if prior.variance == certificate.variance
+        and prior.measures.coefficients is not None
+    )
+    return point_uncertainty(
+        state,
+        hessian,
+        correction,
+        certificate.measures.rcond,
+        check.standard_errors,
+        neighbors=neighbors,
+    )
+
+
+def point_uncertainty(
+    state: IdentifiedState,
+    hessian: FloatArray,
+    correction: FloatArray,
+    rcond: float,
+    errors: FloatArray,
+    *,
+    neighbors: Iterable[tuple[FloatArray, FloatArray]]
+    | Callable[[FloatArray], Iterable[tuple[FloatArray, FloatArray]]],
+) -> float | None:
+    """Apply the existing same-family secant estimate to genuine evaluated points."""
     if not np.isfinite(errors).all() or np.any(errors <= 0):
         return None
-    rcond = certificate.measures.rcond
     if not math.isfinite(rcond) or rcond <= 0:
         return None
     magnitude = np.abs(hessian)
@@ -77,7 +103,13 @@ def _estimate(
     uncertainty += float(np.sum(roundoff / scale)) / (rcond * equilibrated_norm)
     if not math.isfinite(uncertainty):
         return None
-    sensitivity = _se_sensitivity(certificate, history, scale, errors)
+    sensitivity = (
+        _se_sensitivity(
+            state.theta, neighbors(scale), scale, errors, nearest_first=True
+        )
+        if callable(neighbors)
+        else _se_sensitivity(state.theta, neighbors, scale, errors)
+    )
     if sensitivity is None:
         return None
     estimate = sensitivity * uncertainty
@@ -85,27 +117,24 @@ def _estimate(
 
 
 def _se_sensitivity(
-    certificate: CancelledCertificate,
-    history: Sequence[CancelledCertificate],
+    current: FloatArray,
+    observations: Iterable[tuple[FloatArray, FloatArray]],
     scale: FloatArray,
     errors: FloatArray,
+    *,
+    nearest_first: bool = False,
 ) -> float | None:
     """The largest local secant from the four nearest distinct target points."""
     neighbors: list[tuple[float, float]] = []
     seen: set[bytes] = set()
-    for prior in reversed(history):
-        previous = prior.measures.coefficients
-        if prior.variance != certificate.variance or previous is None:
-            continue
-        point = prior.gamma
-        if point.shape != certificate.gamma.shape:
+    for point, old_errors in observations:
+        if point.shape != current.shape:
             continue
         identity = point.tobytes()
         if identity in seen:
             continue
         seen.add(identity)
-        distance = float(np.linalg.norm(scale * (point - certificate.gamma), 1))
-        old_errors = previous.standard_errors
+        distance = float(np.linalg.norm(scale * (point - current), 1))
         if distance == 0 or old_errors.shape != errors.shape:
             continue
         if not np.isfinite(old_errors).all() or np.any(
@@ -115,6 +144,8 @@ def _se_sensitivity(
         change = float(np.max(np.abs(old_errors - errors) / errors))
         if math.isfinite(distance) and math.isfinite(change):
             neighbors.append((distance, change / distance))
+            if nearest_first and len(neighbors) == 4:
+                break
     if not neighbors:
         return None
     neighbors.sort(key=lambda item: item[0])

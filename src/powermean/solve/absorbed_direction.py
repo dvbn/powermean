@@ -85,6 +85,7 @@ conversion is outside this solver.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -293,9 +294,12 @@ class _NormalizationPlan:
     references: tuple[IndexArray, ...]
 
 
-def _plan_normalization(grouping: Grouping) -> _NormalizationPlan:
+def _plan_normalization(
+    grouping: Grouping, *, parts: Components | None = None,
+) -> _NormalizationPlan:
     """Compute the component memberships and reference level codes of ``grouping``."""
-    parts = components(grouping.blocks)
+    if parts is None:
+        parts = components(grouping.blocks)
     first = parts.of_levels[0]
     later_of: list[IndexArray] = []
     references: list[IndexArray] = []
@@ -461,8 +465,17 @@ def _gap(rebuilt: FloatArray, index: FloatArray) -> float:
 _VerifiedRecovery = tuple[tuple[FloatArray, ...], float, Normalization, float]
 
 
+@dataclass(frozen=True, slots=True)
+class _IndexRecovery:
+    """Inputs to an additive decomposition independent of the fitted variance."""
+
+    grouping: Grouping
+    base: FloatArray
+    prepared: PreparedWeights
+
+
 def _rebuilds(
-    profile: ProfileProblem,
+    profile: ProfileProblem | _IndexRecovery,
     index: FloatArray,
     tolerance: float,
     *,
@@ -506,7 +519,7 @@ def _rebuilds(
 
 
 def _absorbed(
-    profile: ProfileProblem,
+    profile: ProfileProblem | _IndexRecovery,
     eta: FloatArray,
     index: FloatArray,
     *,
@@ -576,11 +589,43 @@ def recover(
     range refusal, an absorption that did not converge, or a reconstruction gap above
     ``tolerance`` before or after the normalization.  ``q`` is never replaced.
     """
-    parts = _Partial(tolerance, indicator_rank(problem.grouping.blocks))
+    return _recover(
+        problem.grouping, point, lambda: _prepared(problem, point.base),
+        tolerance=tolerance, max_sweeps=max_sweeps, acceleration=acceleration,
+    )
+
+
+def recover_index(
+    grouping: Grouping,
+    weights: FloatArray,
+    point: IndexPoint,
+    *,
+    tolerance: float,
+    max_sweeps: int,
+    acceleration: bool,
+) -> Recovery:
+    """Decompose a retained additive index without preparing an outcome profile."""
+    return _recover(
+        grouping, point,
+        lambda: _IndexRecovery(grouping, point.base, prepare_weights(grouping, weights)),
+        tolerance=tolerance, max_sweeps=max_sweeps, acceleration=acceleration,
+    )
+
+
+def _recover(
+    grouping: Grouping,
+    point: IndexPoint,
+    prepared: Callable[[], ProfileProblem | _IndexRecovery],
+    *,
+    tolerance: float,
+    max_sweeps: int,
+    acceleration: bool,
+) -> Recovery:
+    parts = _Partial(tolerance, indicator_rank(grouping.blocks))
     verified: list[_VerifiedRecovery | None] = [None]
     try:
         parts.eta = checked_difference(point.index, point.base, "nuisance index")
-        profile = _prepared(problem, point.base)
+        profile = prepared()
         if _absorbed is _ACCEPTED_ABSORBED:
             absorption = _absorbed(
                 profile,
@@ -623,7 +668,7 @@ def recover(
         parts.gap = gap
         if gap > tolerance:
             return parts.record(_beyond("recovered", gap, tolerance))
-        normalization = normalize(problem.grouping, effects)
+        normalization = normalize(grouping, effects)
         parts.normalization = normalization
         rebuilt = reconstruct_index(profile, normalization.effects)
         after = _gap(rebuilt, point.index)

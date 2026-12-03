@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import json
 import math
-from fractions import Fraction
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import cast
 
 import numpy as np
@@ -34,6 +34,7 @@ from powermean.inference.ssc import ReferenceDistribution
 from powermean.model.variance import FloatArray
 from powermean.results.effect_design import coefficient_target, simple_columns
 from powermean.results.naming import mean_label, order_text
+from powermean.results.table_frame import cite_frame
 
 InfluenceProvider = Callable[[], pd.DataFrame]
 TargetInfluenceProvider = Callable[[FloatArray], "pd.Series[float]"]
@@ -279,7 +280,7 @@ def effects_table(
             else "finite changes in standalone direct level regressors"
         ),
     )
-    return table
+    return cite_frame(table)
 
 
 _COLUMNS = (

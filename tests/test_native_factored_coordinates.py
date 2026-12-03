@@ -390,7 +390,9 @@ def test_public_compiled_gamma_reuses_the_taken_three_block_native_plan() -> Non
     finally:
         sys.setprofile(previous)
 
-    assert fit.provenance.certified, fit.provenance.status
+    assert fit.success, fit.provenance.status
+    assert fit.provenance.status == "converged"
+    assert fit.certificate is None
     np.testing.assert_array_equal(fit.sample.positions, np.arange(a.size))
     assert len(taken) >= 2
     basis, plan = taken[0]

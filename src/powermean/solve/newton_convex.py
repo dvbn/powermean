@@ -634,6 +634,7 @@ def run_attempt(
     budget: Budget,
     _refine: Callable[[FloatArray, int], NewtonAttempt | None] | None = None,
     _native_opening: bool = False,
+    _record_native_decrement: bool = False,
 ) -> NewtonAttempt:
     """One attempt of the iteration from ``coefficients``, at most ``max_iter`` steps.
 
@@ -722,6 +723,10 @@ def run_attempt(
         evaluations=spent,
         warnings=shown,
         timing=elapsed,
+        native_half_decrement=(
+            0.5 * float(solver.coef_newton @ solver.hessian @ solver.coef_newton)
+            if _record_native_decrement and reason == "native_stop" and tally.steps else None
+        ),
     )
 
 
@@ -874,6 +879,8 @@ def solve(
     assess: Assessor | None,
     _refine_original: Callable[[FloatArray, int, Budget, NewtonProvider], NewtonAttempt | None] | None = None,
     _native_opening: bool = False,
+    _native_admission: bool = False,
+    _warm_opening: bool = False,
 ) -> NewtonCandidate:
     """Solve the convex joint system from ``start``: a candidate and its trace.
 
@@ -892,6 +899,9 @@ def solve(
         The independent assessment that the retry needs (the certificate of task
         M0.11): required with ``retry=1``, never called with ``retry=0``, and never
         replaced by the solver's own test.
+    _warm_opening : bool, optional
+        Use the native test before line search on the owned warm final's first
+        attempt. The usual iteration runs if the opening does not pass.
 
     Returns
     -------
@@ -949,6 +959,7 @@ def solve(
 
     def attempt(coefficients: FloatArray, max_iter: int) -> NewtonAttempt:
         nonlocal tried
+        opening = _native_opening or (_warm_opening and not tried)
         if tried and (cell_start := _poisson_cell_start(system)) is not None:
             coefficients = cell_start
         tried = True
@@ -961,14 +972,15 @@ def solve(
             max_iter=max_iter,
             budget=budget,
             _refine=None if _refine_original is None else refine,
-            _native_opening=_native_opening,
+            _native_opening=opening,
+            _record_native_decrement=_native_admission,
         )
 
     outcome = run_attempts(
         attempt,
         log,
         start.coefficients,
-        retry=options.retry,
+        retry=0 if _native_admission else options.retry,
         max_iter=options.max_iter,
         evaluations_remain=lambda: budget.used < budget.limit,
         retry_run=None if _refine_original is None else refine_retry,
@@ -987,6 +999,7 @@ def solve(
         assessment_timing=assessed,
         timing=Timing(time.perf_counter() - wall, time.process_time() - cpu),
         native_opening=_native_opening,
+        _native_system=system if _native_admission else None,
     )
 
 

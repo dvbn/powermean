@@ -47,7 +47,8 @@ def test_root_start_owns_only_its_declared_final_work(
         cluster="pair",
         ssc="none",
     )
-    assert result.provenance.certified
+    assert result.success
+    assert result.certificate is None
     (root,) = seen
     start = root.initializer
     assert start.converged
@@ -90,7 +91,8 @@ def test_direct_convex_result_keeps_the_terminal_projection(
     monkeypatch.setattr(retained_admission, "_consume_fit_audit", capture)
     data = threeway_data("wz2", countries=6, years=4)
     result = pm.fit(data.formula, data.frame, omega=1, tau=1.5, cluster="pair")
-    assert result.provenance.certified
+    assert result.success
+    assert result.certificate is None
     (history,) = seen
     assert history.candidate.final_work_purpose == "result"
     assert history.final.complete
@@ -111,7 +113,8 @@ def test_top_level_convex_entries_refuse_an_initializer_record(monkeypatch):
     monkeypatch.setattr(fe_root, "solve_absorbed_root", capture)
     data = threeway_data("wz2", countries=6, years=4)
     result = pm.fit(data.formula, data.frame, omega=1, tau=2.1, cluster="pair")
-    assert result.provenance.certified
+    assert result.success
+    assert result.certificate is None
     ((start, scale),) = seen
     candidate, history = start.candidate, start.history
     assert candidate.final_work_purpose == "root_initializer"

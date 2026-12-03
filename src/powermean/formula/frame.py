@@ -150,6 +150,18 @@ class Design:
         return tuple(str(name) for name in self.matrix.columns)
 
 
+def literal_intercept_column(design: Design) -> int | None:
+    """Read the formula intercept's position from the fitted terms."""
+    for term, columns in design.spec.term_slices.items():
+        if (
+            len(term.factors) == 1
+            and term.factors[0].eval_method.value == "literal"
+            and term.factors[0].expr == "1"
+        ):
+            return int(columns.start)
+    return None
+
+
 @dataclass(frozen=True, eq=False)
 class ModelFrame:
     """A formula evaluated on every row of its data, before any sample selection.

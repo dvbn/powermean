@@ -463,6 +463,7 @@ def _prepare_dependence(
                 offset=inputs.offset,
                 exposure=inputs.exposure,
                 metadata=extra_metadata,
+                _allow_empty=not inputs.nparams,
             )
     provenance = DependenceProvenance(
         used=normalized,

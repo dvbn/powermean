@@ -1,5 +1,6 @@
 """Exact reference checks for original-operator projection evidence."""
 
+import sys
 from fractions import Fraction as Q
 
 import numpy as np
@@ -7,6 +8,7 @@ import pytest
 from test_geometry_sparse import _original_columns, _original_gram
 
 from powermean.data.collinearity_numeric import norm
+from powermean.fe import geometry as geometry_module
 from powermean.fe.admission_incidence import quotient_rank
 from powermean.fe.admission_records import WorkLog
 from powermean.fe.cancel import cancel_structure, to_original
@@ -327,6 +329,102 @@ def test_large_clear_design_uses_operator_route_without_dense_views():
     assert isinstance(geometry.selected_proof, OperatorProof)
     assert not geometry.materialization_work.counts
     assert geometry.retained_bytes < 8 * design.n_columns**2
+
+
+@pytest.fixture
+def pair_ineligible_operator_design():
+    # One large cancelled group identifies one retained contrast and one
+    # independent slope. Singleton cancelled groups add exactly null axes.
+    large, levels = 1024, 1000
+    cancelled = np.r_[np.zeros(large, dtype=int), np.arange(1, levels - 1)]
+    retained = np.r_[np.arange(large) % 2, np.arange(2, levels)]
+    raw = np.r_[np.tile([1.0, 1.0, -1.0, -1.0], large // 4), np.zeros(levels - 2)]
+    design = centered_design(cancel_structure(cancelled, (retained,)), raw[:, None])
+    return design, raw[:, None]
+
+
+def test_canonical_operator_admits_pair_ineligible_design(
+    pair_ineligible_operator_design,
+    monkeypatch,
+):
+    design, raw = pair_ineligible_operator_design
+    events = []
+    reserve_operator = geometry_module.reserve_operator_geometry
+    pair_assembly_available = geometry_module._pair_assembly_available
+
+    def reserve(*args, **kwargs):
+        budget = reserve_operator(*args, **kwargs)
+        events.append("reserve")
+        return budget
+
+    def pair_check(*args):
+        events.append("pair_check")
+        return pair_assembly_available(*args)
+
+    monkeypatch.setattr(geometry_module, "reserve_operator_geometry", reserve)
+    monkeypatch.setattr(geometry_module, "_pair_assembly_available", pair_check)
+    geometry = numerical_geometry(
+        design,
+        gram_rtol=1e-10,
+        gap_min=1.0,
+        max_bytes=sys.maxsize,
+        nuisance_basis="exact_selection",
+        original_slopes=raw,
+    )
+    assert events == ["reserve", "pair_check", "reserve"]
+    assert isinstance(geometry.selected_proof, OperatorProof)
+    assert geometry.n_identified == 2
+    assert geometry.kept_slope_indices.tolist() == [0]
+    assert geometry.block_ranks == (1,)
+    check_geometry(
+        geometry,
+        GeometryInputs(raw, design.structure.positions, ("x",)),
+        max_bytes=sys.maxsize,
+    )
+    assert not geometry.materialization_work.counts
+
+
+def test_canonical_operator_keeps_existing_type_and_budget_boundaries(
+    pair_ineligible_operator_design,
+):
+    design, raw = pair_ineligible_operator_design
+
+    class ForwardingDesign:
+        def __getattr__(self, name):
+            return getattr(design, name)
+
+    options = {
+        "gram_rtol": 1e-10,
+        "gap_min": 1.0,
+        "nuisance_basis": "exact_selection",
+        "original_slopes": raw,
+    }
+    with pytest.raises(TypeError, match="design must come from centered_design"):
+        numerical_geometry(ForwardingDesign(), max_bytes=sys.maxsize, **options)
+    with pytest.raises(GeometryBudgetError) as caught:
+        numerical_geometry(design, max_bytes=8_000_000, **options)
+    assert caught.value.prospective_bytes == geometry_budget(design).prospective_bytes
+
+
+@pytest.mark.parametrize("policy", [{"under": "warn"}, {"divide": "raise"}, {}])
+def test_canonical_operator_decline_keeps_dense_route(
+    pair_ineligible_operator_design,
+    policy,
+):
+    design, raw = pair_ineligible_operator_design
+    with np.errstate(**policy):
+        geometry = numerical_geometry(
+            design,
+            gram_rtol=1e-10 if policy else 5e-11,
+            gap_min=1.0,
+            max_bytes=sys.maxsize,
+            nuisance_basis="exact_selection",
+            original_slopes=raw,
+        )
+    assert not isinstance(geometry.selected_proof, OperatorProof)
+    assert geometry.n_identified == 2
+    assert geometry.passes.selection.n_assembled_gram_attempts == 1
+    assert geometry.passes.selection.n_canonical_gram_builds == 1
 
 
 def test_operator_quotient_reservation_declines_before_proof_work():

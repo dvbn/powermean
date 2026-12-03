@@ -1,9 +1,8 @@
 """``outcome_table``: outcomes by arm and unadjusted proportional differences.
 
-For each outcome and each arm: the number of observations, the share of zeros, the
-mean and the mean of the positive values.  Then, for each requested mean order
-``omega`` and each arm ``a`` other than the control ``0``, the unadjusted proportional
-difference of the power means,
+For each outcome and order ``omega``, show the mean of the transformed outcome
+by arm on all observations and on positive observations. For each arm ``a`` other
+than the control ``0``, also show the unadjusted proportional difference,
 
     theta_omega = (M_omega(a) / M_omega(0))^(1/omega) - 1,
     theta_0     = exp(mean of log Y in arm a - mean of log Y in arm 0) - 1,
@@ -21,11 +20,9 @@ contributions times the factor of the ``ssc`` preset, counted on all the rows an
 arms that the order uses, as for the saturated fit; the interval transforms the
 endpoints of the interval of the log ratio, ``exp(l -/+ q se) - 1``.
 
-Orders at or below zero need positive outcomes.  When an outcome has zeros they
-require ``positive_only=True``, are computed on the positive outcomes, and are
-marked ``Y > 0``; the shares of zeros by arm stand in the same block of rows.  A
-different share of zeros across arms means that the positive-only comparison does
-not compare like with like.
+Orders at or below zero need positive outcomes. When an outcome has zeros they
+require ``positive_only=True``, with estimates shown in the positive panel.
+Headings give each arm's counts and zero share.
 
 The symbols ``theta_N``, ``theta_L``, ``theta_H`` and ``theta_omega`` name the
 unadjusted proportional difference in means, geometric means, harmonic means and power
@@ -36,7 +33,8 @@ design.
 from __future__ import annotations
 
 import math
-from typing import Unpack
+from itertools import groupby
+from typing import NamedTuple, Unpack
 
 import numpy as np
 
@@ -49,12 +47,29 @@ from powermean.describe.options import (
     collect,
     refuse,
 )
-from powermean.errors import SampleError
+from powermean.errors import SampleError, SpecificationError
 from powermean.results import tables
 from powermean.results.tables import Cell, Row, Table
 
-_ARM = ("n", "zeros", "mean", "mean_positive")
 _DIFFERENCE = ("estimate", "conf_low", "conf_high", "log_ratio", "std_error")
+_DASH = tables.text("-")
+
+
+class _Panel(NamedTuple):
+    """The arm partitions and inference convention for one outcome's support."""
+
+    partitions: tuple[frame.IntArray, ...]
+    factor: float
+    reference: numeric.Reference
+
+
+class _ArmMoment(NamedTuple):
+    """The scalar moment and grouped score totals, after releasing the row vector."""
+
+    center: float
+    log_relative: float
+    mean: float
+    scores: dict[int, float]
 
 
 def order_text(omega: float) -> str:
@@ -75,20 +90,28 @@ def target_label(omega: float) -> str:
     return f"Proportional difference in {kind}, unadjusted ({target_symbol(omega)})"
 
 
-def _transformed(log_ratio: float) -> float:
+def _mean_label(omega: float) -> str:
+    if omega == 0:
+        return "mean(log(y))"
+    if omega == 1:
+        return "mean(y)"
+    return f"mean(y^{order_text(omega)})"
+
+
+def _transformed(log_ratio: float, *, unavailable: bool = False) -> float:
     """Refuse range loss rather than confuse it with a structural zero."""
     if math.isnan(log_ratio):
         return math.nan
     if log_ratio < math.log(np.finfo(float).tiny) or log_ratio > math.log(
         np.finfo(float).max
     ):
+        if unavailable:
+            return math.nan
         raise refuse("outcomes", "numerical range", "a representable power-mean ratio")
     return math.expm1(log_ratio)
 
 
-def _contrast(
-    moment: numeric.LogMoment, control: numeric.LogMoment, omega: float
-) -> float:
+def _contrast(moment: _ArmMoment, control: _ArmMoment, omega: float) -> float:
     """Difference centers before combining the scaled moment corrections."""
     if omega == 0:
         return moment.center - control.center
@@ -104,6 +127,8 @@ def _inference(
     reference: numeric.Reference,
     log_ratio: float,
     options: TableOptions,
+    *,
+    supplemental: bool,
 ) -> dict[str, float]:
     """Merge sparse cluster totals (or independent row scores) once per contrast."""
     result = {
@@ -125,25 +150,20 @@ def _inference(
     if se > 0:
         half = numeric.critical_value(options.level, reference) * se
         result.update(
-            conf_low=_transformed(log_ratio - half),
-            conf_high=_transformed(log_ratio + half),
+            conf_low=_transformed(log_ratio - half, unavailable=supplemental),
+            conf_high=_transformed(log_ratio + half, unavailable=supplemental),
         )
     return result
 
 
-def _order_differences(
-    y: FloatArray,
+def _panel(
     positions: frame.IntArray,
-    omega: float,
+    partitions: tuple[frame.IntArray, ...],
     context: Context,
     options: TableOptions,
-) -> dict[str, float]:
-    """Order-local support, cached arm moments and sparse cluster score sums."""
-    arms = context.arms
-    assert arms is not None
-    codes = arms.codes[positions]
-    observed = np.unique(codes)
-    k = len(observed)
+) -> _Panel:
+    """Prepare the row, arm and cluster counts once per distinct support."""
+    k = sum(bool(arm.size) for arm in partitions)
     n = positions.size
     clusters = context.clusters
     g = len(np.unique(clusters[positions])) if clusters is not None else 0
@@ -152,27 +172,79 @@ def _order_differences(
         factor = math.nan
     if reference.kind == "t" and reference.df <= 0:
         factor = math.nan
-    partitions = frame._group_rows(codes, np.ones(n, dtype=np.bool_), len(arms.levels))
-    moments: list[numeric.LogMoment] = []
-    totals: list[dict[int, float]] = []
-    for local in partitions:
-        chosen = positions[local]
-        weights = None if context.weights is None else context.weights[chosen]
-        try:
-            with np.errstate(
-                over="raise", invalid="raise", divide="raise", under="raise"
-            ):
-                moment = numeric.log_power_moment(y[chosen], omega, weights)
-        except (FloatingPointError, OverflowError, ValueError) as error:
-            raise refuse(
-                "outcomes", "numerical range", "representable power moments and scores"
-            ) from error
-        moments.append(moment)
-        reduced: dict[int, float] = {}
-        keys = chosen if clusters is None else clusters[chosen]
-        for key, value in zip(keys, moment.influence, strict=True):
-            reduced[int(key)] = reduced.get(int(key), 0.0) + float(value)
-        totals.append(reduced)
+    return _Panel(partitions, factor, reference)
+
+
+def _moment_mean(moment: numeric.LogMoment, omega: float, n: int) -> float:
+    """Recover the transformed mean from the moment used for the contrast."""
+    if not n:
+        return math.nan
+    if omega == 0:
+        return moment.log_moment
+    if math.isnan(moment.center):
+        return 0.0  # A nonempty arm with only zeros at a positive order.
+    try:
+        value = math.exp(omega * moment.center + moment.log_relative)
+    except OverflowError:
+        return math.nan
+    return value if math.isfinite(value) and value > 0 else math.nan
+
+
+def _arm_moment(
+    y: FloatArray,
+    chosen: frame.IntArray,
+    omega: float,
+    context: Context,
+    *,
+    supplemental: bool,
+) -> _ArmMoment:
+    """Calculate one arm's transformed moment and reduce its row scores."""
+    weights = None if context.weights is None else context.weights[chosen]
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise", under="raise"):
+            moment = numeric.log_power_moment(y[chosen], omega, weights)
+    except (FloatingPointError, OverflowError, ValueError) as error:
+        if supplemental:
+            return _ArmMoment(math.nan, math.nan, math.nan, {})
+        raise refuse(
+            "outcomes", "numerical range", "representable power moments and scores"
+        ) from error
+    keys = chosen if context.clusters is None else context.clusters[chosen]
+    totals: dict[int, float] = {}
+    for key, value in zip(keys, moment.influence, strict=True):
+        totals[int(key)] = totals.get(int(key), 0.0) + float(value)
+    return _ArmMoment(
+        moment.center,
+        moment.log_relative,
+        _moment_mean(moment, omega, chosen.size),
+        totals,
+    )
+
+
+def _order_differences(
+    y: FloatArray,
+    panel: _Panel,
+    omega: float,
+    context: Context,
+    options: TableOptions,
+    *,
+    supplemental: bool = False,
+    shared: dict[int, _ArmMoment | None] | None = None,
+) -> tuple[dict[str, float], tuple[float, ...]]:
+    """Reuse arm moments for display and reduce each arm's row scores once."""
+    arms = context.arms
+    assert arms is not None
+    partitions, factor, reference = panel
+    moments: list[_ArmMoment] = []
+    for chosen in partitions:
+        key = id(chosen)
+        if shared is not None and (saved := shared.get(key)) is not None:
+            moments.append(saved)
+            continue
+        found = _arm_moment(y, chosen, omega, context, supplemental=supplemental)
+        moments.append(found)
+        if shared is not None and key in shared:
+            shared[key] = found
     result: dict[str, float] = {}
     for d in range(1, len(arms.levels)):
         missing = dict.fromkeys(_DIFFERENCE, math.nan)
@@ -180,38 +252,52 @@ def _order_differences(
             control, moment = moments[0], moments[d]
             if math.isfinite(control.center) and math.isfinite(moment.center):
                 log_ratio = _contrast(moment, control, omega)
-                missing = _inference(
-                    totals[d], totals[0], factor, reference, log_ratio, options
-                )
-            elif math.isfinite(control.center) and omega > 0:
+                try:
+                    missing = _inference(
+                        moment.scores,
+                        control.scores,
+                        factor,
+                        reference,
+                        log_ratio,
+                        options,
+                        supplemental=supplemental,
+                    )
+                except SpecificationError:
+                    if not supplemental:
+                        raise
+            elif math.isfinite(control.center) and moment.mean == 0 and omega > 0:
                 missing["estimate"] = -1.0
         result.update(
             {f"{key}[{arms.labels[d]}]": value for key, value in missing.items()}
         )
-    return result
+    return result, tuple(arm.mean for arm in moments)
 
 
 def _arm_statistics(
-    y: FloatArray, positions: frame.IntArray, context: Context
+    y: FloatArray, all_rows: _Panel, positive: _Panel, context: Context
 ) -> dict[str, float]:
     """Pre-order descriptive support is independent of positive-only moments."""
     arms = context.arms
     assert arms is not None
-    partitions = frame._group_rows(
-        arms.codes[positions], np.ones(positions.size, dtype=np.bool_), len(arms.levels)
-    )
     record: dict[str, float] = {}
-    for d, local in enumerate(partitions):
-        chosen = positions[local]
+    for d, (chosen, positives) in enumerate(
+        zip(all_rows.partitions, positive.partitions, strict=True)
+    ):
         weights = None if context.weights is None else context.weights[chosen]
-        share, positive = numeric.share_and_positive_mean(y[chosen], weights)
+        outcomes = y[chosen]
+        mean = numeric.mean(outcomes, weights)
+        if chosen.size and chosen.size == positives.size:
+            share, positive_mean = 0.0, mean
+        else:
+            share, positive_mean = numeric.share_and_positive_mean(outcomes, weights)
         level = arms.labels[d]
         record.update(
             {
                 f"n[{level}]": float(chosen.size),
+                f"n_positive[{level}]": float(positives.size),
                 f"zeros[{level}]": share,
-                f"mean[{level}]": numeric.mean(y[chosen], weights),
-                f"mean_positive[{level}]": positive,
+                f"mean[{level}]": mean,
+                f"mean_positive[{level}]": positive_mean,
             }
         )
     return record
@@ -229,110 +315,146 @@ def _records(
     negative = int((y[rows] < 0).sum())
     if negative:
         raise SampleError("sample.negative_outcome", {"count": negative})
-    zeros = int((y[rows] == 0).sum())
-    described = _arm_statistics(y, rows, context)
+    arms = context.arms
+    assert arms is not None
+    local = frame._group_rows(
+        arms.codes[rows], np.ones(rows.size, dtype=np.bool_), len(arms.levels)
+    )
+    partitions = tuple(rows[arm] for arm in local)
+    all_rows = _panel(rows, partitions, context, options)
+    is_positive = y[rows] > 0
+    positive_rows = rows[is_positive]
+    zeros = rows.size - positive_rows.size
+    positive = all_rows
+    if zeros:
+        positive_partitions = []
+        for chosen, arm in zip(partitions, local, strict=True):
+            keep = is_positive[arm]
+            positive_partitions.append(chosen if keep.all() else chosen[keep])
+        positive = _panel(
+            positive_rows,
+            tuple(positive_partitions),
+            context,
+            options,
+        )
+    described = _arm_statistics(y, all_rows, positive, context)
     records: list[dict[str, object]] = []
     for omega in options.orders:
-        positive = omega <= 0 and zeros > 0
-        if positive and not options.positive_only:
+        conditioned = omega <= 0 and zeros > 0
+        if conditioned and not options.positive_only:
             raise SampleError(
                 "sample.zero_outcome_at_order", {"count": zeros, "omega": omega}
             )
-        used = rows[y[rows] > 0] if positive else rows
-        differences = _order_differences(y, used, omega, context, options)
+        if conditioned:
+            positive_differences, positive_means = _order_differences(
+                y, positive, omega, context, options
+            )
+            all_differences = dict.fromkeys(positive_differences, math.nan)
+            all_means = (math.nan,) * len(arms.levels)
+        else:
+            # Only identical arm supports can share moment and score calculations.
+            shared = {
+                id(arm): None
+                for arm, other in zip(partitions, positive.partitions, strict=True)
+                if positive is not all_rows and arm is other
+            }
+            all_differences, all_means = _order_differences(
+                y, all_rows, omega, context, options, shared=shared
+            )
+            if positive is all_rows:
+                positive_differences, positive_means = all_differences, all_means
+            else:
+                positive_differences, positive_means = _order_differences(
+                    y,
+                    positive,
+                    omega,
+                    context,
+                    options,
+                    supplemental=True,
+                    shared=shared,
+                )
         records.append(
             {
                 "outcome": name,
                 "order": omega,
-                "rows": "positive" if positive else "all",
+                "rows": "positive" if conditioned else "all",
                 **described,
-                **differences,
+                **(positive_differences if conditioned else all_differences),
+                **{f"all_{key}": value for key, value in all_differences.items()},
+                **{
+                    f"positive_{key}": value
+                    for key, value in positive_differences.items()
+                },
+                **{
+                    f"all_mean[{level}]": val
+                    for level, val in zip(arms.labels, all_means, strict=True)
+                },
+                **{
+                    f"positive_mean[{level}]": val
+                    for level, val in zip(arms.labels, positive_means, strict=True)
+                },
             }
         )
     return records
 
 
-def _columns(arms: Arms, level: float, *, counts: bool) -> list[tuple[str, str]]:
-    """The printed columns as ``(frame column, heading)`` pairs."""
-    headings = {
-        "n": "N",
-        "zeros": "zeros",
-        "mean": "mean",
-        "mean_positive": "mean | >0",
-    }
-    columns: list[tuple[str, str]] = []
-    for name in _ARM:
-        if name == "n" and not counts:
-            continue
-        columns += [
-            (f"{name}[{value}]", headings[name] + common.arm_suffix(arms, d))
-            for d, value in enumerate(arms.labels)
-        ]
-    for d in range(1, len(arms.levels)):
+def _panel_columns(arms: Arms, level: float) -> list[tuple[str, str]]:
+    """Compact headings shared by both panels."""
+    columns = [(f"mean[{label}]", f"({label})") for label in arms.labels]
+    for d, label in enumerate(arms.labels[1:], start=1):
         suffix = common.treated_suffix(arms, d)
-        columns.append(
-            (f"estimate[{arms.labels[d]}]", "difference, unadjusted" + suffix)
-        )
-        columns.append(
-            (f"conf_low[{arms.labels[d]}]", f"[{100 * level:g}% conf. int.]" + suffix)
-        )
+        columns.append((f"estimate[{label}]", "% diff." + suffix))
+        columns.append((f"conf_low[{label}]", f"[{100 * level:g}% CI]" + suffix))
     return columns
 
 
-def _cell(name: str, record: dict[str, object], digits: int, *, first: bool) -> Cell:
-    """One printed cell; the arm statistics print on the first row of an outcome."""
+def _cell(prefix: str, name: str, record: dict[str, object], digits: int) -> Cell:
+    value = common.real(record, f"{prefix}_{name}")
     statistic, _, rest = name.partition("[")
-    value = common.real(record, name)
     if statistic == "estimate":
-        return tables.percent(value)
-    if statistic == "conf_low":
-        high = common.real(record, f"conf_high[{rest}")
-        return tables.bracketed(tables.percent(value), tables.percent(high))
-    if not first:
-        return tables.EMPTY
-    if statistic == "n":
-        return tables.integer(value)
-    if statistic == "zeros":
-        return tables.percent(value)
-    return tables.number(value, digits)
+        cell = tables.percent(value)
+    elif statistic == "conf_low":
+        high = common.real(record, f"{prefix}_conf_high[{rest}")
+        cell = tables.bracketed(tables.percent(value), tables.percent(high))
+    else:
+        cell = tables.number(value, digits)
+    return cell if cell.text else _DASH
 
 
-def _body(
-    records: list[dict[str, object]],
-    columns: list[tuple[str, str]],
-    options: TableOptions,
-) -> list[Row]:
-    """The printed rows of one subgroup: one per outcome and order."""
-    body: list[Row] = []
-    previous: object = None
-    for record in records:
-        first = record["outcome"] != previous
-        previous = record["outcome"]
-        label = tables.label_of(str(record["outcome"]), options.labels) if first else ""
-        target = target_symbol(common.real(record, "order"))
-        if record["rows"] == "positive":
-            target += " (Y > 0)"
-        cells = [
-            _cell(name, record, options.digits, first=first) for name, _ in columns
-        ]
-        body.append(Row((tables.text(label), tables.text(target), *cells)))
-    return body
-
-
-def _notes(context: Context, options: TableOptions, positive: bool) -> list[str]:
-    """The notes of the table: targets, inference, the positive-only warning."""
-    notes = [target_label(omega) + "." for omega in options.orders]
-    notes.append(
-        "Intervals transform the endpoints of the interval of the log ratio. "
-        + common.covariance_note(options)
+def _row(record: dict[str, object], columns: list[tuple[str, str]], digits: int) -> Row:
+    label = tables.text(_mean_label(common.real(record, "order")))
+    cells = tuple(
+        _cell(prefix, name, record, digits)
+        for prefix in ("all", "positive")
+        for name, _ in columns
     )
-    if positive:
-        notes.append(
-            "Rows marked Y > 0 use positive outcomes only; a different share of "
-            "zeros across arms means that this comparison does not compare like "
-            "with like."
-        )
-    return [*notes, *context.notes]
+    return Row((label, *cells))
+
+
+def _arm_heading(record: dict[str, object], arms: Arms) -> str:
+    parts = []
+    for d, label in enumerate(arms.labels):
+        count = tables.integer(common.real(record, f"n[{label}]")).text
+        share = tables.percent(common.real(record, f"zeros[{label}]")).text
+        zeros = f", {share} zeros" if share else ""
+        parts.append(f"{arms.text(d)} (N = {count}{zeros})")
+    return "; ".join(parts)
+
+
+def _notes(context: Context, options: TableOptions, zeros: bool) -> tuple[str, ...]:
+    notes = [
+        "Arm columns show means of the transformed outcome. A dash marks an "
+        "unavailable value.",
+        "% diff. is the unadjusted proportional power-mean difference "
+        "(m1/m0)^(1/w) - 1, or exp(m1 - m0) - 1 at w = 0. Intervals transform "
+        "the endpoints of the log-ratio interval.",
+        common.covariance_note(options),
+    ]
+    if zeros:
+        notes.append("Positive-only contrasts condition on Y > 0 in each arm.")
+    if context.weights is not None:
+        notes.append("Zero shares use the supplied weights.")
+    return (*notes, *context.notes)
 
 
 def _all_records(
@@ -347,18 +469,6 @@ def _all_records(
             ):
                 records.append({"by": heading, **record})
     return records
-
-
-def _varying_counts(
-    arms: Arms, context: Context, records: list[dict[str, object]]
-) -> bool:
-    """Whether observation counts vary across outcomes or subgroups."""
-    full = common.arm_counts(arms, context.usable)
-    return len(context.groups) > 1 or any(
-        record[f"n[{level}]"] != full[d]
-        for record in records
-        for d, level in enumerate(arms.labels)
-    )
 
 
 def outcome_table(
@@ -392,7 +502,11 @@ def outcome_table(
         ``mean[d]`` and ``mean_positive[d]`` and, for each arm ``a`` other than the
         control, ``estimate[a]`` (the proportional difference, a proportion),
         ``conf_low[a]``, ``conf_high[a]``, ``log_ratio[a]`` and ``std_error[a]``
-        (of the log ratio).
+        (of the log ratio). These contrast fields describe the support selected by
+        ``rows``. Columns ``all_mean[d]`` and ``positive_mean[d]`` are the two
+        displayed transformed means. The ``all_`` and ``positive_`` prefixes
+        also identify the panel-specific contrast fields. ``n_positive[d]`` is
+        the positive row count. Unavailable numeric entries are NaN.
 
     Raises
     ------
@@ -412,14 +526,28 @@ def outcome_table(
     assert arms is not None
     found = frame.variables(context.frame, outcomes, resolved, argument="outcomes")
     records = _all_records(found, context, resolved)
-    varying = _varying_counts(arms, context, records)
-    columns = _columns(arms, resolved.level, counts=varying)
-    sections = []
-    for heading, _ in context.groups:
-        body = _body([r for r in records if r["by"] == heading], columns, resolved)
-        sections.append(tuple([tables.group_row(heading), *body] if heading else body))
-    positive = any(record["rows"] == "positive" for record in records)
-    headings = [tables.text("target"), *(tables.text(h) for _, h in columns)]
+    columns = _panel_columns(arms, resolved.level)
+    subtitle = ""
+    sections: list[tuple[Row, ...]] = []
+    single = len(found) == len(context.groups) == 1
+    for (by, name), matched in groupby(records, key=lambda r: (r["by"], r["outcome"])):
+        entries = list(matched)
+        label = tables.label_of(str(name), resolved.labels)
+        heading = " · ".join(
+            part for part in (str(by), label, _arm_heading(entries[0], arms)) if part
+        )
+        rows = [_row(record, columns, resolved.digits) for record in entries]
+        if single:
+            subtitle = heading
+        else:
+            rows.insert(0, tables.group_row(heading))
+        sections.append(tuple(rows))
+    zeros = any(
+        record[f"n[{label}]"] != record[f"n_positive[{label}]"]
+        for record in records
+        for label in arms.labels
+    )
+    headings = tuple(tables.text(h) for _, h in columns)
     attrs = {
         "treatment": arms.name,
         "arms": list(arms.levels),
@@ -429,10 +557,15 @@ def outcome_table(
     }
     return Table(
         title="Outcome table",
-        subtitle=common.arms_subtitle(arms, context.usable),
-        columns=(tables.EMPTY, *headings),
+        subtitle=subtitle,
+        columns=(tables.EMPTY, *headings, *headings),
+        column_groups=(
+            (tables.EMPTY, 1),
+            (tables.text("All observations"), len(columns)),
+            (tables.text("Positive only (Y > 0)"), len(columns)),
+        ),
         sections=tuple(sections),
-        notes=tuple(_notes(context, resolved, positive)),
-        align=tables.alignment("l", "l", rest="r", count=len(columns)),
+        notes=_notes(context, resolved, zeros),
+        align=("l", *("r",) * (2 * len(columns))),
         frame=common.assemble(records, ["outcome", "order"], attrs),
     )

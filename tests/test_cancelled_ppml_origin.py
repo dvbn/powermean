@@ -2,11 +2,13 @@
 
 import warnings
 from collections.abc import Mapping
+from hashlib import sha256
 from typing import Any, cast
 
 import numpy as np
 import pandas as pd
 import pytest
+from fe_route_panels import arithmetic_effect_mean
 
 import powermean as pm
 from powermean.interface.fe_cancelled_result import CancelledResultBackend
@@ -96,7 +98,7 @@ def _reference(
         np.add.at(group_scores, group, design * rho[:, None])
         curvature = (elasticity - 1.0) * t + (2.0 - elasticity) * w * ratio[group]
         hessian = ((design - bars[group]).T * curvature) @ design
-        # BBP Section 6 prediction recovers an arithmetic cancelled-group scale,
+        # BBP Section 6's reported effect uses an arithmetic cancelled-group scale,
         # independent of the variance used to estimate the slopes.
         scale = np.bincount(group, weights=outcome * np.exp(-q)) / count
         means = (np.exp(q) * scale[group]) ** (1.0 / omega)
@@ -136,6 +138,7 @@ def _fit(
     nb2: bool,
     *,
     solver_options: Mapping[str, object] | None = None,
+    certification: str = "convergence",
 ) -> Result:
     return pm.fit(
         FORMULA,
@@ -145,19 +148,40 @@ def _fit(
         cluster=cancel,
         ssc="none",
         on_failure="return",
+        certification=certification,
         variance=NB2Variance(0.5) if nb2 else PowerVariance(0.5),
         solver_options={} if solver_options is None else solver_options,
     )
 
 
 @pytest.mark.parametrize(("omega", "cancel", "nb2"), CASES)
+@pytest.mark.parametrize("certification", ["full", "convergence"])
 def test_ppml_origin_recovers_the_census_equation_and_covariance(
-    census: pd.DataFrame, omega: float, cancel: str, nb2: bool
+    census: pd.DataFrame, omega: float, cancel: str, nb2: bool, certification: str
 ) -> None:
-    with warnings.catch_warnings(record=True):
+    with warnings.catch_warnings(record=True) as emitted:
         warnings.simplefilter("always")
-        fit = _fit(census, omega, cancel, nb2)
-    assert fit.provenance.certified
+        fit = _fit(census, omega, cancel, nb2, certification=certification)
+    if certification == "convergence" and (omega, cancel, nb2) == (1., "dt", False):
+        # R136 records the refusal from the accepted group-means start.
+        assert not fit.success and fit.provenance.status == "solver_error"
+        assert fit.certificate is None
+        assert fit.provenance.convergence["native_reason"] == "numerical_breakdown"
+        assert not fit.provenance.convergence["native_converged"]
+        assert fit.provenance.failure["no_point"]
+        assert not emitted
+        positions = np.asarray(fit.sample.positions, dtype="<i8")
+        assert positions.shape == (128,)
+        assert sha256(positions.tobytes()).hexdigest() == (
+            "f94631d507be680f7dbc7979311d9c08a0fa450d6fcaf1fd878deb6d54c6c88a"
+        )
+        with pytest.raises(pm.ConvergenceError):
+            fit.coef()
+        with pytest.raises(pm.ConvergenceError):
+            fit.se()
+        return
+    assert fit.success
+    assert fit.provenance.certified == (certification == "full")
     envelope = cast("CancelledResultBackend", fit._fe).envelope
     assert envelope.continuation_used
     assert envelope.root_stages[1].variance == PowerVariance(1.0)
@@ -166,7 +190,7 @@ def test_ppml_origin_recovers_the_census_equation_and_covariance(
     coefficients, covariance, means = _reference(data, omega, cancel, nb2)
     np.testing.assert_allclose(fit.coef(), coefficients, rtol=1e-7, atol=1e-7)
     np.testing.assert_allclose(fit.vcov(), covariance, rtol=1e-7, atol=1e-7)
-    np.testing.assert_allclose(fit.predict(), means, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(arithmetic_effect_mean(fit, data), means, rtol=1e-7, atol=1e-7)
 
 
 @pytest.mark.parametrize(("omega", "cancel", "nb2"), CASES[:1] + CASES[2:3])
@@ -182,7 +206,7 @@ def test_never_policy_does_not_try_a_ppml_origin(
             nb2,
             solver_options={"root_options": {"continuation": "never"}},
         )
-    assert not fit.provenance.certified
+    assert not fit.success
     assert not cast("CancelledResultBackend", fit._fe).envelope.continuation_used
 
 
@@ -213,8 +237,15 @@ def test_uncertified_gamma_start_does_not_try_ppml_above_two(
 ) -> None:
     with warnings.catch_warnings(record=True):
         warnings.simplefilter("always")
-        fit = pm.fit(FORMULA, census, tau=2.1, cancel="ot", on_failure="return")
-    assert not fit.provenance.certified
+        fit = pm.fit(
+            FORMULA,
+            census,
+            tau=2.1,
+            certification="full",
+            cancel="ot",
+            on_failure="return",
+        )
+    assert not fit.success
     envelope = cast("CancelledResultBackend", fit._fe).envelope
     assert envelope.initializer is not None
     assert not envelope.initializer.certified

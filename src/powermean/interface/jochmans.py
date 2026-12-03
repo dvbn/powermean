@@ -192,7 +192,9 @@ def _sample(
     )
 
 
-def _formula(formula: str, data: pd.DataFrame) -> tuple[FormulaParts, tuple[str, str]]:
+def _formula(
+    formula: str, data: pd.DataFrame, estimator: Literal["gmm1", "gmm2"]
+) -> tuple[FormulaParts, tuple[str, str]]:
     """Resolve the exogenous formula and its two simple identifier columns."""
     if not isinstance(formula, str):
         raise _invalid("formula", formula, "a formula string")
@@ -200,11 +202,22 @@ def _formula(formula: str, data: pd.DataFrame) -> tuple[FormulaParts, tuple[str,
     blocks = parts.fixed_effects
     if (
         parts.instruments is not None
-        or len(blocks) != 2
-        or any(len(block) != 1 for block in blocks)
+        or len(blocks) < 2
+        or any(len(block) != 1 for block in blocks[:2])
         or blocks[0] == blocks[1]
     ):
         raise _invalid("formula", formula, "outcome ~ slopes | row + column")
+    if len(blocks) > 2:
+        extra = ", ".join(repr("^".join(block)) for block in blocks[2:])
+        raise SpecificationError(
+            "specification.unimplemented",
+            {
+                "feature": (
+                    f"Jochmans {estimator.upper()} with additional absorbed "
+                    f"fixed-effect blocks {extra}"
+                ),
+            },
+        )
     if collapsed_powers(parts.regressors):
         raise _invalid("formula", formula, "use I(x**p) for powers")
     effects = (blocks[0][0], blocks[1][0])
@@ -299,7 +312,7 @@ def fit_difference_gmm(
         raise _invalid(
             "data", type(data).__name__, "a DataFrame with unique column names"
         )
-    parts, effects = _formula(formula, data)
+    parts, effects = _formula(formula, data, estimator)
     if data.empty:
         raise SampleError("sample.empty", {"count": len(data)})
     directed = fe_layout == "directed"
@@ -347,4 +360,5 @@ def fit_difference_gmm(
         shape,
         effects,
         prediction,
+        parts.outcome,
     )

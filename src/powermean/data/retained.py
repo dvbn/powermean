@@ -88,6 +88,7 @@ from powermean.model.order import (
     transform_problem,
 )
 from powermean.model.order_scale import OrderScale, _mean_order
+from powermean.model.rows import _immutable
 from powermean.model.variance import FloatArray
 
 if TYPE_CHECKING:
@@ -414,6 +415,7 @@ def _regression_data(inputs: RawInputs, positions: IndexArray) -> RegressionData
         weights=weights,
         row_labels=positions.tolist(),
         column_names=inputs.column_names,
+        _allow_empty=not inputs.nparams,
     )
 
 
@@ -503,7 +505,11 @@ def _derive_order_parts(
         missing=base.missing,
         data=data,
         problem=problem,
-        design=scale_columns(data.design, data.column_names),
+        design=(
+            scale_columns(data.design, data.column_names)
+            if data.nparams
+            else ScaledDesign(data.design, _immutable(np.empty(0)), ())
+        ),
         metadata=base.inputs.metadata.take(positions),
         # The record is labeled by ``positions`` (``_regression_data``).
         fingerprint=_positions_fingerprint(data, positions),

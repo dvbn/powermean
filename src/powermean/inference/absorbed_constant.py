@@ -55,7 +55,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from powermean.fe.absorb_numeric import group_sums
+from powermean.fe.absorb import absorb
+from powermean.fe.absorb_numeric import fresh_check, group_sums, prepare_weights
 from powermean.fe.certificate_basis import CertificateBasis, embed, lift
 from powermean.fe.groups import Grouping
 from powermean.inference.bread import (
@@ -259,6 +260,60 @@ def within_constant(
         influence=_immutable(row),
         factor=None,
     )
+
+
+def within_weighted_constant(
+    design: FloatArray,
+    grouping: Grouping,
+    scores: FloatArray,
+    *,
+    curvature: FloatArray,
+    weights: FloatArray,
+    influence: FloatArray,
+    inner: InnerControls,
+) -> ConstantRow | None:
+    """Apply an expected-weight nuisance mean to checked positive observed bread.
+
+    With C the bread weights and t the expected weights divided by C and their
+    total, g = P_FE,C t solves the nuisance part. Subtracting the already formed
+    slope influence times X' C g imposes the zero slope right-hand side. This
+    uses the original row coordinates even where a score is exactly zero.
+    """
+    if not (curvature > 0).all():
+        return None
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
+            total = float(weights.sum())
+            target = (weights / total) / curvature
+            if not (np.isfinite(total) and total > 0 and np.isfinite(target).all()):
+                return None
+            prepared = prepare_weights(grouping, curvature)
+            fit = absorb(
+                target[:, None],
+                prepared,
+                ("constant",),
+                tolerance=inner.tolerance,
+                max_sweeps=inner.max_sweeps,
+                acceleration=inner.acceleration,
+                _allow_direct=False,
+            )
+            if not fit.converged:
+                return None
+            effect = target - fit.residual[:, 0]
+            if (
+                fresh_check((target - effect)[:, None], prepared).maximum
+                > inner.tolerance
+            ):
+                return None
+            influence_row = scores * effect - influence @ (
+                design.T @ (curvature * effect)
+            )
+            row = _immutable(_finite_result(influence_row, "the constant influence"))
+        return ConstantRow(
+            _immutable(np.empty(0)), total, _immutable(np.empty(0)), row, None
+        )
+    except (FloatingPointError, ValueError, MemoryError, np.linalg.LinAlgError):
+        return None
 
 
 def _expected_within_rows(

@@ -10,6 +10,7 @@ import numpy as np
 
 from powermean.data.numeric_fit import NumericFit, NumericParts
 from powermean.data.sample_fe_state import FESample
+from powermean.fe._cancel_storage import FloatStorage
 from powermean.fe.admission_records import WorkLog
 from powermean.fe.cancelled_joint_basis import (
     _QUOTIENT_CODE,
@@ -22,8 +23,9 @@ from powermean.model.variance import (
     FloatArray,
     NB2Variance,
     PowerVariance,
+    score_unit,
 )
-from powermean.solve import newton_profiled
+from powermean.solve import newton_absorbed, newton_profiled
 from powermean.solve.absorbed_direction import IndexStart
 from powermean.solve.assessment import (
     Assessment,
@@ -36,6 +38,7 @@ from powermean.solve.cancelled_certificate import (
     certified_again,
     certify_cancelled,
 )
+from powermean.solve.cancelled_convergence import ReplayedCancelledPoint, replay
 from powermean.solve.cancelled_operator import AttemptBounds
 from powermean.solve.cancelled_records import (
     CancelledCertificate,
@@ -51,6 +54,7 @@ from powermean.solve.cancelled_tau1_bridge import (
     _Tau1Context,
     _warm_effects_from_start,
 )
+from powermean.solve.convergence import Certification, ConvergenceCheck, EquationCheck
 from powermean.solve.m1_options import AbsorbedOptions
 from powermean.solve.newton_absorbed import (
     IndexCandidate,
@@ -182,21 +186,42 @@ def _run_index_organization(
         scaled, warm = _warm_effects_from_start(geometry, ctx.layout, ctx.fallback)
         idx_start = IndexStart(scaled, ProfileState(grouping, warm))
 
-    assess_fn = assess_index if ctx.options.retry == 1 else None
+    assess_fn = (
+        assess_index if ctx.certification == "full" and ctx.options.retry == 1 else None
+    )
     s_in, fam, opts, ab = ctx.layout.sample, ctx.family, ctx.options, ctx.absorbed
-    candidate = ctx.work.run(
-        "tau1_absorbed_index_solve",
-        lambda: solve_absorbed(
+    if ctx.certification == "convergence":
+        call = newton_absorbed._IndexCall(
             s_in,
             fam,
             opts,
             ab,
-            trigger=ctx.trigger,
-            admit=ctx.admit,
-            assess=assess_fn,
-            start=idx_start,
-        ),
-    )
+            ctx.trigger,
+            ctx.admit,
+            None,
+            idx_start,
+            native_result_admission=True,
+        )
+        candidate = ctx.work.run(
+            "tau1_absorbed_index_solve",
+            lambda: newton_absorbed._solve_numeric(
+                call, newton_absorbed._problem(s_in, fam)
+            ),
+        )
+    else:
+        candidate = ctx.work.run(
+            "tau1_absorbed_index_solve",
+            lambda: solve_absorbed(
+                s_in,
+                fam,
+                opts,
+                ab,
+                trigger=ctx.trigger,
+                admit=ctx.admit,
+                assess=assess_fn,
+                start=idx_start,
+            ),
+        )
     ctx.candidate = candidate
     # Only the canonical point reader is guarded; coordinate-mapping errors are not.
     try:
@@ -228,13 +253,38 @@ def _run_profiled_organization(
         scaled, _ = _warm_effects_from_start(geometry, ctx.layout, ctx.fallback)
         p_start = Start(scaled, "user")
 
-    assess_fn = assess_prof if ctx.options.retry == 1 else None
+    assess_fn = (
+        assess_prof if ctx.certification == "full" and ctx.options.retry == 1 else None
+    )
     s_in, fam, opts, ab = ctx.layout.sample, ctx.family, ctx.options, ctx.absorbed
     if reduced is not None:
         call = newton_profiled._ProfiledCall(
-            s_in, fam, opts, ab, ctx.trigger, ctx.admit, assess_fn, p_start
+            s_in,
+            fam,
+            opts,
+            ab,
+            ctx.trigger,
+            ctx.admit,
+            assess_fn,
+            p_start,
+            native_result_admission=ctx.certification == "convergence",
         )
         candidate = _solve_with_quotient(reduced, call, ctx.work)
+    elif ctx.certification == "convergence":
+        candidate = ctx.work.run(
+            "tau1_absorbed_profiled_solve",
+            lambda: solve_profiled(
+                s_in,
+                fam,
+                opts,
+                ab,
+                trigger=ctx.trigger,
+                admit=ctx.admit,
+                assess=None,
+                start=p_start,
+                _native_result_admission=True,
+            ),
+        )
     else:
         candidate = ctx.work.run(
             "tau1_absorbed_profiled_solve",
@@ -405,7 +455,61 @@ def _tau1_status(
     return certified.certificate.status(native_reason)
 
 
-def solve_cancelled_tau1(
+def _bridge_checks(
+    candidate: IndexCandidate | ProfiledCandidate,
+) -> tuple[EquationCheck, ...]:
+    """Read the genuine native stop and independently formed final bridge rows."""
+    attempt = candidate.attempts[candidate.retained]
+    final = attempt.final
+    if (
+        final is None
+        or not final.complete
+        or final.alarm is not None
+        or (candidate.reason == "profile_only" and candidate.sample.active.size != 0)
+        or (attempt.iteration is None and candidate.reason != "profile_only")
+        or candidate.reason not in ("native_stop", "profile_only")
+        or (
+            attempt.iteration is not None
+            and attempt.iteration.native != "native_stop"
+            and not (
+                isinstance(candidate, ProfiledCandidate)
+                and candidate.polished_alarm is not None
+                and candidate.polished_alarm.converged
+            )
+        )
+    ):
+        return ()
+    if isinstance(candidate, IndexCandidate):
+        index_final = candidate.attempts[candidate.retained].final
+        if (
+            index_final is None
+            or index_final.rows is None
+            or index_final.equations is None
+        ):
+            return ()
+        gradient = index_final.rows.gradient
+        name = "PPML bridge full slope and FE gradient"
+    else:
+        profiled_final = candidate.attempts[candidate.retained].final
+        if profiled_final is None or profiled_final.equations is None:
+            return ()
+        gradient = profiled_final.equations.gradient
+        name = "PPML bridge profiled slope gradient"
+    sample = candidate.sample
+    unit = score_unit(
+        sample.problem.response, sample.data.weight_values, candidate.variance
+    )
+    return (
+        EquationCheck(
+            name,
+            float(np.max(np.abs(gradient), initial=0.0)),
+            "averaged bridge gradient",
+            candidate.options.gradient_tol * unit,
+        ),
+    )
+
+
+def solve_cancelled_tau1(  # noqa: PLR0913, PLR0915 -- shared bridge lifecycle
     capture: CapturedFit,
     variance: CancelledFamily,
     options: SolverOptions,
@@ -415,6 +519,7 @@ def solve_cancelled_tau1(
     reported: CancelledScaleProvider,
     work: WorkLog,
     start: FloatArray | None = None,
+    certification: Certification = "full",
 ) -> Tau1SolveResult:
     """Solve the exact tau=1 / NB2(0) route via the configured joint-absorbed solver."""
     family, controls = _validate_tau1_family(variance), certificate_controls(options)
@@ -469,6 +574,7 @@ def solve_cancelled_tau1(
             admit,
             start,
             history,
+            certification=certification,
         )
         candidate, evaluated = (
             _run_index_organization(ctx)
@@ -489,6 +595,48 @@ def solve_cancelled_tau1(
         candidate = None if ctx is None else ctx.candidate
         iters = 0 if candidate is None else candidate.iterations
         theta, native_reason = fb, "numerical_breakdown"
+
+    if certification == "convergence":
+        inner_checks = () if candidate is None else _bridge_checks(candidate)
+        if native_reason == "native_stop" and (
+            not inner_checks or message or no_evaluated_point
+        ):
+            native_reason = "numerical_breakdown"
+        reason = message or (native_reason if candidate is None else candidate.reason)
+        has_mapped_point = not message and not no_evaluated_point
+        if has_mapped_point:
+            endpoint = replay(
+                capture,
+                theta,
+                family,
+                native_reason,
+                equation="bridge",
+                gradient_tol=options.gradient_tol,
+                work=work,
+                bridge_checks=inner_checks,
+                reason=reason,
+            )
+        else:
+            endpoint = ReplayedCancelledPoint(
+                FloatStorage.store(theta),
+                family,
+                None,
+                ConvergenceCheck(reason, False, ()),
+                native_reason,
+                message,
+            )
+        return Tau1SolveResult(
+            endpoint,
+            (),
+            endpoint.status,
+            iters,
+            _candidate_evaluations(candidate, int(has_mapped_point)),
+            org,
+            candidate,
+            rows,
+            message,
+            origin_failure,
+        )
 
     certified = _reuse_last_certified(
         ctx, theta, controls, allow=not (no_evaluated_point or message)

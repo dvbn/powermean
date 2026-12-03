@@ -101,7 +101,8 @@ def test_a_root_fit_reduces_the_held_rows_once(
     assert passes[("_operational_echelon", True)] == (0 if compiled else 1)
     assert passes[("_operational_echelon", False)] == 0
     assert passes[("_audit_echelon", True)] == 0
-    assert fit.provenance.certified
+    assert fit.success
+    assert fit.certificate is None
     assert (fit.provenance.status, fit.provenance.level) == (
         reference.provenance.status,
         reference.provenance.level,
@@ -121,7 +122,8 @@ def test_a_convex_fit_keeps_the_plain_producer_pass() -> None:
             cluster="pair",
             solver_options={"absorbed_options": {"basis_backend": "python"}},
         )
-    assert fit.provenance.certified
+    assert fit.success
+    assert fit.certificate is None
     assert passes[("_operational_echelon", True)] == 0
     assert passes[("_audit_echelon", True)] == 0
 
